@@ -3,6 +3,7 @@
 mod bitmap;
 mod bloom;
 mod cache;
+mod columnar;
 mod compaction;
 mod config;
 mod db;
@@ -19,8 +20,14 @@ mod sstable;
 mod wal;
 
 pub use bitmap::{BitmapConcurrencyMode, BitmapStats};
+pub use columnar::{
+    ColumnChunk, ColumnType, ColumnarBatch, ColumnarScanOptions, ColumnarScanStats, ColumnarSchema,
+    PRIMARY_KEY_COLUMN, ProjectedLookup, ProjectedValue, SEQUENCE_COLUMN,
+};
 pub use config::{CompactionConfig, CompactionSelection, EngineConfig, FlowControlPolicy};
-pub use db::{CompactionFilter, DB, KeyValue, LookupResult, VersionedRow};
+pub use db::{
+    BatchWrite, ColumnarScan, CompactionFilter, DB, KeyValue, LookupResult, VersionedRow,
+};
 pub use error::{Error, Result};
 pub use filter::{FilterScanMode, ScanStats};
 pub use lookup::LookupStats;

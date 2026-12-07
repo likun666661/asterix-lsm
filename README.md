@@ -105,18 +105,18 @@ cargo run --release -p lsm-bench -- \
 cargo run --release -p lsm-ch4-bench -- \
   --records 100000 --payload-bytes 550 --seed 4622 --repetitions 3 --output docs
 
-# Run Bluesky 1M JSONBench vs. DuckDB 2.0.1
+# Run HTAP JSONBench with an existing v1 and DuckDB measurement directory
 cargo build --release -p lsm-jsonbench
-target/release/lsm-jsonbench prepare bench-data/bluesky_file_0001.json.gz bench-data/jsonbench-run
-target/release/lsm-jsonbench run bench-data/jsonbench-run
-uv run --with 'duckdb==2.0.1' scripts/run_duckdb_jsonbench.py
-uv run python3 scripts/report_jsonbench.py
+target/release/lsm-jsonbench run-htap bench-data/jsonbench-run
+python3 -B scripts/report_jsonbench_htap.py bench-data/jsonbench-run
 
 # Regenerate all 11 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
 ```
+
+Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
 
 ---
 
@@ -125,6 +125,7 @@ uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
 - **Stage 1 (Ch. 5 Write Stability)**: [SPEC.md](SPEC.md) · [Deep-Dive Report (CN)](docs/stage1-deep-dive-report.md) · [Exp 1 Raw Report](docs/stage1-benchmark-report.md) · [Exp 2 Cache-Miss Report](docs/stage1-cache-miss-mixed-report.md)
 - **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
 - **Bluesky 1M JSONBench vs. DuckDB 2.0**: [SPEC-JSONBENCH.md](SPEC-JSONBENCH.md) · [Deep-Dive Report (CN)](docs/jsonbench-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-raw-report.md)
+- **Bluesky 1M JSONBench HTAP** — [Design spec](SPEC-HTAP-REVENGE.md) · [Raw measurements and EXPLAIN ANALYZE](docs/jsonbench-htap-raw-report.md) · [Three-way comparison CSV](docs/jsonbench-htap-comparison.csv)
 
 ## Roadmap
 

@@ -266,7 +266,7 @@ fn parse(raw_json: String) -> Result<BlueskyRow> {
     })
 }
 
-fn queries(did: &str, min: i64, max: i64) -> Vec<Query> {
+pub(crate) fn queries(did: &str, min: i64, max: i64) -> Vec<Query> {
     let did = did.replace('\'', "''");
     let early = min + WINDOW_US;
     let recent = max - WINDOW_US;

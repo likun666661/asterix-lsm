@@ -9,9 +9,11 @@ use std::sync::{Arc, OnceLock};
 use xxhash_rust::xxh3::xxh3_64;
 
 use self::block::{BlockBuilder, DataBlock};
+use crate::ColumnarSchema;
 use crate::bitmap::DeleteBitmap;
 use crate::bloom::Bloom;
-use crate::cache::BlockCache;
+use crate::cache::{BlockCache, CachedBlock};
+use crate::columnar::LookupProjection;
 use crate::error::corrupt;
 use crate::filter::Zone;
 use crate::format::{Decoder, put_bytes};
@@ -19,10 +21,14 @@ use crate::io::{BackgroundWriter, Bandwidth};
 use crate::lookup::{self, LookupStats};
 use crate::memtable::Entry;
 use crate::{EngineConfig, Error, Result};
+use pax::{PaxTable, STRIPE_TARGET_BYTES, Stripe};
 
 pub(crate) mod block;
+pub(crate) mod pax;
+pub(crate) mod pax_pages;
 
 const MAGIC: &[u8; 8] = b"ASTRLS01";
+const PAX_MAGIC: &[u8; 8] = b"ASTRPX01";
 const FOOTER_LEN: usize = 3 * 16 + MAGIC.len() + 4;
 
 pub(crate) fn path(dir: &Path, id: u64) -> PathBuf {
@@ -171,6 +177,14 @@ pub(crate) struct Builder<'a> {
     index: Vec<IndexEntry>,
     hashes: Vec<u64>,
     bits_per_key: u8,
+    pax: Option<PaxBuilder>,
+}
+
+struct PaxBuilder {
+    schema: ColumnarSchema,
+    entries: Vec<Entry>,
+    bytes: usize,
+    stripes: Vec<Stripe>,
 }
 
 impl<'a> Builder<'a> {
@@ -202,6 +216,12 @@ impl<'a> Builder<'a> {
             index: Vec::new(),
             hashes: Vec::new(),
             bits_per_key: config.bloom_bits_per_key,
+            pax: config.columnar_schema.clone().map(|schema| PaxBuilder {
+                schema,
+                entries: Vec::new(),
+                bytes: 0,
+                stripes: Vec::new(),
+            }),
         })
     }
 
@@ -211,8 +231,18 @@ impl<'a> Builder<'a> {
         } else if self.meta.max_key >= entry.key {
             return Err(corrupt("unordered table builder input"));
         }
-        if self.block.len() != 0 && self.block.size() + entry.encoded_size() + 15 > self.block_size
-        {
+        let full = self.pax.as_ref().map_or_else(
+            || {
+                self.block.len() != 0
+                    && self.block.size() + entry.encoded_size() + 15 > self.block_size
+            },
+            |pax| {
+                !pax.entries.is_empty()
+                    && (pax.entries.len() == pax.schema.stripe_rows
+                        || pax.bytes + entry.encoded_size() > STRIPE_TARGET_BYTES)
+            },
+        );
+        if full {
             self.finish_block()?;
         }
         self.meta.entries += 1;
@@ -223,7 +253,12 @@ impl<'a> Builder<'a> {
         self.meta.max_seq = self.meta.max_seq.max(entry.seq);
         self.meta.max_key.clone_from(&entry.key);
         self.hashes.push(xxh3_64(&entry.key));
-        self.block.push(entry);
+        if let Some(pax) = &mut self.pax {
+            pax.bytes += entry.encoded_size();
+            pax.entries.push(entry.clone());
+        } else {
+            self.block.push(entry);
+        }
         Ok(())
     }
 
@@ -232,7 +267,24 @@ impl<'a> Builder<'a> {
     }
 
     fn finish_block(&mut self) -> Result<()> {
+        if let Some(pax) = &mut self.pax {
+            if !pax.entries.is_empty() {
+                let first = (self.meta.entries - pax.entries.len() as u64) as u32;
+                pax.stripes.push(Stripe::write(
+                    &mut self.writer,
+                    &pax.schema,
+                    &pax.entries,
+                    first,
+                )?);
+                pax.entries.clear();
+                pax.bytes = 0;
+            }
+            return Ok(());
+        }
         let block = std::mem::take(&mut self.block);
+        if block.len() == 0 {
+            return Ok(());
+        }
         let first_pos = (self.meta.entries - block.len() as u64) as u32;
         let key = block.last_key().to_vec();
         let handle = write_block(&mut self.writer, &block.finish())?;
@@ -246,10 +298,25 @@ impl<'a> Builder<'a> {
 
     pub(crate) fn finish(mut self) -> Result<TableMeta> {
         self.finish_block()?;
+        if let Some(pax) = &self.pax
+            && let Some(column) = pax.schema.filter_column
+        {
+            let mut zone = self.meta.zone();
+            for stripe in &pax.stripes {
+                zone.union(stripe.zones[column]);
+            }
+            (self.meta.filter_min, self.meta.filter_max) = zone.bounds().unzip();
+        }
         let mut index = Vec::new();
-        for entry in &self.index {
-            put_bytes(&mut index, &entry.key);
-            entry.handle.encode(&mut index);
+        if let Some(pax) = &self.pax {
+            for stripe in &pax.stripes {
+                stripe.encode(&mut index);
+            }
+        } else {
+            for entry in &self.index {
+                put_bytes(&mut index, &entry.key);
+                entry.handle.encode(&mut index);
+            }
         }
         let index_handle = write_block(&mut self.writer, &index)?;
         let mut bloom = Bloom::new(self.hashes.len(), self.bits_per_key);
@@ -262,7 +329,7 @@ impl<'a> Builder<'a> {
         self.meta.encode_range(&mut meta);
         let mut zone = Vec::new();
         self.meta.encode_filter(&mut zone);
-        let properties = BTreeMap::from([
+        let mut properties = BTreeMap::from([
             (b"filter".as_slice(), zone),
             (
                 b"entry_positions".as_slice(),
@@ -277,6 +344,10 @@ impl<'a> Builder<'a> {
                 (self.block_size as u64).to_le_bytes().to_vec(),
             ),
         ]);
+        if let Some(pax) = &self.pax {
+            properties.remove(b"entry_positions".as_slice());
+            properties.insert(b"pax_layout".as_slice(), pax.schema.layout());
+        }
         meta.extend_from_slice(&(properties.len() as u32).to_le_bytes());
         for (key, value) in properties {
             put_bytes(&mut meta, key);
@@ -288,7 +359,7 @@ impl<'a> Builder<'a> {
         index_handle.encode(&mut footer);
         bloom_handle.encode(&mut footer);
         meta_handle.encode(&mut footer);
-        footer.extend_from_slice(MAGIC);
+        footer.extend_from_slice(if self.pax.is_some() { PAX_MAGIC } else { MAGIC });
         footer.extend_from_slice(&crc32fast::hash(&footer).to_le_bytes());
         self.writer.write(&footer)?;
         self.meta.size = self.writer.finish()?;
@@ -306,7 +377,7 @@ fn write_block(writer: &mut BackgroundWriter<'_>, payload: &[u8]) -> Result<Hand
     })
 }
 
-fn read_block(file: &File, handle: Handle) -> Result<Vec<u8>> {
+fn read_span(file: &File, handle: Handle) -> Result<Vec<u8>> {
     let size = usize::try_from(handle.size).map_err(|_| Error::Exhausted)?;
     let mut bytes = Vec::new();
     bytes
@@ -314,15 +385,25 @@ fn read_block(file: &File, handle: Handle) -> Result<Vec<u8>> {
         .map_err(|_| corrupt("cannot allocate table block"))?;
     bytes.resize(size, 0);
     file.read_exact_at(&mut bytes, handle.offset)?;
-    let payload_len = bytes.len() - 4;
-    let crc = u32::from_le_bytes(bytes[payload_len..].try_into().unwrap());
-    bytes.truncate(payload_len);
-    if crc != crc32fast::hash(&bytes) {
+    Ok(bytes)
+}
+
+fn checked_payload(bytes: &[u8], offset: u64) -> Result<&[u8]> {
+    let (payload, checksum) = bytes
+        .split_last_chunk::<4>()
+        .ok_or_else(|| corrupt("short table block checksum"))?;
+    if u32::from_le_bytes(*checksum) != crc32fast::hash(payload) {
         return Err(corrupt(format!(
-            "table block checksum mismatch at byte {}",
-            handle.offset
+            "table block checksum mismatch at byte {offset}"
         )));
     }
+    Ok(payload)
+}
+
+fn read_block(file: &File, handle: Handle) -> Result<Vec<u8>> {
+    let mut bytes = read_span(file, handle)?;
+    let length = checked_payload(&bytes, handle.offset)?.len();
+    bytes.truncate(length);
     Ok(bytes)
 }
 
@@ -335,10 +416,20 @@ pub(crate) struct Table {
     bloom: Bloom,
     pub(crate) bitmap: OnceLock<DeleteBitmap>,
     legacy_positions: OnceLock<Vec<u32>>,
+    pub(crate) pax: Option<PaxTable>,
 }
 
 impl Table {
+    #[cfg(test)]
     pub(crate) fn open(dir: &Path, expected: &TableMeta) -> Result<Self> {
+        Self::open_with_schema(dir, expected, None)
+    }
+
+    pub(crate) fn open_with_schema(
+        dir: &Path,
+        expected: &TableMeta,
+        schema: Option<&ColumnarSchema>,
+    ) -> Result<Self> {
         let path = path(dir, expected.id);
         let file = File::open(&path)?;
         let size = file.metadata()?.len();
@@ -355,7 +446,8 @@ impl Table {
         let index = Handle::decode(&mut footer)?;
         let bloom = Handle::decode(&mut footer)?;
         let meta = Handle::decode(&mut footer)?;
-        if footer.take(MAGIC.len())? != MAGIC
+        let magic = footer.take(MAGIC.len())?;
+        if (magic != MAGIC && magic != PAX_MAGIC)
             || footer.u32()? != crc32fast::hash(&bytes[..FOOTER_LEN - 4])
             || index.end()? != bloom.offset
             || bloom.end()? != meta.offset
@@ -391,6 +483,46 @@ impl Table {
         let mut entries: Vec<IndexEntry> = Vec::new();
         let mut input = Decoder::new(&bytes);
         let mut offset = 0;
+        let mut pax = None;
+        if magic == PAX_MAGIC {
+            let schema = schema.ok_or(Error::InvalidConfig(
+                "PAX SSTable requires its columnar schema",
+            ))?;
+            if properties.get(b"pax_layout".as_slice()) != Some(&schema.layout()) {
+                return Err(Error::InvalidConfig(
+                    "PAX SSTable layout disagrees with columnar schema",
+                ));
+            }
+            let mut stripes = Vec::new();
+            let mut pos = 0u32;
+            while offset < index.offset {
+                let stripe = Stripe::decode(&mut input, schema, pos, &mut offset, index.offset)?;
+                if entries
+                    .last()
+                    .map_or(stripe.min_key != meta.min_key, |last| {
+                        last.key >= stripe.min_key
+                    })
+                {
+                    return Err(corrupt("overlapping PAX stripe key ranges"));
+                }
+                entries.push(IndexEntry {
+                    key: stripe.max_key.clone(),
+                    handle: stripe.handles[0],
+                    first_pos: pos,
+                });
+                pos = pos
+                    .checked_add(stripe.rows as u32)
+                    .ok_or(Error::Exhausted)?;
+                stripes.push(stripe);
+            }
+            if u64::from(pos) != meta.entries {
+                return Err(corrupt("PAX stripe counts disagree with table metadata"));
+            }
+            pax = Some(PaxTable {
+                schema: schema.clone(),
+                stripes,
+            });
+        }
         while offset < index.offset {
             let key = input.bytes()?.to_vec();
             let handle = Handle::decode(&mut input)?;
@@ -412,7 +544,9 @@ impl Table {
             return Err(corrupt("table block index disagrees with range metadata"));
         }
         let legacy_positions = OnceLock::new();
-        if let Some(raw) = properties.get(b"entry_positions".as_slice()) {
+        if pax.is_some() {
+            let _ = legacy_positions.set(Vec::new());
+        } else if let Some(raw) = properties.get(b"entry_positions".as_slice()) {
             let mut input = Decoder::new(raw);
             let mut last = None;
             for entry in &mut entries {
@@ -436,7 +570,28 @@ impl Table {
             bloom,
             bitmap: OnceLock::new(),
             legacy_positions,
+            pax,
         })
+    }
+
+    pub(crate) fn pax_stripe_count(&self) -> usize {
+        self.pax.as_ref().map_or(0, |pax| pax.stripes.len())
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
+    pub(crate) fn row_block_for_scan(
+        &self,
+        slot: usize,
+        cache: Option<&BlockCache>,
+        reads: &Cell<u64>,
+    ) -> Result<(Arc<DataBlock>, u32)> {
+        Ok((
+            self.read_data(slot, cache, None, Some(reads))?,
+            self.pos(slot, 0),
+        ))
     }
 
     pub(crate) fn enable_bitmap(&self) -> Result<()> {
@@ -495,12 +650,30 @@ impl Table {
         &self,
         index: usize,
         cache: Option<&BlockCache>,
-        stats: Option<&mut crate::LookupStats>,
+        mut stats: Option<&mut crate::LookupStats>,
         reads: Option<&Cell<u64>>,
     ) -> Result<Arc<DataBlock>> {
+        if self.pax.is_some() {
+            let entries = self.pax_block(index, cache, |bytes| {
+                if bytes == 0 {
+                    if let Some(stats) = stats.as_deref_mut() {
+                        stats.cache_hits += 1;
+                    }
+                    return;
+                }
+                if let Some(stats) = stats.as_deref_mut() {
+                    stats.blocks_fetched += 1;
+                    stats.cache_misses += 1;
+                }
+                if let Some(reads) = reads {
+                    reads.set(reads.get() + 1);
+                }
+            })?;
+            return Ok(Arc::new(DataBlock::from_sorted_entries(entries)));
+        }
         let entry = &self.index[index];
         let key = (self.meta.id, entry.handle.offset);
-        if let Some(block) = cache.and_then(|cache| cache.get(key)) {
+        if let Some(CachedBlock::Row(block)) = cache.and_then(|cache| cache.get(key)) {
             if let Some(stats) = stats {
                 stats.cache_hits += 1;
             }
@@ -532,7 +705,7 @@ impl Table {
         }
         let block = Arc::new(block);
         if let Some(cache) = cache {
-            cache.insert(key, &block);
+            cache.insert(key, CachedBlock::Row(Arc::clone(&block)));
         }
         Ok(block)
     }
@@ -544,7 +717,7 @@ impl Table {
 
     #[cfg(test)]
     fn get(&self, key: &[u8], cache: &BlockCache) -> Result<Option<Entry>> {
-        self.lookup(key, cache, &mut crate::LookupStats::default(), None)
+        self.lookup(key, cache, &mut crate::LookupStats::default(), None, None)
     }
 
     pub(crate) fn lookup(
@@ -553,6 +726,7 @@ impl Table {
         cache: &BlockCache,
         stats: &mut LookupStats,
         cursor: Option<&mut lookup::Cursor>,
+        projection: Option<&LookupProjection<'_>>,
     ) -> Result<Option<Entry>> {
         if !self.meta.overlaps(key, key) {
             return Ok(None);
@@ -562,7 +736,19 @@ impl Table {
             return Ok(None);
         }
         stats.bloom_positives += 1;
-        if let Some(cursor) = cursor {
+        if self.pax.is_some() {
+            if let Some(cursor) = cursor {
+                let slot =
+                    lookup::gallop(&self.index, cursor.slot, |entry| entry.key.as_slice() < key);
+                if slot != cursor.slot {
+                    cursor.pax = None;
+                    cursor.slot = slot;
+                }
+                return self.pax_point(slot, key, cache, stats, &mut cursor.pax, projection);
+            }
+            return self.pax_point(self.index_of(key), key, cache, stats, &mut None, projection);
+        }
+        let found = if let Some(cursor) = cursor {
             let slot = lookup::gallop(&self.index, cursor.slot, |entry| entry.key.as_slice() < key);
             if slot != cursor.slot || cursor.block.is_none() {
                 cursor.block = Some(self.read_data(slot, Some(cache), Some(stats), None)?);
@@ -573,18 +759,23 @@ impl Table {
             cursor.entry = lookup::gallop(&block.entries, cursor.entry, |entry| {
                 entry.key.as_slice() < key
             });
-            return Ok(block
+            block
                 .entries
                 .get(cursor.entry)
                 .filter(|entry| entry.key == key)
-                .cloned());
+                .cloned()
+        } else {
+            let block = self.read_data(self.index_of(key), Some(cache), Some(stats), None)?;
+            block
+                .entries
+                .get(block.lower_bound(key))
+                .filter(|entry| entry.key == key)
+                .cloned()
+        };
+        match (found, projection) {
+            (Some(entry), Some(projection)) => projection.encode_row(entry).map(Some),
+            (found, _) => Ok(found),
         }
-        let block = self.read_data(self.index_of(key), Some(cache), Some(stats), None)?;
-        Ok(block
-            .entries
-            .get(block.lower_bound(key))
-            .filter(|entry| entry.key == key)
-            .cloned())
     }
 
     pub(crate) fn full_cursor(&self) -> Cursor<'_> {

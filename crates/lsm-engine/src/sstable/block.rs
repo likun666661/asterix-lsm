@@ -73,6 +73,15 @@ pub(crate) struct DataBlock {
 }
 
 impl DataBlock {
+    pub(super) fn from_sorted_entries(entries: Vec<Entry>) -> Self {
+        let restarts = (0..entries.len()).step_by(RESTART_INTERVAL).collect();
+        Self { entries, restarts }
+    }
+
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
     pub(super) fn decode(block: &[u8]) -> Result<Self> {
         let (count_at, count_bytes) = block
             .split_at_checked(block.len().saturating_sub(4))

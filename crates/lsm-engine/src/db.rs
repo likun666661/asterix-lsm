@@ -1,3 +1,6 @@
+mod columnar_scan;
+pub use columnar_scan::ColumnarScan;
+
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions, TryLockError};
@@ -11,6 +14,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::bitmap::{Location, Mutation};
 use crate::cache::BlockCache;
+use crate::columnar::{LookupProjection, ProjectedValue};
 use crate::compaction::{self, Merge, Plan, Version};
 use crate::error::corrupt;
 use crate::filter::{FilterScanMode, ScanStats, Zone};
@@ -25,10 +29,22 @@ use crate::wal::{self, Wal};
 use crate::{
     BitmapConcurrencyMode, BitmapStats, EngineConfig, Error, LookupStats, MetricsSnapshot, Result,
 };
+use crate::{ColumnarScanStats, ProjectedLookup};
 
 pub type KeyValue = (Vec<u8>, Vec<u8>);
 pub type VersionedRow = (Vec<u8>, u64, Vec<u8>);
 pub type LookupResult = (Vec<Option<Vec<u8>>>, LookupStats);
+/// A write in an atomic group. Sequence hints have the same contract as
+/// `DB::write_versioned`. Earlier writes to the same key in this group win
+/// over a supplied hint.
+pub struct BatchWrite<'a> {
+    pub key: &'a [u8],
+    pub value: Option<&'a [u8]>,
+    pub filter_key: Option<i64>,
+    pub old_filter_key: Option<i64>,
+    pub previous: Option<Option<u64>>,
+}
+
 pub type CompactionFilter = dyn Fn(&[(Vec<u8>, Vec<u8>)]) -> Result<Vec<bool>> + Send + Sync;
 
 const MAX_KEY: usize = 64 << 10;
@@ -79,7 +95,7 @@ struct Inner {
     _lock: fs::File,
     state: Mutex<State>,
     changed: Condvar,
-    cache: BlockCache,
+    cache: Arc<BlockCache>,
     bandwidth: Option<Bandwidth>,
     next_file: AtomicU64,
     compaction_filter: Option<Arc<CompactionFilter>>,
@@ -139,7 +155,11 @@ impl Inner {
             builder.push(entry)?;
         }
         let meta = builder.finish()?;
-        let table = Arc::new(Table::open(&self.dir, &meta)?);
+        let table = Arc::new(Table::open_with_schema(
+            &self.dir,
+            &meta,
+            self.config.columnar_schema.as_ref(),
+        )?);
         sync_dir(&self.dir)?;
 
         let mut state = self.state.lock();
@@ -293,7 +313,10 @@ impl Inner {
         }
         let tables = outputs
             .iter()
-            .map(|meta| Table::open(&self.dir, meta).map(Arc::new))
+            .map(|meta| {
+                Table::open_with_schema(&self.dir, meta, self.config.columnar_schema.as_ref())
+                    .map(Arc::new)
+            })
             .collect::<Result<Vec<_>>>()?;
         sync_dir(&self.dir)?;
 
@@ -501,7 +524,11 @@ impl DB {
             let tables = levels.get_mut(*level).ok_or(Error::InvalidConfig(
                 "existing table lies beyond configured levels",
             ))?;
-            tables.push(Arc::new(Table::open(&dir, meta)?));
+            tables.push(Arc::new(Table::open_with_schema(
+                &dir,
+                meta,
+                config.columnar_schema.as_ref(),
+            )?));
         }
         // File IDs are reserved concurrently, but L0 itself is always ordered
         // by flushed sequence. This remains true when the manifest is replayed.
@@ -558,7 +585,10 @@ impl DB {
         };
 
         let inner = Arc::new(Inner {
-            cache: BlockCache::new(config.block_cache_bytes, config.block_cache_shards),
+            cache: Arc::new(BlockCache::new(
+                config.block_cache_bytes,
+                config.block_cache_shards,
+            )),
             bandwidth: config.bg_io_bandwidth_mb_per_sec.map(Bandwidth::new),
             state: Mutex::new(State {
                 active,
@@ -651,14 +681,7 @@ impl DB {
         old_filter: Option<i64>,
         hint: Option<Option<u64>>,
     ) -> Result<u64> {
-        let size = key.len().saturating_add(value.map_or(0, <[u8]>::len));
-        let overhead = 17 + 8 * (usize::from(filter.is_some()) + usize::from(old_filter.is_some()));
-        if key.len() > MAX_KEY {
-            return Err(Error::RecordTooLarge(MAX_KEY));
-        }
-        if size > MAX_RECORD - overhead {
-            return Err(Error::RecordTooLarge(MAX_RECORD - overhead));
-        }
+        let (filter, size, overhead) = self.validate_write(key, value, filter, old_filter)?;
         let inner = &self.inner;
         let mut state = inner.state.lock();
         let mut pacing_wait = None;
@@ -727,6 +750,57 @@ impl DB {
             inner.fail(&mut state, &error);
             return Err(error);
         }
+        Self::publish_write(inner, &mut state, entry, old_filter, previous)?;
+        if !paced_for.is_zero() {
+            inner.counters.paced_writes.fetch_add(1, Relaxed);
+            inner
+                .counters
+                .pacing_wait_nanos
+                .fetch_add(paced_for.as_nanos() as u64, Relaxed);
+        }
+        if state.active.bytes >= inner.config.memtable_bytes
+            && let Err(error) = inner.freeze(&mut state)
+        {
+            inner.fail(&mut state, &error);
+            return Err(error);
+        }
+        Ok(seq)
+    }
+
+    fn validate_write(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        filter: Option<i64>,
+        old_filter: Option<i64>,
+    ) -> Result<(Option<i64>, usize, usize)> {
+        let filter = match (self.inner.config.columnar_schema.as_ref(), value) {
+            (Some(schema), Some(value)) => schema.filter(value, filter)?,
+            _ => filter,
+        };
+        let size = key.len().saturating_add(value.map_or(0, <[u8]>::len));
+        let overhead = 17 + 8 * (usize::from(filter.is_some()) + usize::from(old_filter.is_some()));
+        if key.len() > MAX_KEY {
+            return Err(Error::RecordTooLarge(MAX_KEY));
+        }
+        if size > MAX_RECORD - overhead {
+            return Err(Error::RecordTooLarge(MAX_RECORD - overhead));
+        }
+        Ok((filter, size, overhead))
+    }
+
+    fn publish_write(
+        inner: &Inner,
+        state: &mut State,
+        entry: Entry,
+        old_filter: Option<i64>,
+        previous: Option<u64>,
+    ) -> Result<()> {
+        let seq = entry.seq;
+        let key = &entry.key;
+        let live = entry.value.is_some();
+        let size = key.len() + entry.value.as_ref().map_or(0, Vec::len);
+        let bitmap = inner.config.bitmap_concurrency;
         state.last_seq = seq;
         if bitmap.is_some() {
             if let Some(previous) = previous {
@@ -746,14 +820,14 @@ impl DB {
                         .find(|plan| plan.contains_table(loc.table))
                     {
                         plan.side.lock().push(Mutation {
-                            key: key.to_vec(),
+                            key: key.clone(),
                             seq,
                         });
                         state.bitmap_stats.side_mutations += 1;
                     }
                 }
             }
-            if value.is_some() {
+            if live {
                 state.pending.insert(seq);
             }
         }
@@ -763,12 +837,117 @@ impl DB {
             .counters
             .logical_write_bytes
             .fetch_add(size as u64, Relaxed);
-        if !paced_for.is_zero() {
-            inner.counters.paced_writes.fetch_add(1, Relaxed);
-            inner
-                .counters
-                .pacing_wait_nanos
-                .fetch_add(paced_for.as_nanos() as u64, Relaxed);
+        Ok(())
+    }
+
+    /// Atomically append and sync one group, then publish every write under
+    /// the same state lock. The framed group is bounded by the WAL record limit.
+    pub fn write_batch(&self, writes: &[BatchWrite<'_>]) -> Result<Vec<u64>> {
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inner = &self.inner;
+        let mut group_bytes = 12usize;
+        let mut prepared = Vec::with_capacity(writes.len());
+        for write in writes {
+            let (filter, size, overhead) = self.validate_write(
+                write.key,
+                write.value,
+                write.filter_key,
+                write.old_filter_key,
+            )?;
+            group_bytes = group_bytes.saturating_add(size + overhead + 4);
+            if group_bytes > MAX_RECORD {
+                return Err(Error::RecordTooLarge(MAX_RECORD));
+            }
+            prepared.push(filter);
+        }
+        let bitmap = inner.config.bitmap_concurrency;
+        let mut state = inner.state.lock();
+        let mut group = Vec::with_capacity(writes.len());
+        loop {
+            state.writable()?;
+            if hard_stop(&inner.config, state.depth(), state.immutable.len()) {
+                let l0 = state.depth() >= inner.config.compaction.l0_stop_writes_trigger;
+                state.stalls.begin(Instant::now(), l0);
+                inner.changed.wait(&mut state);
+                continue;
+            }
+            if state.active.bytes >= inner.config.memtable_bytes {
+                if let Err(error) = inner.freeze(&mut state) {
+                    inner.fail(&mut state, &error);
+                    return Err(error);
+                }
+                continue;
+            }
+            let State { version, pacer, .. } = &mut *state;
+            let delay = pacer.delay(&inner.config, version, group_bytes, Instant::now());
+            if !delay.is_zero() {
+                inner.changed.wait_for(&mut state, delay);
+                continue;
+            }
+            let mut seen = HashMap::with_capacity(writes.len());
+            let mut locked = false;
+            for (i, (write, &filter)) in writes.iter().zip(&prepared).enumerate() {
+                let seq = state
+                    .last_seq
+                    .checked_add(i as u64 + 1)
+                    .ok_or(Error::Exhausted)?;
+                let previous = if bitmap.is_none() {
+                    None
+                } else if let Some(previous) = seen.get(write.key) {
+                    *previous
+                } else if let Some(previous) = write.previous {
+                    previous
+                } else {
+                    point_in_state(&state, write.key, &inner.cache, &mut LookupStats::default())?
+                        .filter(|entry| entry.value.is_some())
+                        .map(|entry| entry.seq)
+                };
+                if bitmap == Some(BitmapConcurrencyMode::Lock)
+                    && previous
+                        .and_then(|seq| state.locations.get(&seq))
+                        .is_some_and(|loc| {
+                            state
+                                .compactions
+                                .iter()
+                                .any(|plan| plan.contains_table(loc.table))
+                        })
+                {
+                    locked = true;
+                    break;
+                }
+                group.push((
+                    Entry {
+                        key: write.key.to_vec(),
+                        seq,
+                        value: write.value.map(<[u8]>::to_vec),
+                        filter,
+                    },
+                    write.old_filter_key,
+                    previous,
+                ));
+                seen.insert(write.key, write.value.map(|_| seq));
+            }
+            if !locked {
+                break;
+            }
+            state.bitmap_stats.lock_waits += 1;
+            group.clear();
+            inner.changed.wait(&mut state);
+        }
+        if let Err(error) = state.wal.append_batch(&group) {
+            inner.fail(&mut state, &error);
+            return Err(error);
+        }
+        let mut sequences = Vec::with_capacity(group.len());
+        for (entry, old_filter, previous) in group {
+            sequences.push(entry.seq);
+            if let Err(error) = Self::publish_write(inner, &mut state, entry, old_filter, previous)
+            {
+                inner.fail(&mut state, &error);
+                return Err(error);
+            }
         }
         if state.active.bytes >= inner.config.memtable_bytes
             && let Err(error) = inner.freeze(&mut state)
@@ -776,7 +955,18 @@ impl DB {
             inner.fail(&mut state, &error);
             return Err(error);
         }
-        Ok(seq)
+        Ok(sequences)
+    }
+
+    /// Sync active WAL records. Rotation has already synced all earlier WALs.
+    pub fn sync_wal(&self) -> Result<()> {
+        let mut state = self.inner.state.lock();
+        state.writable()?;
+        if let Err(error) = state.wal.sync() {
+            self.inner.fail(&mut state, &error);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -831,6 +1021,61 @@ impl DB {
         batch_bytes: usize,
         use_stateful_cursor: bool,
     ) -> Result<LookupResult> {
+        self.batched_lookup(sorted_keys, batch_bytes, use_stateful_cursor, None)
+    }
+
+    /// Fetch only the requested columns of matching keys. The input and
+    /// output position rules are identical to `multi_get_batched`.
+    pub fn multi_get_columnar(
+        &self,
+        sorted_keys: &[&[u8]],
+        batch_bytes: usize,
+        projected_columns: &[usize],
+    ) -> Result<ProjectedLookup> {
+        let schema = self
+            .inner
+            .config
+            .columnar_schema
+            .as_ref()
+            .ok_or(Error::InvalidConfig(
+                "projected lookup requires a columnar schema",
+            ))?;
+        if projected_columns
+            .iter()
+            .any(|&i| schema.column_type(i).is_none())
+        {
+            return Err(Error::InvalidConfig("invalid point lookup projection"));
+        }
+        let projection = LookupProjection {
+            schema,
+            columns: projected_columns,
+            stats: ColumnarScanStats {
+                column_bytes_read: vec![0; schema.columns.len()],
+                ..ColumnarScanStats::default()
+            }
+            .into(),
+        };
+        let (values, lookup_stats) =
+            self.batched_lookup(sorted_keys, batch_bytes, true, Some(&projection))?;
+        let mut column_stats = projection.stats.into_inner();
+        column_stats.primary_block_reads = lookup_stats.blocks_fetched;
+        Ok(ProjectedLookup {
+            values: values
+                .into_iter()
+                .map(|value| value.map(ProjectedValue))
+                .collect(),
+            lookup_stats,
+            column_stats,
+        })
+    }
+
+    fn batched_lookup(
+        &self,
+        sorted_keys: &[&[u8]],
+        batch_bytes: usize,
+        use_stateful_cursor: bool,
+        projection: Option<&LookupProjection<'_>>,
+    ) -> Result<LookupResult> {
         if batch_bytes == 0 || sorted_keys.windows(2).any(|pair| pair[0] > pair[1]) {
             return Err(Error::InvalidConfig(
                 "batched lookup needs sorted keys and a nonzero byte budget",
@@ -867,6 +1112,13 @@ impl DB {
             }
             let keys = &sorted_keys[start..end];
             let mut best = memory[start..end].to_vec();
+            if let Some(projection) = projection {
+                for entry in &mut best {
+                    if let Some(row) = entry.take() {
+                        *entry = Some(projection.encode_row(row)?);
+                    }
+                }
+            }
             let mut unresolved: Vec<_> =
                 (0..keys.len()).filter(|&pos| best[pos].is_none()).collect();
             let level_max: Vec<_> = version
@@ -899,6 +1151,7 @@ impl DB {
                                 &mut stats,
                                 use_stateful_cursor.then_some(&mut cursor),
                                 &mut best[pos],
+                                projection,
                             )?;
                         }
                         let remaining = lower_max[0]
@@ -933,6 +1186,7 @@ impl DB {
                             &mut stats,
                             use_stateful_cursor.then_some(&mut cursor),
                             &mut best[pos],
+                            projection,
                         )?;
                     }
                     unresolved.retain(|&pos| {
@@ -962,10 +1216,25 @@ impl DB {
     }
 
     pub fn scan_versioned(&self, start: &[u8], end: &[u8]) -> Result<Vec<VersionedRow>> {
+        let mut result = Vec::new();
+        self.visit_range_versioned(start, end, |key, seq, value| {
+            result.push((key, seq, value));
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    /// Visit an ordered snapshot without retaining materialized rows.
+    pub fn visit_range_versioned(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        mut visit: impl FnMut(Vec<u8>, u64, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
         let inner = &self.inner;
         inner.counters.range_scans.fetch_add(1, Relaxed);
         if start >= end {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let (active, immutable, version) = {
             let state = inner.state.lock();
@@ -988,13 +1257,12 @@ impl DB {
             )?));
         }
         let mut merge = Merge::new(sources)?;
-        let mut result = Vec::new();
         while let Some(entry) = merge.next()? {
             if let Some(value) = entry.value {
-                result.push((entry.key, entry.seq, value));
+                visit(entry.key, entry.seq, value)?;
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     /// Scan components with inclusive filter bounds. Returned entries with an
@@ -1292,11 +1560,12 @@ fn lookup_candidate(
     stats: &mut LookupStats,
     cursor: Option<&mut crate::lookup::Cursor>,
     best: &mut Option<Entry>,
+    projection: Option<&LookupProjection<'_>>,
 ) -> Result<()> {
     if best
         .as_ref()
         .is_none_or(|entry| entry.seq < table.meta.max_seq)
-        && let Some(entry) = table.lookup(key, cache, stats, cursor)?
+        && let Some(entry) = table.lookup(key, cache, stats, cursor, projection)?
         && best
             .as_ref()
             .is_none_or(|previous| previous.seq < entry.seq)
@@ -1314,7 +1583,7 @@ fn point_in_version(
 ) -> Result<Option<Entry>> {
     let mut best = None;
     for table in version.point_tables(key) {
-        lookup_candidate(table, key, cache, stats, None, &mut best)?;
+        lookup_candidate(table, key, cache, stats, None, &mut best, None)?;
     }
     Ok(best)
 }
@@ -1346,24 +1615,34 @@ fn recover_bitmaps(
         table.enable_bitmap()?;
         let bitmap = table.bitmap.get().unwrap();
         tables.insert(table.meta.id, bitmap);
-        let mut cursor = table.full_cursor();
-        while let Some(entry) = cursor.next() {
-            let entry = entry?;
-            let pos = cursor.ordinal;
-            let slot = latest.entry(entry.key).or_insert((0, None));
-            if entry.seq > slot.0 {
+        let mut visit = |key: &[u8], seq: u64, live: bool, pos| {
+            let slot = if let Some(slot) = latest.get_mut(key) {
+                slot
+            } else {
+                latest.entry(key.to_vec()).or_insert((0, None))
+            };
+            if seq > slot.0 {
                 if let Some(previous) = slot.1 {
                     tables[&previous.table].mark(previous.pos);
                 }
                 *slot = (
-                    entry.seq,
-                    entry.value.map(|_| Location {
+                    seq,
+                    live.then_some(Location {
                         table: table.meta.id,
                         pos,
                     }),
                 );
-            } else if entry.value.is_some() {
+            } else if live {
                 bitmap.mark(pos);
+            }
+        };
+        if table.pax.is_some() {
+            table.visit_pax_versions(visit)?;
+        } else {
+            let mut cursor = table.full_cursor();
+            while let Some(entry) = cursor.next() {
+                let entry = entry?;
+                visit(&entry.key, entry.seq, entry.value.is_some(), cursor.ordinal);
             }
         }
     }

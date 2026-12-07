@@ -16,6 +16,7 @@ pub(crate) struct Cursor {
     pub(crate) slot: usize,
     pub(crate) block: Option<Arc<DataBlock>>,
     pub(crate) entry: usize,
+    pub(crate) pax: Option<crate::sstable::pax::PointStripe>,
 }
 
 impl Cursor {
@@ -24,6 +25,7 @@ impl Cursor {
             slot: 0,
             block: None,
             entry: 0,
+            pax: None,
         }
     }
 }

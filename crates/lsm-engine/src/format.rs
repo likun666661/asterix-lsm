@@ -123,6 +123,10 @@ impl<'a> Decoder<'a> {
         self.take(len)
     }
 
+    pub(crate) fn remaining(&mut self) -> &'a [u8] {
+        std::mem::take(&mut self.0)
+    }
+
     pub(crate) fn finish(self) -> Result<()> {
         if self.0.is_empty() {
             Ok(())

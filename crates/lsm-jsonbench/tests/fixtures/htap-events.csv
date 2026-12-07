@@ -1,0 +1,13 @@
+pk,did,collection,kind,operation,time_us,raw_json
+did:a/1,did:a,app.bsky.feed.post,commit,create,10,"{""commit"":{""record"":{""text"":""alpha""}}}"
+did:a/2,did:a,app.bsky.feed.post,commit,update,90000000,"{""commit"":{""record"":{""text"":""edit""}}}"
+did:b/1,did:b,app.bsky.feed.like,commit,create,20,{}
+did:b/2,did:b,app.bsky.feed.post,commit,create,80000000,"{""commit"":{""record"":{""text"":""é\uD83D\uDC26""}}}"
+did:c/1,did:c,app.bsky.feed.post,commit,create,85000000,"{""commit"":{""record"":{""text"":""""}}}"
+did:c/2,did:c,,identity,,2,{}
+did:z/1,did:z,app.bsky.feed.follow,commit,create,91000000,{}
+did:a/3,did:a,app.bsky.feed.post,commit,create,25,"{""commit"":{""record"":{""text"":""before""}}}"
+did:a/4,did:a,app.bsky.feed.post,commit,create,15,{}
+did:z/1,did:z,app.bsky.feed.follow,commit,delete,96000000,{}
+did:a/3,did:a,app.bsky.feed.post,commit,update,82000000,"{""commit"":{""record"":{""text"":""after""}}}"
+did:a/4,did:a,app.bsky.feed.post,commit,delete,97000000,{}

@@ -1,7 +1,7 @@
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, Operator};
 
-use crate::dataset::END;
+use crate::dataset::{COLLECTION, END, KIND, OPERATION};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DidSpan {
@@ -33,10 +33,11 @@ impl TimeBounds {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Predicates {
     pub(crate) did: Option<Vec<DidSpan>>,
     pub(crate) time: Option<TimeBounds>,
+    pub(crate) equality: Vec<(usize, String)>,
 }
 
 impl Predicates {
@@ -65,7 +66,18 @@ impl Predicates {
                     return None;
                 };
                 match name {
-                    "did" => Some(Self::with_did(vec![did_span(string(literal)?, op)?])),
+                    "did" => Some(Self::with_did(vec![did_span(did_string(literal)?, op)?])),
+                    "collection" | "kind" | "operation" if op == Operator::Eq => {
+                        let column = match name {
+                            "collection" => COLLECTION,
+                            "kind" => KIND,
+                            _ => OPERATION,
+                        };
+                        Some(Self {
+                            equality: vec![(column, string(literal)?.to_owned())],
+                            ..Self::default()
+                        })
+                    }
                     "time_us" => Some(Self::with_time(time_comparison(integer(literal)?, op)?)),
                     _ => None,
                 }
@@ -74,7 +86,7 @@ impl Predicates {
                 let spans = list
                     .list
                     .iter()
-                    .map(|value| did_span(string(value)?, Operator::Eq))
+                    .map(|value| did_span(did_string(value)?, Operator::Eq))
                     .collect::<Option<_>>()?;
                 Some(Self::with_did(union(spans)))
             }
@@ -89,6 +101,7 @@ impl Predicates {
     }
 
     pub(crate) fn intersect(&mut self, other: Self) {
+        self.equality.extend(other.equality);
         if let Some(right) = other.time {
             self.time = Some(self.time.map_or(right, |left| left.intersect(right)));
         }
@@ -103,23 +116,21 @@ impl Predicates {
     fn with_did(spans: Vec<DidSpan>) -> Self {
         Self {
             did: Some(spans),
-            time: None,
+            ..Self::default()
         }
     }
 
     fn with_time(time: TimeBounds) -> Self {
         Self {
-            did: None,
             time: Some(time),
+            ..Self::default()
         }
     }
 }
 
 fn did_only(expr: &Expr) -> Option<Vec<DidSpan>> {
     let predicates = Predicates::parse(expr)?;
-    predicates
-        .time
-        .is_none()
+    (predicates.time.is_none() && predicates.equality.is_empty())
         .then_some(predicates.did)
         .flatten()
 }
@@ -138,6 +149,11 @@ fn string(expr: &Expr) -> Option<&str> {
     else {
         return None;
     };
+    Some(value)
+}
+
+fn did_string(expr: &Expr) -> Option<&str> {
+    let value = string(expr)?;
     // NUL delimits DIDs on disk, so arbitrary SQL strings containing it
     // require DataFusion's normal comparison.
     (!value.contains('\0')).then_some(value)

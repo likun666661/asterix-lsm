@@ -53,6 +53,13 @@ impl DeleteBitmap {
         })
     }
 
+    pub(crate) fn snapshot(&self) -> Vec<u64> {
+        self.words
+            .iter()
+            .map(|word| word.load(Ordering::Acquire))
+            .collect()
+    }
+
     pub(crate) fn contains(&self, pos: u32) -> bool {
         self.words[pos as usize / 64].load(Ordering::Acquire) & (1 << (pos % 64)) != 0
     }

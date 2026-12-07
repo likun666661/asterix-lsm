@@ -1,7 +1,7 @@
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, Int64Builder, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::{Session, TableProvider};
@@ -20,12 +20,15 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use datafusion::prelude::SessionContext;
-use futures::TryStreamExt;
-use lsm_engine::{KeyValue, ScanStats};
+use lsm_engine::{
+    ColumnarBatch, ColumnarScan, ColumnarScanOptions, ColumnarScanStats, PRIMARY_KEY_COLUMN,
+};
 
 use crate::BlueskyDataset;
+use crate::dataset::{COLLECTION, DID, RAW_JSON, SQL_COLUMNS, SecondaryCandidate, TIME};
+use crate::json_path;
 use crate::predicate::{DidSpan, Predicates, TimeBounds};
-use crate::row::{RowRef, utf8};
+use crate::row::{corrupt, utf8};
 
 pub struct BlueskyTableProvider {
     dataset: Arc<BlueskyDataset>,
@@ -102,20 +105,26 @@ impl TableProvider for BlueskyTableProvider {
             <[usize]>::to_vec,
         );
         let schema = Arc::new(self.schema.project(&projection)?);
+        let projection: Vec<_> = projection
+            .into_iter()
+            .map(|column| SQL_COLUMNS[column])
+            .collect();
         let mode = if let Some(spans) = predicates.did {
             ScanMode::Secondary {
                 spans,
-                time: predicates.time,
                 index_only: predicates.time.is_none()
-                    && projection.iter().all(|&column| column < 2),
+                    && predicates.equality.is_empty()
+                    && projection
+                        .iter()
+                        .all(|&column| matches!(column, PRIMARY_KEY_COLUMN | DID)),
             }
-        } else if let Some(time) = predicates.time {
-            ScanMode::Range(time)
         } else {
-            ScanMode::Full
+            ScanMode::Columnar
         };
         Ok(Arc::new(BlueskyScanExec {
             mode,
+            time: predicates.time,
+            equality: predicates.equality,
             dataset: Arc::clone(&self.dataset),
             projection,
             schema: Arc::clone(&schema),
@@ -124,7 +133,7 @@ impl TableProvider for BlueskyTableProvider {
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
                 Partitioning::UnknownPartitioning(1),
-                EmissionType::Final,
+                EmissionType::Incremental,
                 Boundedness::Bounded,
             )),
         }))
@@ -135,49 +144,15 @@ impl TableProvider for BlueskyTableProvider {
 enum ScanMode {
     Secondary {
         spans: Vec<DidSpan>,
-        time: Option<TimeBounds>,
         index_only: bool,
     },
-    Range(TimeBounds),
-    Full,
-}
-
-impl ScanMode {
-    fn read(
-        &self,
-        dataset: &BlueskyDataset,
-    ) -> lsm_engine::Result<(Vec<KeyValue>, Option<ScanStats>)> {
-        match self {
-            Self::Full => Ok((dataset.full_scan()?, None)),
-            Self::Range(time) => {
-                let (rows, stats) = dataset.range_scan(*time)?;
-                Ok((rows, Some(stats)))
-            }
-            Self::Secondary {
-                spans,
-                time,
-                index_only,
-            } => {
-                let mut rows = dataset.secondary_scan(spans, *index_only)?;
-                if let Some(time) = time {
-                    let mut error = Ok(());
-                    rows.retain(|(pk, value)| match RowRef::decode(pk, value) {
-                        Ok(row) => time.contains(row.time_us),
-                        Err(err) => {
-                            error = Err(err);
-                            false
-                        }
-                    });
-                    error?;
-                }
-                Ok((rows, None))
-            }
-        }
-    }
+    Columnar,
 }
 
 struct BlueskyScanExec {
     mode: ScanMode,
+    time: Option<TimeBounds>,
+    equality: Vec<(usize, String)>,
     dataset: Arc<BlueskyDataset>,
     projection: Vec<usize>,
     schema: SchemaRef,
@@ -195,19 +170,18 @@ impl Debug for BlueskyScanExec {
 impl DisplayAs for BlueskyScanExec {
     fn fmt_as(&self, _: DisplayFormatType, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.name())?;
+        write!(
+            formatter,
+            ": time_us={:?}, equality={:?}",
+            self.time, self.equality
+        )?;
         match &self.mode {
-            ScanMode::Full => Ok(()),
-            ScanMode::Range(bounds) => write!(
+            ScanMode::Columnar => {
+                write!(formatter, ", zone_map=true, bitmap=true, fill_cache=false")
+            }
+            ScanMode::Secondary { spans, index_only } => write!(
                 formatter,
-                ": time_us={bounds:?}, zone_map=true, bitmap=true"
-            ),
-            ScanMode::Secondary {
-                spans,
-                time,
-                index_only,
-            } => write!(
-                formatter,
-                ": did_spans={}, time_us={time:?}, batched=true, stateful=true, index_only={index_only}",
+                ", did_spans={}, batched=true, stateful=true, index_only={index_only}",
                 spans.len()
             ),
         }
@@ -217,8 +191,7 @@ impl DisplayAs for BlueskyScanExec {
 impl ExecutionPlan for BlueskyScanExec {
     fn name(&self) -> &str {
         match self.mode {
-            ScanMode::Full => "BlueskyFullScanExec",
-            ScanMode::Range(_) => "BlueskyRangeFilterScanExec",
+            ScanMode::Columnar => "BlueskyColumnarScanExec",
             ScanMode::Secondary { .. } => "BlueskySecondaryIndexExec",
         }
     }
@@ -265,106 +238,416 @@ impl ExecutionPlan for BlueskyScanExec {
         }
         let schema = Arc::clone(&self.schema);
         let projection = self.projection.clone();
-        let dataset = Arc::clone(&self.dataset);
-        let mode = self.mode.clone();
-        let metrics = self.metrics.clone();
         let limit = self.limit.unwrap_or(usize::MAX);
         let batch_size = context.session_config().batch_size().max(1);
-        let read = futures::stream::once(async move {
-            let index_only = matches!(
-                mode,
-                ScanMode::Secondary {
-                    index_only: true,
-                    ..
+        let source = match &self.mode {
+            ScanMode::Columnar => {
+                let time = self.time.unwrap_or_default();
+                let eq_filters = self
+                    .equality
+                    .iter()
+                    .map(|(i, value)| (*i, value.as_bytes()))
+                    .collect::<Vec<_>>();
+                Source::Columnar {
+                    scan: Box::new(
+                        self.dataset
+                            .columnar_scan(ColumnarScanOptions {
+                                projected_columns: &projection,
+                                filter_bounds: (time.min, time.max),
+                                eq_filters: &eq_filters,
+                                fill_cache: false,
+                            })
+                            .map_err(external)?,
+                    ),
+                    pending: None,
                 }
-            );
-            let mut rows = tokio::task::spawn_blocking(move || {
-                let before = dataset.primary_metrics().block_reads;
-                let (rows, stats) = mode.read(&dataset)?;
-                let block_reads = dataset.primary_metrics().block_reads - before;
-                MetricBuilder::new(&metrics)
-                    .counter("primary_block_reads", partition)
-                    .add(block_reads as usize);
-                if let Some(stats) = stats {
-                    for (name, count) in [
-                        ("components_total", stats.components_total),
-                        ("components_pruned", stats.components_pruned),
-                        ("bitmap_entries_skipped", stats.entries_bitmap_skipped),
-                    ] {
-                        MetricBuilder::new(&metrics)
-                            .counter(name, partition)
-                            .add(count as usize);
-                    }
-                }
-                Ok::<_, lsm_engine::Error>(rows)
-            })
-            .await
-            .map_err(external)?
-            .map_err(external)?
-            .into_iter()
-            .take(limit);
-            let batches = std::iter::from_fn(move || {
-                let rows: Vec<_> = rows.by_ref().take(batch_size).collect();
-                (!rows.is_empty()).then(|| make_batch(&schema, &projection, &rows, index_only))
-            });
-            Ok::<_, DataFusionError>(futures::stream::iter(batches))
-        })
-        .try_flatten();
+            }
+            ScanMode::Secondary { spans, index_only } => Source::Secondary {
+                dataset: Arc::clone(&self.dataset),
+                candidates: self
+                    .dataset
+                    .secondary_candidates(spans)
+                    .map_err(external)?
+                    .into_iter(),
+                time: self.time,
+                equality: self.equality.clone(),
+                index_only: *index_only,
+            },
+        };
+        let mut primary_projection = projection.clone();
+        primary_projection.extend(self.equality.iter().map(|(column, _)| *column));
+        if self.time.is_some() {
+            primary_projection.push(TIME);
+        }
+        primary_projection.retain(|column| !matches!(*column, PRIMARY_KEY_COLUMN | DID));
+        primary_projection.sort_unstable();
+        primary_projection.dedup();
+        let stream = ScanStream {
+            source,
+            schema: Arc::clone(&schema),
+            projection,
+            primary_projection,
+            limit,
+            batch_size,
+            metrics: ScanMetrics::new(&self.metrics, partition),
+        };
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&self.schema),
-            read,
+            schema,
+            futures::stream::iter(stream),
         )))
     }
 }
 
-fn make_batch(
-    schema: &SchemaRef,
-    projection: &[usize],
-    rows: &[KeyValue],
-    index_only: bool,
-) -> Result<RecordBatch> {
-    let decoded = if index_only || projection.is_empty() {
-        Vec::new()
-    } else {
-        rows.iter()
-            .map(|(pk, value)| RowRef::decode(pk, value))
-            .collect::<lsm_engine::Result<Vec<_>>>()
-            .map_err(external)?
-    };
-    let columns = projection
-        .iter()
-        .map(|&column| -> Result<ArrayRef> {
-            if index_only {
-                let values = rows
-                    .iter()
-                    .map(|(pk, did)| utf8(if column == 0 { pk } else { did }))
-                    .collect::<lsm_engine::Result<Vec<_>>>()
-                    .map_err(external)?;
-                Ok(Arc::new(StringArray::from_iter_values(values)))
-            } else if column == 5 {
-                Ok(Arc::new(Int64Array::from_iter_values(
-                    decoded.iter().map(|row| row.time_us),
-                )))
+enum Source {
+    Columnar {
+        scan: Box<ColumnarScan>,
+        pending: Option<(ColumnarBatch, usize)>,
+    },
+    Secondary {
+        dataset: Arc<BlueskyDataset>,
+        candidates: std::vec::IntoIter<SecondaryCandidate>,
+        time: Option<TimeBounds>,
+        equality: Vec<(usize, String)>,
+        index_only: bool,
+    },
+}
+
+struct ScanStream {
+    source: Source,
+    schema: SchemaRef,
+    projection: Vec<usize>,
+    primary_projection: Vec<usize>,
+    limit: usize,
+    batch_size: usize,
+    metrics: ScanMetrics,
+}
+
+impl Iterator for ScanStream {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.limit == 0 {
+            return None;
+        }
+        let result = self.next_batch();
+        match &result {
+            Some(Ok(batch)) => self.limit -= batch.num_rows(),
+            Some(Err(_)) => self.limit = 0,
+            None => (),
+        }
+        result
+    }
+}
+
+impl ScanStream {
+    fn next_batch(&mut self) -> Option<Result<RecordBatch>> {
+        let capacity = self.batch_size.min(self.limit);
+        match &mut self.source {
+            Source::Columnar { scan, pending } => {
+                if pending.is_none() {
+                    let next = scan.next();
+                    self.metrics.add(scan.stats(), true);
+                    match next? {
+                        Ok(batch) => *pending = Some((batch, 0)),
+                        Err(error) => return Some(Err(external(error))),
+                    }
+                }
+                let (batch, start) = pending.as_mut().unwrap();
+                let end = batch.selection.len().min(*start + capacity);
+                let result =
+                    columnar_batch(&self.schema, &batch.columns, &batch.selection[*start..end]);
+                *start = end;
+                if end == batch.selection.len() {
+                    *pending = None;
+                }
+                Some(result)
+            }
+            Source::Secondary {
+                dataset,
+                candidates,
+                time,
+                equality,
+                index_only,
+            } => {
+                while !candidates.as_slice().is_empty() {
+                    let selected = candidates.by_ref().take(capacity).collect::<Vec<_>>();
+                    let mut builders = builders(&self.projection, selected.len());
+                    let mut rows = 0;
+                    if *index_only {
+                        for entry in &selected {
+                            if let Err(error) =
+                                append_covered(&mut builders, &self.projection, entry)
+                            {
+                                return Some(Err(external(error)));
+                            }
+                            rows += 1;
+                        }
+                    } else {
+                        let lookup =
+                            match dataset.primary_values(&selected, &self.primary_projection) {
+                                Ok(result) => result,
+                                Err(error) => return Some(Err(external(error))),
+                            };
+                        self.metrics.add(&lookup.column_stats, false);
+                        for (entry, value) in selected.iter().zip(lookup.values) {
+                            let result = value
+                                .as_ref()
+                                .ok_or_else(|| corrupt("PKI entry has no Bluesky primary"))
+                                .and_then(|value| {
+                                    append_secondary(
+                                        &mut builders,
+                                        &self.projection,
+                                        entry,
+                                        ProjectedFields {
+                                            columns: &self.primary_projection,
+                                            value,
+                                        },
+                                        *time,
+                                        equality,
+                                    )
+                                });
+                            match result {
+                                Ok(added) => rows += usize::from(added),
+                                Err(error) => return Some(Err(external(error))),
+                            }
+                        }
+                    }
+                    if rows != 0 {
+                        return Some(finish_batch(
+                            &self.schema,
+                            builders.into_iter().map(Builder::finish).collect(),
+                            rows,
+                        ));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+const PAYLOAD_METRICS: [&str; 6] = [
+    "time_us_bytes_read",
+    "did_bytes_read",
+    "collection_bytes_read",
+    "kind_bytes_read",
+    "operation_bytes_read",
+    "raw_json_bytes_read",
+];
+
+struct ScanMetrics {
+    counters: Vec<(&'static str, datafusion::physical_plan::metrics::Count)>,
+    previous: Vec<u64>,
+}
+
+impl ScanMetrics {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        let counters: Vec<_> = [
+            "primary_block_reads",
+            "components_total",
+            "components_pruned",
+            "stripes_total",
+            "stripes_pruned",
+            "stripes_read",
+            "bitmap_entries_skipped",
+            "primary_key_bytes_read",
+            "sequence_bytes_read",
+            "column_bytes_read",
+        ]
+        .into_iter()
+        .chain(PAYLOAD_METRICS)
+        .map(|name| (name, MetricBuilder::new(metrics).counter(name, partition)))
+        .collect();
+        Self {
+            previous: vec![0; counters.len()],
+            counters,
+        }
+    }
+
+    fn add(&mut self, stats: &ColumnarScanStats, cumulative: bool) {
+        let added = [
+            stats.primary_block_reads,
+            stats.components_total,
+            stats.components_pruned,
+            stats.stripes_total,
+            stats.stripes_pruned,
+            stats.stripes_read,
+            stats.bitmap_entries_skipped,
+            stats.primary_key_bytes_read,
+            stats.sequence_bytes_read,
+            stats.column_bytes_read.iter().sum(),
+        ]
+        .into_iter()
+        .chain(stats.column_bytes_read.iter().copied());
+        for ((_, metric), (before, count)) in self
+            .counters
+            .iter()
+            .zip(self.previous.iter_mut().zip(added))
+        {
+            if cumulative {
+                metric.add((count - *before) as usize);
+                *before = count;
             } else {
-                Ok(Arc::new(StringArray::from_iter_values(decoded.iter().map(
-                    |row| match column {
-                        0 => row.pk,
-                        1 => row.did,
-                        2 => row.collection,
-                        3 => row.kind,
-                        4 => row.operation,
-                        6 => row.raw_json,
-                        _ => unreachable!("schema column"),
-                    },
-                ))))
+                metric.add(count as usize);
+            }
+        }
+    }
+}
+
+enum Builder {
+    String(StringBuilder),
+    Int64(Int64Builder),
+}
+
+impl Builder {
+    fn finish(self) -> ArrayRef {
+        match self {
+            Self::String(mut builder) => Arc::new(builder.finish()),
+            Self::Int64(mut builder) => Arc::new(builder.finish()),
+        }
+    }
+}
+
+fn builders(projection: &[usize], rows: usize) -> Vec<Builder> {
+    projection
+        .iter()
+        .map(|&column| {
+            if column == TIME {
+                Builder::Int64(Int64Builder::with_capacity(rows))
+            } else {
+                Builder::String(StringBuilder::with_capacity(
+                    rows,
+                    rows * string_capacity(column),
+                ))
             }
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
+
+fn string_capacity(column: usize) -> usize {
+    match column {
+        PRIMARY_KEY_COLUMN => 80,
+        DID => 32,
+        RAW_JSON => 512,
+        _ => 24,
+    }
+}
+
+fn columnar_batch(
+    schema: &SchemaRef,
+    columns: &[lsm_engine::ColumnChunk],
+    selection: &[u32],
+) -> Result<RecordBatch> {
+    let mut arrays = Vec::with_capacity(columns.len());
+    for (column, chunk) in schema.fields().iter().zip(columns) {
+        let array: ArrayRef = if column.data_type() == &DataType::Int64 {
+            let values = selection.iter().map(|&i| chunk.int64(i as usize));
+            Arc::new(datafusion::arrow::array::Int64Array::from_iter_values(
+                values,
+            ))
+        } else {
+            let mut builder = StringBuilder::with_capacity(
+                selection.len(),
+                selection.len()
+                    * string_capacity(match column.name().as_str() {
+                        "pk" => PRIMARY_KEY_COLUMN,
+                        "did" => DID,
+                        "raw_json" => RAW_JSON,
+                        _ => COLLECTION,
+                    }),
+            );
+            if let Some(dictionary) = chunk.dictionary() {
+                let dictionary = dictionary
+                    .iter()
+                    .map(|value| utf8(value))
+                    .collect::<lsm_engine::Result<Vec<_>>>()
+                    .map_err(external)?;
+                for &row in selection {
+                    builder.append_value(dictionary[chunk.code(row as usize)]);
+                }
+            } else {
+                for &row in selection {
+                    builder.append_value(utf8(chunk.value(row as usize)).map_err(external)?);
+                }
+            }
+            Arc::new(builder.finish())
+        };
+        arrays.push(array);
+    }
+    finish_batch(schema, arrays, selection.len())
+}
+
+fn finish_batch(schema: &SchemaRef, arrays: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new_with_options(
         Arc::clone(schema),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
     )?)
+}
+
+fn append_covered(
+    builders: &mut [Builder],
+    projection: &[usize],
+    entry: &SecondaryCandidate,
+) -> lsm_engine::Result<()> {
+    for (builder, &column) in builders.iter_mut().zip(projection) {
+        let Builder::String(builder) = builder else {
+            unreachable!("covered column type")
+        };
+        builder.append_value(utf8(if column == PRIMARY_KEY_COLUMN {
+            &entry.pk
+        } else {
+            &entry.did
+        })?);
+    }
+    Ok(())
+}
+
+struct ProjectedFields<'a> {
+    columns: &'a [usize],
+    value: &'a lsm_engine::ProjectedValue,
+}
+
+impl ProjectedFields<'_> {
+    fn get(&self, column: usize) -> &[u8] {
+        let index = self
+            .columns
+            .binary_search(&column)
+            .expect("projected column");
+        self.value.fields().nth(index).expect("projected field")
+    }
+}
+
+fn append_secondary(
+    builders: &mut [Builder],
+    projection: &[usize],
+    entry: &SecondaryCandidate,
+    fields: ProjectedFields<'_>,
+    time: Option<TimeBounds>,
+    equality: &[(usize, String)],
+) -> lsm_engine::Result<bool> {
+    let read_time = || i64::from_le_bytes(fields.get(TIME).try_into().expect("time column"));
+    if time.is_some_and(|time| !time.contains(read_time()))
+        || equality
+            .iter()
+            .any(|(column, expected)| fields.get(*column) != expected.as_bytes())
+    {
+        return Ok(false);
+    }
+    for (builder, &column) in builders.iter_mut().zip(projection) {
+        match builder {
+            Builder::String(builder) => {
+                let bytes = match column {
+                    PRIMARY_KEY_COLUMN => &entry.pk,
+                    DID => &entry.did,
+                    i => fields.get(i),
+                };
+                builder.append_value(utf8(bytes)?);
+            }
+            Builder::Int64(builder) => builder.append_value(read_time()),
+        }
+    }
+    Ok(true)
 }
 
 /// Extract a string at a dot-separated JSON object path, such as
@@ -379,19 +662,19 @@ pub fn register_json_udf(context: &SessionContext) {
             let arrays = ColumnarValue::values_to_arrays(args)?;
             let json = datafusion::arrow::array::cast::as_string_array(&arrays[0]);
             let paths = datafusion::arrow::array::cast::as_string_array(&arrays[1]);
-            let values: StringArray = json
-                .iter()
-                .zip(paths.iter())
-                .map(|(raw, path)| {
-                    let path = path?.strip_prefix("$.")?;
-                    let json: serde_json::Value = serde_json::from_str(raw?).ok()?;
-                    let value = path
-                        .split('.')
-                        .try_fold(&json, |value, field| value.get(field))?;
-                    value.as_str().map(str::to_owned)
-                })
-                .collect();
-            Ok(ColumnarValue::Array(Arc::new(values)))
+            let mut values = StringBuilder::with_capacity(json.len(), json.len() * 32);
+            for (raw, path) in json.iter().zip(paths.iter()) {
+                if let Some(value) = raw
+                    .zip(path)
+                    .and_then(|(raw, path)| json_path::extract(raw, path))
+                {
+                    value.write_to(&mut values).map_err(external)?;
+                    values.append_value("");
+                } else {
+                    values.append_null();
+                }
+            }
+            Ok(ColumnarValue::Array(Arc::new(values.finish())))
         }),
     ));
 }

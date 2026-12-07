@@ -1,0 +1,159 @@
+[
+  {
+    "id": "JQ1",
+    "rows": [
+      [
+        "app.bsky.feed.post",
+        5
+      ],
+      [
+        "",
+        1
+      ],
+      [
+        "app.bsky.feed.like",
+        1
+      ]
+    ],
+    "exact_rows": [
+      [
+        "app.bsky.feed.post",
+        5
+      ],
+      [
+        "",
+        1
+      ],
+      [
+        "app.bsky.feed.like",
+        1
+      ]
+    ]
+  },
+  {
+    "id": "JQ2",
+    "rows": [
+      [
+        "app.bsky.feed.post",
+        3,
+        3
+      ],
+      [
+        "app.bsky.feed.like",
+        1,
+        1
+      ]
+    ],
+    "exact_rows": [
+      [
+        "app.bsky.feed.post",
+        3,
+        3
+      ],
+      [
+        "app.bsky.feed.like",
+        1,
+        1
+      ]
+    ]
+  },
+  {
+    "id": "JQ3",
+    "rows": [
+      [
+        3,
+        37.666666666666664,
+        10,
+        90000000
+      ]
+    ],
+    "exact_rows": [
+      [
+        3,
+        113,
+        10,
+        90000000
+      ]
+    ]
+  },
+  {
+    "id": "JQ4",
+    "rows": [
+      [
+        3
+      ]
+    ],
+    "exact_rows": [
+      [
+        3
+      ]
+    ]
+  },
+  {
+    "id": "JQ5",
+    "rows": [
+      [
+        "",
+        1,
+        2.0
+      ],
+      [
+        "app.bsky.feed.like",
+        1,
+        2.0
+      ],
+      [
+        "app.bsky.feed.post",
+        1,
+        38.0
+      ]
+    ],
+    "exact_rows": [
+      [
+        "",
+        1,
+        2
+      ],
+      [
+        "app.bsky.feed.like",
+        1,
+        2
+      ],
+      [
+        "app.bsky.feed.post",
+        1,
+        38
+      ]
+    ]
+  },
+  {
+    "id": "JQ6",
+    "rows": [
+      [
+        4,
+        38.5
+      ]
+    ],
+    "exact_rows": [
+      [
+        4,
+        154
+      ]
+    ]
+  },
+  {
+    "id": "JQ6-json",
+    "rows": [
+      [
+        3,
+        40.333333333333336
+      ]
+    ],
+    "exact_rows": [
+      [
+        3,
+        121
+      ]
+    ]
+  }
+]

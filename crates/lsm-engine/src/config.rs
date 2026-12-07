@@ -73,6 +73,8 @@ pub struct EngineConfig {
     pub compaction: CompactionConfig,
     /// Enable live-entry maps and mutable delete bitmaps. `None` is the Stage 1 path.
     pub bitmap_concurrency: Option<crate::BitmapConcurrencyMode>,
+    /// Opt in to PAX tables. Requires mutable delete bitmaps.
+    pub columnar_schema: Option<crate::ColumnarSchema>,
 }
 
 impl Default for EngineConfig {
@@ -90,12 +92,21 @@ impl Default for EngineConfig {
             flow_control: FlowControlPolicy::default(),
             compaction: CompactionConfig::default(),
             bitmap_concurrency: None,
+            columnar_schema: None,
         }
     }
 }
 
 impl EngineConfig {
     pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(schema) = &self.columnar_schema {
+            schema.validate()?;
+            if self.bitmap_concurrency.is_none() {
+                return Err(Error::InvalidConfig(
+                    "columnar tables require mutable bitmaps",
+                ));
+            }
+        }
         let c = &self.compaction;
         if self.memtable_bytes == 0
             || self.max_imm_memtables == 0

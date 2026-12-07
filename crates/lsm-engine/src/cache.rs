@@ -8,8 +8,23 @@ use crate::sstable::block::DataBlock;
 
 type BlockKey = (u64, u64);
 
+#[derive(Clone)]
+pub(crate) enum CachedBlock {
+    Row(Arc<DataBlock>),
+    Column(Arc<Vec<u8>>),
+}
+
+impl CachedBlock {
+    fn charge(&self) -> usize {
+        match self {
+            Self::Row(block) => block.memory_size(),
+            Self::Column(bytes) => bytes.capacity() + size_of::<Vec<u8>>(),
+        }
+    }
+}
+
 struct Shard {
-    blocks: LruCache<BlockKey, (Arc<DataBlock>, usize)>,
+    blocks: LruCache<BlockKey, (CachedBlock, usize)>,
     used: usize,
     capacity: usize,
 }
@@ -60,17 +75,17 @@ impl BlockCache {
         &self.shards[hash as usize % self.shards.len()]
     }
 
-    pub(crate) fn get(&self, key: BlockKey) -> Option<Arc<DataBlock>> {
+    pub(crate) fn get(&self, key: BlockKey) -> Option<CachedBlock> {
         self.shard(key)
             .lock()
             .blocks
             .get(&key)
-            .map(|(block, _)| Arc::clone(block))
+            .map(|(block, _)| block.clone())
     }
 
-    pub(crate) fn insert(&self, key: BlockKey, block: &Arc<DataBlock>) {
+    pub(crate) fn insert(&self, key: BlockKey, block: CachedBlock) {
         let mut shard = self.shard(key).lock();
-        let charge = block.memory_size();
+        let charge = block.charge();
         if charge > shard.capacity || shard.blocks.get(&key).is_some() {
             return;
         }
@@ -78,7 +93,7 @@ impl BlockCache {
             let (_, (_, evicted)) = shard.blocks.pop_lru().expect("nonempty charged cache");
             shard.used -= evicted;
         }
-        shard.blocks.put(key, (Arc::clone(block), charge));
+        shard.blocks.put(key, (block, charge));
         shard.used += charge;
     }
 }

@@ -2,15 +2,16 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::Result;
 use crate::error::corrupt;
 use crate::format::{Decoder, Tail, put_bytes, replay, sync_dir, write_frame};
 use crate::memtable::{Entry, MemTable};
+use crate::{Error, Result};
 
 pub(crate) struct Wal {
     pub(crate) id: u64,
     file: File,
     record: Vec<u8>,
+    dirty: bool,
 }
 
 pub(crate) fn path(dir: &Path, id: u64) -> PathBuf {
@@ -30,6 +31,7 @@ impl Wal {
             id,
             file,
             record: Vec::new(),
+            dirty: false,
         })
     }
 
@@ -46,41 +48,22 @@ impl Wal {
             .open(path(dir, id))?;
         let mut table = MemTable::default();
         let tail = if newest { Tail::Wal } else { Tail::Strict };
+        let mut dirty = false;
         replay(&mut file, tail, |payload| {
-            let mut input = Decoder::new(payload);
-            let seq = input.u64()?;
-            if seq <= *last_seq {
-                return Err(corrupt("WAL sequence is not increasing"));
+            dirty = true;
+            if let Some(batch) = payload.strip_prefix(&0u64.to_le_bytes()) {
+                let mut input = Decoder::new(batch);
+                let count = input.u32()?;
+                if count == 0 {
+                    return Err(corrupt("empty WAL batch"));
+                }
+                for _ in 0..count {
+                    replay_entry(input.bytes()?, last_seq, &mut table, bitmap)?;
+                }
+                input.finish()?;
+            } else {
+                replay_entry(payload, last_seq, &mut table, bitmap)?;
             }
-            let kind = input.u8()?;
-            let key = input.bytes()?.to_vec();
-            let value = match kind & 1 {
-                0 => None,
-                1 => Some(input.bytes()?.to_vec()),
-                _ => unreachable!(),
-            };
-            if kind & !7 != 0 {
-                return Err(corrupt("unknown WAL operation"));
-            }
-            let mut optional_filter = |flag| {
-                (kind & flag != 0)
-                    .then(|| input.u64().map(|raw| raw as i64))
-                    .transpose()
-            };
-            let filter = optional_filter(2)?;
-            let old_filter = optional_filter(4)?;
-            input.finish()?;
-            table.insert(
-                Entry {
-                    key,
-                    seq,
-                    value,
-                    filter,
-                },
-                old_filter,
-                bitmap,
-            );
-            *last_seq = seq;
             Ok(())
         })?;
         Ok((
@@ -88,6 +71,7 @@ impl Wal {
                 id,
                 file,
                 record: Vec::new(),
+                dirty,
             },
             table,
         ))
@@ -100,19 +84,8 @@ impl Wal {
         sync: bool,
     ) -> Result<()> {
         self.record.clear();
-        self.record.extend_from_slice(&entry.seq.to_le_bytes());
-        self.record.push(
-            u8::from(entry.value.is_some())
-                | (u8::from(entry.filter.is_some()) << 1)
-                | (u8::from(old_filter.is_some()) << 2),
-        );
-        put_bytes(&mut self.record, &entry.key);
-        if let Some(value) = &entry.value {
-            put_bytes(&mut self.record, value);
-        }
-        for filter in [entry.filter, old_filter].into_iter().flatten() {
-            self.record.extend_from_slice(&filter.to_le_bytes());
-        }
+        encode_entry(&mut self.record, entry, old_filter);
+        self.dirty = true;
         write_frame(&mut self.file, &self.record)?;
         if sync {
             self.sync()?;
@@ -120,17 +93,138 @@ impl Wal {
         Ok(())
     }
 
+    /// One CRC-protected frame is the commit unit. A torn frame can never
+    /// replay a prefix of this group.
+    pub(crate) fn append_batch(
+        &mut self,
+        entries: &[(Entry, Option<i64>, Option<u64>)],
+    ) -> Result<()> {
+        self.record.clear();
+        self.record.extend_from_slice(&0u64.to_le_bytes());
+        self.record.extend_from_slice(
+            &u32::try_from(entries.len())
+                .map_err(|_| Error::Exhausted)?
+                .to_le_bytes(),
+        );
+        for (entry, old_filter, _) in entries {
+            let offset = self.record.len();
+            self.record.extend_from_slice(&[0; 4]);
+            encode_entry(&mut self.record, entry, *old_filter);
+            let length = (self.record.len() - offset - 4) as u32;
+            self.record[offset..offset + 4].copy_from_slice(&length.to_le_bytes());
+        }
+        self.dirty = true;
+        write_frame(&mut self.file, &self.record)?;
+        self.sync()
+    }
+
     pub(crate) fn sync(&mut self) -> Result<()> {
-        self.file.flush()?;
-        self.file.sync_data()?;
+        if self.dirty {
+            self.file.flush()?;
+            self.file.sync_data()?;
+            self.dirty = false;
+        }
         Ok(())
     }
+}
+
+fn encode_entry(out: &mut Vec<u8>, entry: &Entry, old_filter: Option<i64>) {
+    out.extend_from_slice(&entry.seq.to_le_bytes());
+    out.push(
+        u8::from(entry.value.is_some())
+            | (u8::from(entry.filter.is_some()) << 1)
+            | (u8::from(old_filter.is_some()) << 2),
+    );
+    put_bytes(out, &entry.key);
+    if let Some(value) = &entry.value {
+        put_bytes(out, value);
+    }
+    for filter in [entry.filter, old_filter].into_iter().flatten() {
+        out.extend_from_slice(&filter.to_le_bytes());
+    }
+}
+
+fn replay_entry(
+    payload: &[u8],
+    last_seq: &mut u64,
+    table: &mut MemTable,
+    bitmap: bool,
+) -> Result<()> {
+    let mut input = Decoder::new(payload);
+    let seq = input.u64()?;
+    if seq <= *last_seq {
+        return Err(corrupt("WAL sequence is not increasing"));
+    }
+    let kind = input.u8()?;
+    let key = input.bytes()?.to_vec();
+    let value = match kind & 1 {
+        0 => None,
+        1 => Some(input.bytes()?.to_vec()),
+        _ => unreachable!(),
+    };
+    if kind & !7 != 0 {
+        return Err(corrupt("unknown WAL operation"));
+    }
+    let mut optional_filter = |flag| {
+        (kind & flag != 0)
+            .then(|| input.u64().map(|raw| raw as i64))
+            .transpose()
+    };
+    let filter = optional_filter(2)?;
+    let old_filter = optional_filter(4)?;
+    input.finish()?;
+    table.insert(
+        Entry {
+            key,
+            seq,
+            value,
+            filter,
+        },
+        old_filter,
+        bitmap,
+    );
+    *last_seq = seq;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom};
+
+    #[test]
+    fn torn_batch_recovers_all_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = Wal::create(dir.path(), 1).unwrap();
+        let entry = |seq| Entry {
+            key: vec![seq as u8],
+            seq,
+            value: Some(vec![seq as u8]),
+            filter: None,
+        };
+        wal.append(&entry(1), None, true).unwrap();
+        let prefix = wal.file.stream_position().unwrap() as usize;
+        let batch = [(entry(2), None, None), (entry(3), None, None)];
+        wal.append_batch(&batch).unwrap();
+        drop(wal);
+        let file = path(dir.path(), 1);
+        let bytes = std::fs::read(&file).unwrap();
+        for end in prefix..=bytes.len() {
+            std::fs::write(&file, &bytes[..end]).unwrap();
+            let mut seq = 0;
+            let (mut wal, table) = Wal::recover(dir.path(), 1, &mut seq, true, false).unwrap();
+            if end == bytes.len() {
+                assert_eq!(seq, 3);
+                assert_eq!(table.get(&[2]), Some(&entry(2)));
+                assert_eq!(table.get(&[3]), Some(&entry(3)));
+            } else {
+                assert_eq!(seq, 1);
+                assert!(table.get(&[2]).is_none());
+                wal.append_batch(&batch).unwrap();
+                assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            }
+        }
+    }
 
     #[test]
     fn recover_every_truncation_then_append() {

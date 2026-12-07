@@ -1,4 +1,5 @@
 mod dataset;
+mod json_path;
 mod predicate;
 mod provider;
 mod row;
