@@ -20,8 +20,8 @@ impl Dataset {
     /// Validate a stable secondary snapshot and retire obsolete keys with
     /// tombstones so an older secondary version cannot reappear after merging.
     pub fn repair_secondary(&self) -> Result<RepairStats> {
-        let mut healthy = self.healthy.write();
-        Self::check(*healthy)?;
+        let _keys = self.lock_all_keys();
+        self.check()?;
         if self.strategy == MaintenanceStrategy::Eager {
             return Ok(RepairStats::default());
         }
@@ -37,7 +37,7 @@ impl Dataset {
         for (row, keep) in rows.into_iter().zip(keep) {
             if !keep {
                 if let Err(error) = self.secondary.delete(&row.key) {
-                    *healthy = false;
+                    self.poison();
                     return Err(error);
                 }
                 stats.removed += 1;

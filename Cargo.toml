@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/lsm-engine", "crates/lsm-bench", "crates/lsm-table", "crates/lsm-ch4-bench"]
+members = [
+    "crates/lsm-engine",
+    "crates/lsm-bench",
+    "crates/lsm-table",
+    "crates/lsm-ch4-bench",
+    "crates/lsm-jsonbench",
+]
 resolver = "3"
 
 [workspace.package]

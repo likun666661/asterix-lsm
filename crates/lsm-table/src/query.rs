@@ -79,8 +79,7 @@ pub struct QueryStats {
 
 impl Dataset {
     pub fn full_scan(&self) -> Result<Vec<Tweet>> {
-        let healthy = self.healthy.read();
-        Self::check(*healthy)?;
+        self.check()?;
         self.primary
             .scan(b"", END)?
             .into_iter()
@@ -89,8 +88,7 @@ impl Dataset {
     }
 
     pub fn range_scan(&self, bounds: Bounds) -> Result<(Vec<Tweet>, ScanStats)> {
-        let healthy = self.healthy.read();
-        Self::check(*healthy)?;
+        self.check()?;
         let mode = match self.strategy {
             MaintenanceStrategy::Eager => FilterScanMode::PruneOverlapOnly,
             MaintenanceStrategy::Validation => FilterScanMode::ReconcileNewer,
@@ -116,8 +114,7 @@ impl Dataset {
         navigation: Navigation,
         validation: ValidationMode,
     ) -> Result<(Vec<Tweet>, QueryStats)> {
-        let healthy = self.healthy.read();
-        Self::check(*healthy)?;
+        self.check()?;
         let mut candidates = self.index_rows(bounds)?;
         candidates.sort_unstable_by_key(|row| row.id);
         let mut stats = QueryStats {
@@ -150,8 +147,7 @@ impl Dataset {
     }
 
     pub fn query_users_index_only(&self, bounds: Bounds) -> Result<(Vec<(i64, i64)>, QueryStats)> {
-        let healthy = self.healthy.read();
-        Self::check(*healthy)?;
+        self.check()?;
         let mut candidates = self.index_rows(bounds)?;
         candidates.sort_unstable_by_key(|row| row.id);
         let mut stats = QueryStats {

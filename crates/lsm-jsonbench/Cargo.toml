@@ -1,0 +1,19 @@
+[package]
+name = "lsm-jsonbench"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.95"
+
+[dependencies]
+lsm-engine = { path = "../lsm-engine" }
+datafusion.workspace = true
+tokio.workspace = true
+async-trait = "0.1"
+csv = "1"
+flate2 = "1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

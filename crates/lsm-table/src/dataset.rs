@@ -1,14 +1,18 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::time::Duration;
 
 use lsm_engine::{
     BitmapConcurrencyMode, BitmapStats, CompactionFilter, DB, EngineConfig, Error, MetricsSnapshot,
     Result,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::record::{END, IndexStamp, corrupt, decode_key, key, secondary_key, sequence};
 use crate::{Bounds, Tweet, repair};
@@ -83,7 +87,9 @@ pub struct Dataset {
     pub(crate) strategy: MaintenanceStrategy,
     pub(crate) repair_mode: RepairMode,
     pub(crate) repair_counters: Arc<RepairCounters>,
-    pub(crate) healthy: RwLock<bool>,
+    healthy: AtomicBool,
+    stripes: [Mutex<()>; 256],
+    hash: RandomState,
     _lock: File,
 }
 
@@ -147,7 +153,9 @@ impl Dataset {
             strategy,
             repair_mode: config.repair,
             repair_counters: counters,
-            healthy: RwLock::new(true),
+            healthy: AtomicBool::new(true),
+            stripes: std::array::from_fn(|_| Mutex::new(())),
+            hash: RandomState::new(),
             _lock: lock,
         };
         dataset.reconcile_indexes()?;
@@ -173,11 +181,12 @@ impl Dataset {
     }
 
     fn mutate(&self, id: i64, record: Option<&Tweet>) -> Result<()> {
-        let mut healthy = self.healthy.write();
-        Self::check(*healthy)?;
+        let stripe = self.hash.hash_one(id) as usize % self.stripes.len();
+        let _key = self.stripes[stripe].lock();
+        self.check()?;
         let result = self.apply(id, record);
         if result.is_err() {
-            *healthy = false;
+            self.poison();
         }
         result
     }
@@ -261,8 +270,8 @@ impl Dataset {
         Ok(())
     }
 
-    pub(crate) fn check(healthy: bool) -> Result<()> {
-        if healthy {
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.healthy.load(Acquire) {
             Ok(())
         } else {
             Err(Error::Background(
@@ -271,9 +280,17 @@ impl Dataset {
         }
     }
 
+    pub(crate) fn poison(&self) {
+        self.healthy.store(false, Release);
+    }
+
+    // Maintenance takes stripes in order. A mutation holds only one stripe.
+    pub(crate) fn lock_all_keys(&self) -> [MutexGuard<'_, ()>; 256] {
+        self.stripes.each_ref().map(Mutex::lock)
+    }
+
     pub fn get(&self, id: i64) -> Result<Option<Tweet>> {
-        let healthy = self.healthy.read();
-        Self::check(*healthy)?;
+        self.check()?;
         let pk = key(id);
         self.primary
             .get(&pk)?
@@ -282,8 +299,8 @@ impl Dataset {
     }
 
     pub fn flush(&self) -> Result<()> {
-        let healthy = self.healthy.read();
-        Self::check(*healthy)?;
+        let _keys = self.lock_all_keys();
+        self.check()?;
         self.primary.flush()?;
         self.pki.flush()?;
         self.secondary.flush()

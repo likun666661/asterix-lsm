@@ -1000,6 +1000,12 @@ impl DB {
     /// Scan components with inclusive filter bounds. Returned entries with an
     /// attached filter key are checked exactly; untagged values are conservative
     /// candidates and must be checked by the caller if applicable.
+    ///
+    /// The engine snapshots the memtables and SSTable version before reading
+    /// blocks. In `PruneWithBitmap` mode it reads atomic, monotonic delete
+    /// bitmaps without blocking writers. A concurrent write can hide a
+    /// superseded disk entry from this scan even though its replacement is
+    /// newer than the scan's snapshot.
     pub fn scan_filtered(
         &self,
         min: Option<i64>,
@@ -1013,39 +1019,72 @@ impl DB {
             ));
         }
         self.inner.counters.range_scans.fetch_add(1, Relaxed);
-        let state = self.inner.state.lock();
-        let memtables: Vec<_> = std::iter::once(&state.active)
-            .chain(state.immutable.iter().map(|frozen| &frozen.table))
-            .filter(|table| table.len() != 0)
-            .collect();
-        let tables: Vec<_> = state.version.levels.iter().flatten().collect();
-        let total = (memtables.len() + tables.len()) as u64;
+        let (active, immutable, version, pending, threshold, total) = {
+            let state = self.inner.state.lock();
+            let memtables = std::iter::once(&state.active)
+                .chain(state.immutable.iter().map(|frozen| &frozen.table))
+                .filter(|table| table.len() != 0);
+            let tables = state.version.levels.iter().flatten();
+            let total = (memtables.clone().count() + tables.clone().count()) as u64;
+            if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+                return Ok((
+                    Vec::new(),
+                    ScanStats {
+                        components_total: total,
+                        components_pruned: total,
+                        ..ScanStats::default()
+                    },
+                ));
+            }
+            let threshold = if mode == FilterScanMode::ReconcileNewer {
+                memtables
+                    .map(|table| (table.zone, table.min_seq))
+                    .chain(tables.map(|table| (table.meta.zone(), table.meta.min_seq)))
+                    .filter(|(zone, _)| zone.overlaps(min, max))
+                    .map(|(_, seq)| seq)
+                    .min()
+            } else {
+                None
+            };
+            let active = if state.active.zone.overlaps(min, max)
+                || threshold.is_some_and(|seq| state.active.max_seq >= seq)
+            {
+                state.active.latest().cloned().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let pending = (mode == FilterScanMode::PruneWithBitmap).then(|| state.pending.clone());
+            (
+                active,
+                state.immutable.clone(),
+                Arc::clone(&state.version),
+                pending,
+                threshold,
+                total,
+            )
+        };
         let mut stats = ScanStats {
             components_total: total,
             ..ScanStats::default()
         };
-        if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
-            stats.components_pruned = total;
-            return Ok((Vec::new(), stats));
-        }
-        let threshold = (mode == FilterScanMode::ReconcileNewer)
-            .then(|| {
-                memtables
-                    .iter()
-                    .map(|table| (table.zone, table.min_seq))
-                    .chain(
-                        tables
-                            .iter()
-                            .map(|table| (table.meta.zone(), table.meta.min_seq)),
-                    )
-                    .filter(|(zone, _)| zone.overlaps(min, max))
-                    .map(|(_, seq)| seq)
-                    .min()
-            })
-            .flatten();
         let selected = |zone: Zone, max_seq| {
             zone.overlaps(min, max) || threshold.is_some_and(|seq| max_seq >= seq)
         };
+        let memory = std::iter::once(active.iter())
+            .filter(|entries| entries.len() != 0)
+            .map(|entries| Box::new(entries) as Box<dyn Iterator<Item = &Entry>>)
+            .chain(
+                immutable
+                    .iter()
+                    .map(|frozen| &frozen.table)
+                    .filter(|table| table.len() != 0 && selected(table.zone, table.max_seq))
+                    .map(|table| Box::new(table.latest()) as Box<dyn Iterator<Item = &Entry>>),
+            );
+        let tables = version
+            .levels
+            .iter()
+            .flatten()
+            .filter(|table| selected(table.meta.zone(), table.meta.max_seq));
         let matches = |entry: &Entry| {
             entry
                 .filter
@@ -1054,15 +1093,12 @@ impl DB {
         let reads = Cell::new(0);
         let visited = Cell::new(0);
         let mut rows = Vec::new();
-        if mode == FilterScanMode::PruneWithBitmap {
-            for table in memtables
-                .into_iter()
-                .filter(|table| selected(table.zone, table.max_seq))
-            {
+        if let Some(pending) = pending {
+            for entries in memory {
                 stats.components_scanned += 1;
-                for entry in table.latest() {
+                for entry in entries {
                     stats.entries_scanned += 1;
-                    if state.pending.contains(&entry.seq)
+                    if pending.contains(&entry.seq)
                         && matches(entry)
                         && let Some(value) = &entry.value
                     {
@@ -1070,10 +1106,7 @@ impl DB {
                     }
                 }
             }
-            for table in tables
-                .into_iter()
-                .filter(|table| selected(table.meta.zone(), table.meta.max_seq))
-            {
+            for table in tables {
                 stats.components_scanned += 1;
                 let bitmap = table.bitmap.get().unwrap();
                 let mut cursor = table.scan_cursor(&self.inner.cache, &reads);
@@ -1093,17 +1126,11 @@ impl DB {
         } else {
             let count = |_: &Result<Entry>| visited.set(visited.get() + 1);
             let mut sources: Vec<Box<dyn Iterator<Item = Result<Entry>>>> = Vec::new();
-            for table in memtables
-                .into_iter()
-                .filter(|table| selected(table.zone, table.max_seq))
-            {
+            for entries in memory {
                 stats.components_scanned += 1;
-                sources.push(Box::new(table.latest().cloned().map(Ok).inspect(count)));
+                sources.push(Box::new(entries.cloned().map(Ok).inspect(count)));
             }
-            for table in tables
-                .into_iter()
-                .filter(|table| selected(table.meta.zone(), table.meta.max_seq))
-            {
+            for table in tables {
                 stats.components_scanned += 1;
                 sources.push(Box::new(
                     table.scan_cursor(&self.inner.cache, &reads).inspect(count),

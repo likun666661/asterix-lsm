@@ -92,3 +92,90 @@ fn standalone_and_merge_remove_obsolete_secondary_candidates() {
         }
     }
 }
+
+#[test]
+fn dataset_reconcile_recovers_partial_multi_tree_crash() {
+    for strategy in [
+        MaintenanceStrategy::Eager,
+        MaintenanceStrategy::Validation,
+        MaintenanceStrategy::MutableBitmap,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = common::config(strategy);
+        let dataset = Dataset::open(dir.path(), config.clone()).unwrap();
+        let moved = common::tweet(1, 9, 100);
+        let retained = common::tweet(3, 9, 105);
+        dataset.upsert(&common::tweet(1, 7, 0)).unwrap();
+        dataset.upsert(&common::tweet(2, 7, 1)).unwrap();
+        dataset.upsert(&retained).unwrap();
+        dataset.checkpoint().unwrap();
+        drop(dataset);
+
+        // Obtain exactly the record bytes used by Dataset without relying on
+        // its private encoding. Inject the changes into primary alone.
+        let encoded = tempfile::tempdir().unwrap();
+        let other = Dataset::open(encoded.path(), config.clone()).unwrap();
+        other.upsert(&moved).unwrap();
+        other.flush().unwrap();
+        drop(other);
+        let mut primary_config = config.primary.clone();
+        primary_config.bitmap_concurrency =
+            (strategy == MaintenanceStrategy::MutableBitmap).then_some(config.bitmap_concurrency);
+        let source =
+            lsm_engine::DB::open(encoded.path().join("primary"), primary_config.clone()).unwrap();
+        let id = |id: i64| ((id as u64) ^ (1 << 63)).to_be_bytes();
+        let value = source.get(&id(1)).unwrap().unwrap();
+        let primary = lsm_engine::DB::open(dir.path().join("primary"), primary_config).unwrap();
+        primary
+            .write_versioned(&id(1), Some(&value), Some(100), Some(0), None)
+            .unwrap();
+        primary.delete_with_filter(&id(2), Some(1)).unwrap();
+        // Drop with an unflushed WAL, as after an interrupted multi-tree write.
+        drop(primary);
+
+        let dataset = Dataset::open(dir.path(), config).unwrap();
+        assert_eq!(dataset.get(1).unwrap(), Some(moved.clone()));
+        assert_eq!(dataset.get(2).unwrap(), None);
+        assert_eq!(dataset.get(3).unwrap(), Some(retained.clone()));
+        let obsolete = Bounds::closed(7, 7);
+        let live = Bounds::closed(9, 9);
+        for validation in [ValidationMode::Direct, ValidationMode::Timestamp] {
+            assert!(
+                dataset
+                    .query_users(obsolete, Navigation::BatchedStateful, validation)
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
+            assert_eq!(
+                dataset
+                    .query_users(live, Navigation::BatchedStateful, validation)
+                    .unwrap()
+                    .0,
+                vec![moved.clone(), retained.clone()]
+            );
+        }
+        assert!(
+            dataset
+                .query_users_index_only(obsolete)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            dataset.query_users_index_only(live).unwrap().0,
+            vec![(1, 9), (3, 9)]
+        );
+        assert!(
+            dataset
+                .range_scan(Bounds::closed(0, 1))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            dataset.range_scan(Bounds::closed(100, 105)).unwrap().0,
+            vec![moved, retained]
+        );
+    }
+}

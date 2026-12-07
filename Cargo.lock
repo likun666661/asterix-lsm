@@ -1940,6 +1940,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lsm-jsonbench"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "csv",
+ "datafusion",
+ "flate2",
+ "futures",
+ "lsm-engine",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "lsm-table"
 version = "0.1.0"
 dependencies = [
