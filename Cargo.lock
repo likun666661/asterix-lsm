@@ -1927,6 +1927,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lsm-ch6-bench"
+version = "0.1.0"
+dependencies = [
+ "lsm-engine",
+ "tempfile",
+]
+
+[[package]]
 name = "lsm-engine"
 version = "0.1.0"
 dependencies = [

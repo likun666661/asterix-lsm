@@ -3,12 +3,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::corrupt;
-use crate::format::{Decoder, Tail, put_bytes, replay, sync_dir, write_frame};
+use crate::format::{Decoder, HEADER, Tail, put_bytes, replay, sync_dir, write_frame};
 use crate::memtable::{Entry, MemTable};
 use crate::{Error, Result};
 
 pub(crate) struct Wal {
     pub(crate) id: u64,
+    pub(crate) bytes: usize,
     file: File,
     record: Vec<u8>,
     dirty: bool,
@@ -29,6 +30,7 @@ impl Wal {
         sync_dir(dir)?;
         Ok(Self {
             id,
+            bytes: 0,
             file,
             record: Vec::new(),
             dirty: false,
@@ -69,6 +71,7 @@ impl Wal {
         Ok((
             Self {
                 id,
+                bytes: file.metadata()?.len() as usize,
                 file,
                 record: Vec::new(),
                 dirty,
@@ -87,6 +90,7 @@ impl Wal {
         encode_entry(&mut self.record, entry, old_filter);
         self.dirty = true;
         write_frame(&mut self.file, &self.record)?;
+        self.bytes += HEADER + self.record.len();
         if sync {
             self.sync()?;
         }
@@ -115,6 +119,7 @@ impl Wal {
         }
         self.dirty = true;
         write_frame(&mut self.file, &self.record)?;
+        self.bytes += HEADER + self.record.len();
         self.sync()
     }
 

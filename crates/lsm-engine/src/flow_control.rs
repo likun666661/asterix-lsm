@@ -32,7 +32,8 @@ impl Pacer {
     ) -> Duration {
         let c = &config.compaction;
         let l0 = version.levels[0].len();
-        let debt = version.higher_debt(c) as f64 / c.l1_base_size as f64;
+        let debt =
+            version.higher_debt(c) as f64 / version.level_limit(version.first_level(), c) as f64;
         if config.flow_control == FlowControlPolicy::NoLimitHardStall
             || (l0 < c.l0_slowdown_trigger && debt < 1.0)
         {

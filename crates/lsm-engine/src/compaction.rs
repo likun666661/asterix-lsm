@@ -14,6 +14,7 @@ use crate::{CompactionConfig, CompactionSelection, Result};
 pub(crate) struct Version {
     pub(crate) levels: Vec<Vec<Arc<Table>>>,
     bytes: Vec<u64>,
+    targets: Option<LevelTargets>,
 }
 
 impl Version {
@@ -22,7 +23,64 @@ impl Version {
             .iter()
             .map(|tables| tables.iter().map(|table| table.meta.size).sum())
             .collect();
-        Self { levels, bytes }
+        Self {
+            levels,
+            bytes,
+            targets: None,
+        }
+    }
+
+    pub(crate) fn replace_levels(&self, levels: Vec<Vec<Arc<Table>>>) -> Self {
+        Self {
+            targets: self.targets,
+            ..Self::new(levels)
+        }
+    }
+
+    pub(crate) fn last_level_bytes(&self) -> u64 {
+        self.bytes[1..]
+            .iter()
+            .rfind(|&&bytes| bytes > 0)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn adjust_targets(&mut self, effective_bytes: usize, config: &CompactionConfig) {
+        let mut first = self.first_level();
+        let l1 = (effective_bytes as u64).saturating_mul(u64::from(config.level_size_multiplier));
+        while first > 1 && self.bytes[first] > l1 {
+            first -= 1;
+        }
+        // Delay removal until the next level is 1.5x smaller than the new
+        // target. Physical IDs stay stable. Compactions drain bypassed levels
+        // and send new L0 merges directly to the first remaining level.
+        while first + 1 < self.levels.len()
+            && self.bytes[first + 1] > 0
+            && u128::from(l1) * 2 > u128::from(self.bytes[first + 1]) * 3
+        {
+            first += 1;
+        }
+        self.targets = Some(LevelTargets { first, l1 });
+    }
+
+    pub(crate) fn first_level(&self) -> usize {
+        self.targets.map_or(1, |targets| targets.first)
+    }
+
+    pub(crate) fn level_limit(&self, level: usize, config: &CompactionConfig) -> u64 {
+        self.targets.map_or_else(
+            || config.level_limit(level),
+            |targets| {
+                if level < targets.first {
+                    0
+                } else {
+                    targets.l1.saturating_mul(
+                        u64::from(config.level_size_multiplier)
+                            .saturating_pow((level - targets.first) as u32),
+                    )
+                }
+            },
+        )
     }
 
     fn scores<'a>(
@@ -34,7 +92,14 @@ impl Version {
             .chain((1..self.levels.len() - 1).map(|level| {
                 (
                     level,
-                    self.bytes[level] as f64 / config.level_limit(level) as f64,
+                    if self.bytes[level] == 0 {
+                        0.0
+                    } else if level < self.first_level() {
+                        // Drain inactive shallow levels after normally eligible work.
+                        1.0
+                    } else {
+                        self.bytes[level] as f64 / self.level_limit(level, config) as f64
+                    },
                 )
             }))
             .filter(|&(_, score)| score >= 1.0)
@@ -55,7 +120,7 @@ impl Version {
 
     pub(crate) fn higher_debt(&self, config: &CompactionConfig) -> u64 {
         (1..self.levels.len() - 1)
-            .map(|level| self.bytes[level].saturating_sub(config.level_limit(level)))
+            .map(|level| self.bytes[level].saturating_sub(self.level_limit(level, config)))
             .fold(0, u64::saturating_add)
     }
 
@@ -90,8 +155,15 @@ impl Version {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LevelTargets {
+    first: usize,
+    l1: u64,
+}
+
 pub(crate) struct Plan {
     pub(crate) level: usize,
+    pub(crate) destination: usize,
     pub(crate) source: Vec<Arc<Table>>,
     pub(crate) target: Vec<Arc<Table>>,
     start: Vec<u8>,
@@ -113,7 +185,8 @@ impl Plan {
             .unwrap()
             .meta
             .max_key;
-        let target_level = &version.levels[level + 1];
+        let destination = (level + 1).max(version.first_level());
+        let target_level = &version.levels[destination];
         let first = target_level.partition_point(|table| &table.meta.max_key < start);
         let target = target_level[first..]
             .iter()
@@ -130,6 +203,7 @@ impl Plan {
             .clone();
         Self {
             level,
+            destination,
             source,
             target,
             start,
@@ -142,7 +216,10 @@ impl Plan {
         if self.level == 0 && other.level == 0 {
             return true;
         }
-        self.level.abs_diff(other.level) <= 1 && self.start <= other.end && other.start <= self.end
+        self.level <= other.destination
+            && other.level <= self.destination
+            && self.start <= other.end
+            && other.start <= self.end
     }
 
     fn overlap_ratio(&self) -> f64 {
@@ -154,7 +231,7 @@ impl Plan {
         self.source
             .iter()
             .map(|table| (self.level, table))
-            .chain(self.target.iter().map(|table| (self.level + 1, table)))
+            .chain(self.target.iter().map(|table| (self.destination, table)))
     }
 
     pub(crate) fn contains_table(&self, id: u64) -> bool {

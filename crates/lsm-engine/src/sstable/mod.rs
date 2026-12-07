@@ -12,7 +12,7 @@ use self::block::{BlockBuilder, DataBlock};
 use crate::ColumnarSchema;
 use crate::bitmap::DeleteBitmap;
 use crate::bloom::Bloom;
-use crate::cache::{BlockCache, CachedBlock};
+use crate::cache::{BlockCache, BlockKey, CacheTree, CachedBlock, ReadOrigin};
 use crate::columnar::LookupProjection;
 use crate::error::corrupt;
 use crate::filter::Zone;
@@ -408,6 +408,7 @@ fn read_block(file: &File, handle: Handle) -> Result<Vec<u8>> {
 }
 
 pub(crate) struct Table {
+    cache_tree: Arc<CacheTree>,
     pub(crate) meta: TableMeta,
     file: File,
     path: PathBuf,
@@ -422,13 +423,14 @@ pub(crate) struct Table {
 impl Table {
     #[cfg(test)]
     pub(crate) fn open(dir: &Path, expected: &TableMeta) -> Result<Self> {
-        Self::open_with_schema(dir, expected, None)
+        Self::open_with_schema(dir, expected, None, Arc::new(CacheTree::new(None, false)?))
     }
 
     pub(crate) fn open_with_schema(
         dir: &Path,
         expected: &TableMeta,
         schema: Option<&ColumnarSchema>,
+        cache_tree: Arc<CacheTree>,
     ) -> Result<Self> {
         let path = path(dir, expected.id);
         let file = File::open(&path)?;
@@ -562,6 +564,7 @@ impl Table {
             let _ = legacy_positions.set(Vec::new());
         }
         Ok(Self {
+            cache_tree,
             meta,
             file,
             path,
@@ -589,7 +592,7 @@ impl Table {
         reads: &Cell<u64>,
     ) -> Result<(Arc<DataBlock>, u32)> {
         Ok((
-            self.read_data(slot, cache, None, Some(reads))?,
+            self.read_data(slot, cache, None, Some(reads), ReadOrigin::Query)?,
             self.pos(slot, 0),
         ))
     }
@@ -643,7 +646,29 @@ impl Table {
     }
 
     fn block_at(&self, index: usize, cache: Option<&BlockCache>) -> Result<Arc<DataBlock>> {
-        self.read_data(index, cache, None, None)
+        self.read_data(index, cache, None, None, ReadOrigin::Query)
+    }
+
+    fn cache_key(&self, offset: u64) -> BlockKey {
+        (self.cache_tree.id, self.meta.id, offset)
+    }
+
+    fn record_page_read(
+        &self,
+        cache: Option<&BlockCache>,
+        key: BlockKey,
+        origin: ReadOrigin,
+        bytes: u64,
+        observe_uncached: bool,
+    ) {
+        if let Some(cache) = cache {
+            cache.record_read(Some(key), origin, bytes);
+            if origin == ReadOrigin::Query {
+                self.cache_tree.reads.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if observe_uncached && let Some(cache) = &self.cache_tree.shared {
+            cache.record_read(None, origin, bytes);
+        }
     }
 
     fn read_data(
@@ -652,9 +677,10 @@ impl Table {
         cache: Option<&BlockCache>,
         mut stats: Option<&mut crate::LookupStats>,
         reads: Option<&Cell<u64>>,
+        origin: ReadOrigin,
     ) -> Result<Arc<DataBlock>> {
         if self.pax.is_some() {
-            let entries = self.pax_block(index, cache, |bytes| {
+            let entries = self.pax_block(index, cache.map(|cache| (cache, origin)), |bytes| {
                 if bytes == 0 {
                     if let Some(stats) = stats.as_deref_mut() {
                         stats.cache_hits += 1;
@@ -667,13 +693,18 @@ impl Table {
                 }
                 if let Some(reads) = reads {
                     reads.set(reads.get() + 1);
+                    if cache.is_none()
+                        && let Some(shared) = &self.cache_tree.shared
+                    {
+                        shared.record_read(None, origin, bytes);
+                    }
                 }
             })?;
             return Ok(Arc::new(DataBlock::from_sorted_entries(entries)));
         }
         let entry = &self.index[index];
-        let key = (self.meta.id, entry.handle.offset);
-        if let Some(CachedBlock::Row(block)) = cache.and_then(|cache| cache.get(key)) {
+        let key = self.cache_key(entry.handle.offset);
+        if let Some(CachedBlock::Row(block)) = cache.and_then(|cache| cache.get(key, origin)) {
             if let Some(stats) = stats {
                 stats.cache_hits += 1;
             }
@@ -686,10 +717,8 @@ impl Table {
         if let Some(reads) = reads {
             reads.set(reads.get() + 1);
         }
-        if let Some(cache) = cache {
-            cache.record_read();
-        }
         let block = DataBlock::decode(&read_block(&self.file, entry.handle)?)?;
+        self.record_page_read(cache, key, origin, entry.handle.size, reads.is_some());
         let first = &block.entries.first().unwrap().key;
         if block.entries.last().unwrap().key != entry.key
             || (index == 0 && first != &self.meta.min_key)
@@ -705,7 +734,7 @@ impl Table {
         }
         let block = Arc::new(block);
         if let Some(cache) = cache {
-            cache.insert(key, CachedBlock::Row(Arc::clone(&block)));
+            cache.insert(key, CachedBlock::Row(Arc::clone(&block)), entry.handle.size);
         }
         Ok(block)
     }
@@ -751,7 +780,13 @@ impl Table {
         let found = if let Some(cursor) = cursor {
             let slot = lookup::gallop(&self.index, cursor.slot, |entry| entry.key.as_slice() < key);
             if slot != cursor.slot || cursor.block.is_none() {
-                cursor.block = Some(self.read_data(slot, Some(cache), Some(stats), None)?);
+                cursor.block = Some(self.read_data(
+                    slot,
+                    Some(cache),
+                    Some(stats),
+                    None,
+                    ReadOrigin::Query,
+                )?);
                 cursor.slot = slot;
                 cursor.entry = 0;
             }
@@ -765,7 +800,13 @@ impl Table {
                 .filter(|entry| entry.key == key)
                 .cloned()
         } else {
-            let block = self.read_data(self.index_of(key), Some(cache), Some(stats), None)?;
+            let block = self.read_data(
+                self.index_of(key),
+                Some(cache),
+                Some(stats),
+                None,
+                ReadOrigin::Query,
+            )?;
             block
                 .entries
                 .get(block.lower_bound(key))
@@ -788,11 +829,19 @@ impl Table {
             cache: None,
             reads: None,
             ordinal: 0,
+            origin: ReadOrigin::Query,
         }
     }
 
-    pub(crate) fn compaction_cursor(&self) -> impl Iterator<Item = Result<Entry>> + '_ {
-        let mut cursor = self.full_cursor();
+    pub(crate) fn compaction_cursor<'a>(
+        &'a self,
+        cache: Option<&'a BlockCache>,
+    ) -> impl Iterator<Item = Result<Entry>> + 'a {
+        let mut cursor = Cursor {
+            cache,
+            origin: ReadOrigin::Merge,
+            ..self.full_cursor()
+        };
         std::iter::from_fn(move || {
             loop {
                 let next = cursor.next()?;
@@ -870,6 +919,7 @@ pub(crate) struct Cursor<'a> {
     cache: Option<&'a BlockCache>,
     reads: Option<&'a Cell<u64>>,
     pub(crate) ordinal: u32,
+    origin: ReadOrigin,
 }
 
 impl Iterator for Cursor<'_> {
@@ -893,7 +943,10 @@ impl Iterator for Cursor<'_> {
         }
         let index = self.index;
         self.index += 1;
-        match self.table.read_data(index, self.cache, None, self.reads) {
+        match self
+            .table
+            .read_data(index, self.cache, None, self.reads, self.origin)
+        {
             Ok(block) => {
                 self.block = Some(block);
                 self.entry = 0;

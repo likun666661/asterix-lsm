@@ -14,10 +14,16 @@ mod format;
 mod io;
 mod lookup;
 mod manifest;
+mod memory_pool;
 mod memtable;
 mod metrics;
 mod sstable;
+mod tuner;
 mod wal;
+
+pub use cache::{BlockCache, ReadOrigin, ReadStats, TunerReadWindow};
+pub use memory_pool::{FlushPolicy, TreeMemoryStats, WriteMemoryPool};
+pub use tuner::{Derivatives, MemoryTuner, TreeCost, TunerConfig, TuningDecision, TuningReason};
 
 pub use bitmap::{BitmapConcurrencyMode, BitmapStats};
 pub use columnar::{

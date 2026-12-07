@@ -6,7 +6,7 @@ use crate::error::corrupt;
 use crate::{Error, Result};
 
 pub(crate) const MAX_RECORD: usize = 64 << 20;
-const HEADER: usize = 12;
+pub(crate) const HEADER: usize = 12;
 
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;

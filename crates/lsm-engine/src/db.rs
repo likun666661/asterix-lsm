@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use crate::bitmap::{Location, Mutation};
-use crate::cache::BlockCache;
+use crate::cache::{BlockCache, CacheTree};
 use crate::columnar::{LookupProjection, ProjectedValue};
 use crate::compaction::{self, Merge, Plan, Version};
 use crate::error::corrupt;
@@ -22,6 +22,7 @@ use crate::flow_control::{Pacer, hard_stop};
 use crate::format::{MAX_RECORD, sync_dir};
 use crate::io::Bandwidth;
 use crate::manifest::{DataFiles, Manifest, VersionEdit, Watermark};
+use crate::memory_pool::{FlushReason, TreeMemoryStats};
 use crate::memtable::{Entry, MemTable};
 use crate::metrics::{Counters, Stalls};
 use crate::sstable::{Builder, Table};
@@ -51,6 +52,8 @@ const MAX_KEY: usize = 64 << 10;
 
 struct Frozen {
     wal_id: u64,
+    wal_bytes: usize,
+    reason: FlushReason,
     table: MemTable,
 }
 
@@ -71,6 +74,7 @@ struct State {
     locations: HashMap<u64, Location>,
     pending: BTreeSet<u64>,
     bitmap_stats: BitmapStats,
+    pool_stats: TreeMemoryStats,
 }
 
 impl State {
@@ -89,13 +93,14 @@ impl State {
     }
 }
 
-struct Inner {
+pub(crate) struct Inner {
     dir: PathBuf,
     config: EngineConfig,
     _lock: fs::File,
     state: Mutex<State>,
     changed: Condvar,
     cache: Arc<BlockCache>,
+    cache_tree: Arc<CacheTree>,
     bandwidth: Option<Bandwidth>,
     next_file: AtomicU64,
     compaction_filter: Option<Arc<CompactionFilter>>,
@@ -120,16 +125,100 @@ impl Inner {
         self.changed.notify_all();
     }
 
-    fn freeze(&self, state: &mut State) -> Result<()> {
+    fn freeze(&self, state: &mut State, reason: FlushReason) -> Result<()> {
         state.wal.sync()?;
         let id = state.wal.id.checked_add(1).ok_or(Error::Exhausted)?;
         let wal = Wal::create(&self.dir, id)?;
         state.immutable.push_back(Arc::new(Frozen {
             wal_id: state.wal.id,
+            wal_bytes: state.wal.bytes,
+            reason,
             table: std::mem::take(&mut state.active),
         }));
         state.wal = wal;
+        self.publish_pool(state, 0);
         self.changed.notify_all();
+        Ok(())
+    }
+
+    fn pool_stats(&self, state: &State) -> TreeMemoryStats {
+        let mut stats = state.pool_stats.clone();
+        stats.active_mem_bytes = state.active.bytes;
+        stats.imm_mem_bytes = state
+            .immutable
+            .iter()
+            .map(|frozen| frozen.table.bytes)
+            .sum();
+        stats.min_unflushed_lsn = state
+            .immutable
+            .front()
+            .map(|frozen| frozen.table.min_seq)
+            .or_else(|| (state.active.min_seq != 0).then_some(state.active.min_seq));
+        stats.unflushed_log_bytes = state.wal.bytes
+            + state
+                .immutable
+                .iter()
+                .map(|frozen| frozen.wal_bytes)
+                .sum::<usize>();
+        let first_level = state.version.first_level();
+        stats.last_level_bytes = state.version.last_level_bytes();
+        stats.l1_target_bytes = state
+            .version
+            .level_limit(first_level, &self.config.compaction);
+        stats.disk_levels = state.version.levels.len() - first_level;
+        stats
+    }
+
+    fn publish_pool(&self, state: &State, written: usize) {
+        if let Some(pool) = &self.config.write_pool {
+            pool.publish(self.pool_stats(state), written);
+        }
+    }
+
+    fn adjust_targets(&self, state: &mut State) {
+        if let Some(pool) = &self.config.write_pool {
+            let effective = pool.effective_write_memory(state.pool_stats.tree_id);
+            Arc::make_mut(&mut state.version).adjust_targets(effective, &self.config.compaction);
+        }
+    }
+
+    pub(crate) fn refresh_pool_targets(&self) {
+        let mut state = self.state.lock();
+        if !state.closing {
+            self.adjust_targets(&mut state);
+            self.publish_pool(&state, 0);
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn flush_for_pool(&self, reason: FlushReason, oldest: Option<u64>) -> Result<()> {
+        let mut state = self.state.lock();
+        state.writable()?;
+        let current = state
+            .immutable
+            .front()
+            .map(|frozen| frozen.table.min_seq)
+            .or_else(|| (state.active.min_seq != 0).then_some(state.active.min_seq));
+        if current != oldest {
+            // The selected generation was flushed after the pool snapshot.
+            return Ok(());
+        }
+        let id = if let Some(frozen) = state.immutable.front() {
+            frozen.wal_id
+        } else if state.active.len() > 0 {
+            self.adjust_targets(&mut state);
+            if let Err(error) = self.freeze(&mut state, reason) {
+                self.fail(&mut state, &error);
+                return Err(error);
+            }
+            state.wal.id - 1
+        } else {
+            return Ok(());
+        };
+        while state.watermark.flushed_wal < id {
+            state.writable()?;
+            self.changed.wait(&mut state);
+        }
         Ok(())
     }
 
@@ -159,6 +248,7 @@ impl Inner {
             &self.dir,
             &meta,
             self.config.columnar_schema.as_ref(),
+            Arc::clone(&self.cache_tree),
         )?);
         sync_dir(&self.dir)?;
 
@@ -202,28 +292,43 @@ impl Inner {
                 watermark,
             },
         )?;
-        state.version = Arc::new(Version::new(levels));
+        state.version = Arc::new(state.version.replace_levels(levels));
         state.watermark = watermark;
         state.immutable.pop_front();
-        self.counters.flushed_bytes.fetch_add(bytes, Relaxed);
-        self.counters.flushes.fetch_add(1, Relaxed);
-        self.observe_output(&mut state, bytes, started);
-        self.changed(&mut state);
-        drop(state);
         // This WAL is obsolete even if unlink fails. Its durable watermark
         // makes recovery safe and enables another cleanup attempt at open.
         let _ = fs::remove_file(wal::path(&self.dir, frozen.wal_id));
+        self.counters.flushed_bytes.fetch_add(bytes, Relaxed);
+        self.counters.flushes.fetch_add(1, Relaxed);
+        if self.config.write_pool.is_some() {
+            state.pool_stats.flush_write_bytes += bytes;
+            match frozen.reason {
+                FlushReason::Explicit => {}
+                FlushReason::Memory => {
+                    state.pool_stats.flush_mem_bytes += bytes;
+                    state.pool_stats.flush_mem_count += 1;
+                }
+                FlushReason::Log => {
+                    state.pool_stats.flush_log_bytes += bytes;
+                    state.pool_stats.flush_log_count += 1;
+                }
+            }
+            self.publish_pool(&state, 0);
+        }
+        self.observe_output(&mut state, bytes, started);
+        self.changed(&mut state);
         Ok(())
     }
 
     fn compact(&self, plan: &Arc<Plan>) -> Result<()> {
         let started = Instant::now();
         let bitmap = self.config.bitmap_concurrency.is_some();
+        let cache = self.config.shared_cache.as_deref();
         let mut sources: Vec<Box<dyn Iterator<Item = Result<Entry>>>> = plan
             .source
             .iter()
             .map(|table| {
-                Box::new(table.compaction_cursor()) as Box<dyn Iterator<Item = Result<Entry>>>
+                Box::new(table.compaction_cursor(cache)) as Box<dyn Iterator<Item = Result<Entry>>>
             })
             .collect();
         // Destination files are non-overlapping and in key order. One stream
@@ -231,7 +336,7 @@ impl Inner {
         sources.push(Box::new(
             plan.target
                 .iter()
-                .flat_map(|table| table.compaction_cursor()),
+                .flat_map(|table| table.compaction_cursor(cache)),
         ));
         let mut merge = Merge::new(sources)?;
         let mut builder: Option<Builder<'_>> = None;
@@ -314,8 +419,13 @@ impl Inner {
         let tables = outputs
             .iter()
             .map(|meta| {
-                Table::open_with_schema(&self.dir, meta, self.config.columnar_schema.as_ref())
-                    .map(Arc::new)
+                Table::open_with_schema(
+                    &self.dir,
+                    meta,
+                    self.config.columnar_schema.as_ref(),
+                    Arc::clone(&self.cache_tree),
+                )
+                .map(Arc::new)
             })
             .collect::<Result<Vec<_>>>()?;
         sync_dir(&self.dir)?;
@@ -364,7 +474,7 @@ impl Inner {
             sync_dir(&self.dir)?;
         }
         let mut levels = state.version.levels.clone();
-        let target = plan.level + 1;
+        let target = plan.destination;
         levels[plan.level].retain(|table| !ids.contains(&table.meta.id));
         levels[target].retain(|table| !ids.contains(&table.meta.id));
         levels[target].extend(tables);
@@ -374,7 +484,11 @@ impl Inner {
             next_file_id: self.next_file.load(Relaxed),
             ..state.watermark
         };
-        let bytes = outputs.iter().map(|meta| meta.size).sum();
+        let bytes: u64 = outputs.iter().map(|meta| meta.size).sum();
+        let pages: u64 = outputs
+            .iter()
+            .map(|meta| meta.size.div_ceil(self.config.data_block_bytes as u64))
+            .sum();
         let added = outputs.into_iter().map(|meta| (target, meta)).collect();
         self.commit(
             &mut state,
@@ -387,12 +501,17 @@ impl Inner {
         for (_, table) in plan.inputs() {
             table.retire();
         }
-        state.version = Arc::new(Version::new(levels));
+        state.version = Arc::new(state.version.replace_levels(levels));
         state.watermark = watermark;
         state
             .compactions
             .retain(|active| !Arc::ptr_eq(active, plan));
         self.counters.compacted_bytes.fetch_add(bytes, Relaxed);
+        if self.config.write_pool.is_some() {
+            state.pool_stats.merge_write_bytes += bytes;
+            state.pool_stats.merge_write_pages += pages;
+            self.publish_pool(&state, 0);
+        }
         self.counters.compactions.fetch_add(1, Relaxed);
         self.counters
             .compaction_nanos
@@ -483,6 +602,7 @@ impl Inner {
 pub struct DB {
     inner: Arc<Inner>,
     workers: Vec<JoinHandle<()>>,
+    pool_attached: bool,
 }
 
 impl DB {
@@ -491,7 +611,8 @@ impl DB {
     }
 
     /// Replace rejected values with tombstones as they pass through a compaction.
-    /// The callback must not write to this DB or wait for its workers.
+    /// The callback must not write to this DB or another DB in its write pool,
+    /// or wait for its workers.
     pub fn open_with_compaction_filter(
         path: impl AsRef<Path>,
         config: EngineConfig,
@@ -519,6 +640,9 @@ impl DB {
         let (manifest, catalog) =
             Manifest::open(&dir, !files.tables.is_empty() || !files.wals.is_empty())?;
         let watermark = catalog.watermark;
+        let shared = config.shared_cache.clone();
+        let cache_tree = Arc::new(CacheTree::new(shared.clone(), config.write_pool.is_some())?);
+        let tree_id = config.tree_id.unwrap_or(cache_tree.id);
         let mut levels = vec![Vec::new(); config.compaction.levels];
         for (level, meta) in catalog.tables.values() {
             let tables = levels.get_mut(*level).ok_or(Error::InvalidConfig(
@@ -528,6 +652,7 @@ impl DB {
                 &dir,
                 meta,
                 config.columnar_schema.as_ref(),
+                Arc::clone(&cache_tree),
             )?));
         }
         // File IDs are reserved concurrently, but L0 itself is always ordered
@@ -575,7 +700,12 @@ impl DB {
                 return Err(corrupt("empty rotated WAL"));
             }
             previous = id;
-            immutable.push_back(Arc::new(Frozen { wal_id: id, table }));
+            immutable.push_back(Arc::new(Frozen {
+                wal_id: id,
+                wal_bytes: wal.bytes,
+                reason: FlushReason::Explicit,
+                table,
+            }));
         };
         files.cleanup(&dir, &catalog)?;
         let (locations, pending) = if config.bitmap_concurrency.is_some() {
@@ -585,10 +715,13 @@ impl DB {
         };
 
         let inner = Arc::new(Inner {
-            cache: Arc::new(BlockCache::new(
-                config.block_cache_bytes,
-                config.block_cache_shards,
-            )),
+            cache: shared.unwrap_or_else(|| {
+                Arc::new(BlockCache::private(
+                    config.block_cache_bytes,
+                    config.block_cache_shards,
+                ))
+            }),
+            cache_tree: Arc::clone(&cache_tree),
             bandwidth: config.bg_io_bandwidth_mb_per_sec.map(Bandwidth::new),
             state: Mutex::new(State {
                 active,
@@ -607,6 +740,11 @@ impl DB {
                 locations,
                 pending,
                 bitmap_stats: BitmapStats::default(),
+                pool_stats: TreeMemoryStats {
+                    tree_id,
+                    instance_id: cache_tree.id,
+                    ..TreeMemoryStats::default()
+                },
             }),
             next_file: AtomicU64::new(watermark.next_file_id),
             changed: Condvar::new(),
@@ -619,7 +757,17 @@ impl DB {
         let mut db = Self {
             inner,
             workers: Vec::new(),
+            pool_attached: false,
         };
+        if let Some(pool) = &db.inner.config.write_pool {
+            let state = db.inner.state.lock();
+            pool.attach(
+                Arc::downgrade(&db.inner),
+                db.inner.pool_stats(&state),
+                state.last_seq,
+            )?;
+            db.pool_attached = true;
+        }
         let inner = Arc::clone(&db.inner);
         db.workers.push(
             thread::Builder::new()
@@ -633,6 +781,10 @@ impl DB {
                     .name(format!("lsm-compact-{index}"))
                     .spawn(move || inner.compaction_worker())?,
             );
+        }
+        if let Some(pool) = &db.inner.config.write_pool {
+            pool.refresh_targets();
+            pool.enforce()?;
         }
         Ok(db)
     }
@@ -698,9 +850,19 @@ impl DB {
                 inner.changed.wait(&mut state);
                 continue;
             }
-            if state.active.bytes >= inner.config.memtable_bytes {
+            if let Some(pool) = &inner.config.write_pool
+                && pool.static_cap_reached(state.pool_stats.tree_id)
+            {
+                drop(state);
+                pool.enforce()?;
+                state = inner.state.lock();
+                continue;
+            }
+            if inner.config.write_pool.is_none()
+                && state.active.bytes >= inner.config.memtable_bytes
+            {
                 // Recovery or a configuration change can leave a full active WAL.
-                if let Err(error) = inner.freeze(&mut state) {
+                if let Err(error) = inner.freeze(&mut state, FlushReason::Explicit) {
                     inner.fail(&mut state, &error);
                     return Err(error);
                 }
@@ -739,7 +901,11 @@ impl DB {
             inner.changed.wait_for(&mut state, delay);
         };
 
-        let seq = state.last_seq.checked_add(1).ok_or(Error::Exhausted)?;
+        let seq = match &inner.config.write_pool {
+            Some(pool) => pool.next_lsn()?,
+            None => state.last_seq.checked_add(1).ok_or(Error::Exhausted)?,
+        };
+        let log_before = state.wal.bytes;
         let entry = Entry {
             key: key.to_vec(),
             seq,
@@ -750,7 +916,10 @@ impl DB {
             inner.fail(&mut state, &error);
             return Err(error);
         }
-        Self::publish_write(inner, &mut state, entry, old_filter, previous)?;
+        if let Err(error) = Self::publish_write(inner, &mut state, entry, old_filter, previous) {
+            inner.fail(&mut state, &error);
+            return Err(error);
+        }
         if !paced_for.is_zero() {
             inner.counters.paced_writes.fetch_add(1, Relaxed);
             inner
@@ -758,11 +927,19 @@ impl DB {
                 .pacing_wait_nanos
                 .fetch_add(paced_for.as_nanos() as u64, Relaxed);
         }
-        if state.active.bytes >= inner.config.memtable_bytes
-            && let Err(error) = inner.freeze(&mut state)
+        if inner.config.write_pool.is_none()
+            && state.active.bytes >= inner.config.memtable_bytes
+            && let Err(error) = inner.freeze(&mut state, FlushReason::Explicit)
         {
             inner.fail(&mut state, &error);
             return Err(error);
+        }
+        if inner.config.write_pool.is_some() {
+            inner.publish_pool(&state, state.wal.bytes - log_before);
+        }
+        drop(state);
+        if let Some(pool) = &inner.config.write_pool {
+            pool.enforce()?;
         }
         Ok(seq)
     }
@@ -873,8 +1050,18 @@ impl DB {
                 inner.changed.wait(&mut state);
                 continue;
             }
-            if state.active.bytes >= inner.config.memtable_bytes {
-                if let Err(error) = inner.freeze(&mut state) {
+            if let Some(pool) = &inner.config.write_pool
+                && pool.static_cap_reached(state.pool_stats.tree_id)
+            {
+                drop(state);
+                pool.enforce()?;
+                state = inner.state.lock();
+                continue;
+            }
+            if inner.config.write_pool.is_none()
+                && state.active.bytes >= inner.config.memtable_bytes
+            {
+                if let Err(error) = inner.freeze(&mut state, FlushReason::Explicit) {
                     inner.fail(&mut state, &error);
                     return Err(error);
                 }
@@ -936,6 +1123,17 @@ impl DB {
             group.clear();
             inner.changed.wait(&mut state);
         }
+        if let Some(pool) = &inner.config.write_pool {
+            let first = pool.reserve_lsns(group.len() as u64)?;
+            let base = state.last_seq;
+            for (index, (entry, _, previous)) in group.iter_mut().enumerate() {
+                entry.seq = first + index as u64;
+                if let Some(seq) = previous.as_mut().filter(|seq| **seq > base) {
+                    *seq = first + (*seq - base - 1);
+                }
+            }
+        }
+        let log_before = state.wal.bytes;
         if let Err(error) = state.wal.append_batch(&group) {
             inner.fail(&mut state, &error);
             return Err(error);
@@ -949,11 +1147,19 @@ impl DB {
                 return Err(error);
             }
         }
-        if state.active.bytes >= inner.config.memtable_bytes
-            && let Err(error) = inner.freeze(&mut state)
+        if inner.config.write_pool.is_none()
+            && state.active.bytes >= inner.config.memtable_bytes
+            && let Err(error) = inner.freeze(&mut state, FlushReason::Explicit)
         {
             inner.fail(&mut state, &error);
             return Err(error);
+        }
+        if inner.config.write_pool.is_some() {
+            inner.publish_pool(&state, state.wal.bytes - log_before);
+        }
+        drop(state);
+        if let Some(pool) = &inner.config.write_pool {
+            pool.enforce()?;
         }
         Ok(sequences)
     }
@@ -1424,7 +1630,7 @@ impl DB {
     }
 
     pub fn clear_block_cache(&self) {
-        self.inner.cache.clear();
+        self.inner.cache.clear_tree(self.inner.cache_tree.id);
     }
 
     /// No component overlapping this key has writes committed after `sequence`.
@@ -1450,7 +1656,7 @@ impl DB {
         while state.watermark.flushed_wal < id {
             state.writable()?;
             if state.wal.id == id && state.immutable.len() < inner.config.max_imm_memtables {
-                if let Err(error) = inner.freeze(&mut state) {
+                if let Err(error) = inner.freeze(&mut state, FlushReason::Explicit) {
                     inner.fail(&mut state, &error);
                     return Err(error);
                 }
@@ -1493,7 +1699,7 @@ impl DB {
             state.compactions.len(),
             &state.stalls,
         );
-        metrics.block_reads = inner.cache.reads();
+        metrics.block_reads = inner.cache_tree.reads.load(Relaxed);
         metrics
     }
 
@@ -1505,6 +1711,17 @@ impl DB {
     }
 
     fn shutdown(&mut self) -> Result<()> {
+        if self.pool_attached {
+            let mut state = self.inner.state.lock();
+            state.closing = true;
+            self.inner
+                .config
+                .write_pool
+                .as_ref()
+                .unwrap()
+                .detach(state.pool_stats.tree_id);
+            self.pool_attached = false;
+        }
         if self.workers.is_empty() {
             return Ok(());
         }

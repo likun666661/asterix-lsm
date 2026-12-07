@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{Handle, Table, pax_pages::Pages, read_block, write_block};
-use crate::cache::{BlockCache, CachedBlock};
+use crate::cache::{BlockCache, CachedBlock, ReadOrigin};
 use crate::columnar::{
     ColumnChunk, ColumnType, ColumnarSchema, LookupProjection, PRIMARY_KEY_COLUMN, SEQUENCE_COLUMN,
     pack_bytes,
@@ -305,7 +305,7 @@ impl Table {
         &self,
         stripe: &Stripe,
         column: usize,
-        cache: Option<&BlockCache>,
+        cache: Option<(&BlockCache, ReadOrigin)>,
         fetched: impl FnMut(u64),
     ) -> Result<ColumnChunk> {
         self.read_pax_column(stripe, column, cache, None, fetched)
@@ -315,32 +315,33 @@ impl Table {
         &self,
         stripe: &Stripe,
         column: usize,
-        cache: Option<&BlockCache>,
+        cache: Option<(&BlockCache, ReadOrigin)>,
         selection: Option<&[u32]>,
         mut fetched: impl FnMut(u64),
     ) -> Result<ColumnChunk> {
         let pax = self.pax.as_ref().unwrap();
         let kind = pax.schema.column_type(column).unwrap();
         let handle = stripe.handles[Stripe::slot(column)];
-        let key = (self.meta.id, handle.offset);
+        let key = self.cache_key(handle.offset);
         if let Some(Some(pages)) = stripe.pages.get(column) {
             return pages.read(
                 &self.file,
-                cache.map(|cache| (cache, key)),
+                cache.map(|(cache, origin)| (cache, key, origin, &self.cache_tree.reads)),
                 selection,
                 fetched,
             );
         }
-        let bytes = if let Some(CachedBlock::Column(bytes)) = cache.and_then(|cache| cache.get(key))
+        let bytes = if let Some(CachedBlock::Column(bytes)) =
+            cache.and_then(|(cache, origin)| cache.get(key, origin))
         {
             fetched(0);
             bytes
         } else {
             let bytes = Arc::new(read_block(&self.file, handle)?);
             fetched(handle.size);
-            if let Some(cache) = cache {
-                cache.record_read();
-                cache.insert(key, CachedBlock::Column(Arc::clone(&bytes)));
+            if let Some((cache, origin)) = cache {
+                self.record_page_read(Some(cache), key, origin, handle.size, false);
+                cache.insert(key, CachedBlock::Column(Arc::clone(&bytes)), handle.size);
             }
             bytes
         };
@@ -355,7 +356,7 @@ impl Table {
     fn pax_keys(
         &self,
         stripe: &Stripe,
-        cache: Option<&BlockCache>,
+        cache: Option<(&BlockCache, ReadOrigin)>,
         fetched: impl FnMut(u64),
     ) -> Result<ColumnChunk> {
         let keys = self.pax_chunk(stripe, PRIMARY_KEY_COLUMN, cache, fetched)?;
@@ -371,7 +372,7 @@ impl Table {
     pub(super) fn pax_block(
         &self,
         slot: usize,
-        cache: Option<&BlockCache>,
+        cache: Option<(&BlockCache, ReadOrigin)>,
         mut fetched: impl FnMut(u64),
     ) -> Result<Vec<Entry>> {
         let pax = self.pax.as_ref().unwrap();
@@ -454,7 +455,7 @@ impl Table {
         }
         if state.is_none() {
             *state = Some(PointStripe {
-                keys: self.pax_keys(stripe, Some(cache), |bytes| {
+                keys: self.pax_keys(stripe, Some((cache, ReadOrigin::Query)), |bytes| {
                     fetched(PRIMARY_KEY_COLUMN, bytes)
                 })?,
                 seqs: None,
@@ -467,11 +468,12 @@ impl Table {
             return Ok(None);
         }
         if state.seqs.is_none() {
-            state.seqs = Some(
-                self.pax_chunk(stripe, SEQUENCE_COLUMN, Some(cache), |bytes| {
-                    fetched(SEQUENCE_COLUMN, bytes)
-                })?,
-            );
+            state.seqs = Some(self.pax_chunk(
+                stripe,
+                SEQUENCE_COLUMN,
+                Some((cache, ReadOrigin::Query)),
+                |bytes| fetched(SEQUENCE_COLUMN, bytes),
+            )?);
         }
         let seqs = state.seqs.as_ref().unwrap();
         if let Some(projection) = projection {
@@ -489,9 +491,12 @@ impl Table {
                         i => {
                             let chunk = &mut state.values[i];
                             if chunk.is_none() {
-                                *chunk = Some(self.pax_chunk(stripe, i, Some(cache), |bytes| {
-                                    fetched(i, bytes)
-                                })?);
+                                *chunk = Some(self.pax_chunk(
+                                    stripe,
+                                    i,
+                                    Some((cache, ReadOrigin::Query)),
+                                    |bytes| fetched(i, bytes),
+                                )?);
                             }
                             put_bytes(&mut value, chunk.as_ref().unwrap().value(row));
                         }
@@ -508,8 +513,12 @@ impl Table {
         if stripe.is_live(row) {
             for (i, chunk) in state.values.iter_mut().enumerate() {
                 if chunk.is_none() {
-                    *chunk =
-                        Some(self.pax_chunk(stripe, i, Some(cache), |bytes| fetched(i, bytes))?);
+                    *chunk = Some(self.pax_chunk(
+                        stripe,
+                        i,
+                        Some((cache, ReadOrigin::Query)),
+                        |bytes| fetched(i, bytes),
+                    )?);
                 }
             }
         }
@@ -616,15 +625,26 @@ impl Table {
         let mut chunks = vec![None; stripe.handles.len()];
         let mut fetched = false;
         let mut read = |column, selected: &[u32]| {
-            self.read_pax_column(stripe, column, cache, Some(selected), |bytes| {
-                fetched |= bytes != 0;
-                stats.primary_block_reads += u64::from(bytes != 0);
-                match column {
-                    PRIMARY_KEY_COLUMN => stats.primary_key_bytes_read += bytes,
-                    SEQUENCE_COLUMN => stats.sequence_bytes_read += bytes,
-                    i => stats.column_bytes_read[i] += bytes,
-                }
-            })
+            self.read_pax_column(
+                stripe,
+                column,
+                cache.map(|cache| (cache, ReadOrigin::Query)),
+                Some(selected),
+                |bytes| {
+                    if cache.is_none()
+                        && let Some(shared) = &self.cache_tree.shared
+                    {
+                        shared.record_read(None, ReadOrigin::Query, bytes);
+                    }
+                    fetched |= bytes != 0;
+                    stats.primary_block_reads += u64::from(bytes != 0);
+                    match column {
+                        PRIMARY_KEY_COLUMN => stats.primary_key_bytes_read += bytes,
+                        SEQUENCE_COLUMN => stats.sequence_bytes_read += bytes,
+                        i => stats.column_bytes_read[i] += bytes,
+                    }
+                },
+            )
         };
 
         if let Some(column) = filter {

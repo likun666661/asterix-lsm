@@ -1,4 +1,6 @@
-use crate::{Error, Result};
+use std::sync::Arc;
+
+use crate::{BlockCache, Error, Result, WriteMemoryPool};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FlowControlPolicy {
@@ -75,6 +77,11 @@ pub struct EngineConfig {
     pub bitmap_concurrency: Option<crate::BitmapConcurrencyMode>,
     /// Opt in to PAX tables. Requires mutable delete bitmaps.
     pub columnar_schema: Option<crate::ColumnarSchema>,
+    /// Optional stable label within a write pool. Cache namespaces are unique
+    /// per open, including when a caller reuses this identifier after closing.
+    pub tree_id: Option<u64>,
+    pub shared_cache: Option<Arc<BlockCache>>,
+    pub write_pool: Option<Arc<WriteMemoryPool>>,
 }
 
 impl Default for EngineConfig {
@@ -93,6 +100,9 @@ impl Default for EngineConfig {
             compaction: CompactionConfig::default(),
             bitmap_concurrency: None,
             columnar_schema: None,
+            tree_id: None,
+            shared_cache: None,
+            write_pool: None,
         }
     }
 }

@@ -5,7 +5,9 @@ use std::fs::File;
 use std::sync::Arc;
 
 use super::{Handle, checked_payload, read_span, write_block};
-use crate::cache::{BlockCache, CachedBlock};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::cache::{BlockCache, BlockKey, CachedBlock, ReadOrigin};
 use crate::columnar::{ColumnChunk, pack_bytes};
 use crate::error::corrupt;
 use crate::format::Decoder;
@@ -131,23 +133,26 @@ impl Pages {
     pub(super) fn read(
         &self,
         file: &File,
-        cache: Option<(&BlockCache, (u64, u64))>,
+        cache: Option<(&BlockCache, BlockKey, ReadOrigin, &AtomicU64)>,
         selection: Option<&[u32]>,
         mut fetched: impl FnMut(u64),
     ) -> Result<ColumnChunk> {
         let mut chunks = vec![None; self.pages.len()];
         // A cache entry holds the full contiguous chunk. Uncached scans pin
         // only the runs of adjacent pages containing selected rows.
-        if let Some((cache, key)) = cache {
+        if let Some((cache, key, origin, reads)) = cache {
             let span = self.span(0, self.pages.len())?;
-            let bytes = if let Some(CachedBlock::Column(bytes)) = cache.get(key) {
+            let bytes = if let Some(CachedBlock::Column(bytes)) = cache.get(key, origin) {
                 fetched(0);
                 bytes
             } else {
                 let bytes = Arc::new(read_span(file, span)?);
                 fetched(span.size);
-                cache.record_read();
-                cache.insert(key, CachedBlock::Column(Arc::clone(&bytes)));
+                cache.record_read(Some(key), origin, span.size);
+                if origin == ReadOrigin::Query {
+                    reads.fetch_add(1, Relaxed);
+                }
+                cache.insert(key, CachedBlock::Column(Arc::clone(&bytes)), span.size);
                 bytes
             };
             self.decode_run(&mut chunks, 0, self.pages.len(), bytes)?;

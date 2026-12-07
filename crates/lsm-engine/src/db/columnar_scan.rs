@@ -434,7 +434,12 @@ mod tests {
         // that write, then overwrite it again in the active memtable.
         let middle = tuple(-100, b"other", &[b'y'; 800_000]);
         db.put(b"", &middle).unwrap();
-        db.inner.freeze(&mut db.inner.state.lock()).unwrap();
+        db.inner
+            .freeze(
+                &mut db.inner.state.lock(),
+                crate::memory_pool::FlushReason::Explicit,
+            )
+            .unwrap();
         let newest = tuple(100, b"post", b"new");
         db.put(b"", &newest).unwrap();
         model.insert(Vec::new(), newest);
