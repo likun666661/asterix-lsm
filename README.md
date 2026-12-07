@@ -50,6 +50,10 @@ Under **32× cache-miss mixed-burst** traffic (64 MiB dataset vs 2 MiB Block Cac
 
 **Takeaway**: Neither policy gets a free lunch. `NoLimitHardStall` absorbs write bursts into L0 with tiny write P99 (`9.1 ms`) at the cost of L0 piling up to 16 and dragging down concurrent scan throughput by 35%; `RateLimiterPacing` protects L0 depth and read throughput floor, but aggressive early pacing pushes the burst backlog into the client queue and explodes end-to-end write P99 to `3.8 s`.
 
+![Synchronized Write, L0 Depth, and Read Telemetry under 32x Cache-Miss Mixed Bursts](docs/figures/fig3_cache_miss_burst_timeseries.png)
+
+> *Figure: Synchronized per-second telemetry from Experiment 2 (32× cache-miss, 4 concurrent readers with 50% 100-key scans, 8 s × 12× write bursts). See [docs/stage1-deep-dive-report.md](docs/stage1-deep-dive-report.md) for all four figures, statistical regression, and full analysis.*
+
 ---
 
 ## Quick Start

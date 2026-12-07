@@ -149,6 +149,10 @@ flowchart TD
 | **Elastic（默认合并全部 L0）** | `8.00` | **1,287.78 writes/s** (`1.329 MB/s`) | **+62.9%** |
 | **Strict $T_0$（Chen Luo 修正）** | `3.00` | **790.72 writes/s** (`0.816 MB/s`) | 基线 |
 
+![Figure 1: Closed-System Unsustainable Throughput Inflation](figures/fig1_calibration_inflation.png)
+
+> **图 1（对应论文 Fig. 5.16–5.18）**：左图（a）展示了两组不同 L0 窗口配置下，Elastic 默认合批相比 Strict $T_0$ 标定导致的吞吐虚高幅度（+62.9% 至 +192.2%）；右图（b）为实验一 45 秒闭环标定的瞬时写吞吐时间序列，可见 12 秒预热结束后，Elastic 靠把 L0 撑满至 8 个文件再合批，系统性拉高了表观吞吐。
+
 #### （2）Phase 2 开环运行（到达率统一设为 Strict 95% = `751.18 writes/s`，总计 27,043 笔写入）
 
 | 场景 | 策略 | L0 硬停总时长 | 最长单次停顿 | Write Service P99.9 | **Write Total P99 (含排队)** | **写 >200ms / >1000ms** |
@@ -159,6 +163,10 @@ flowchart TD
 | **Write Burst（8×）** | `pacing` | **`0.210 s`** (-95%) | **`143 ms`** | **`35.0 ms`** | `1,674.6 ms` | `37.28%` / `13.70%` |
 | **Mixed Burst（8×）** | `hard-stall` | `3.225 s` | `598 ms` | `55.3 ms` | **`506.2 ms`** | `12.41%` / **`0.00%`** |
 | **Mixed Burst（8×）** | `pacing` | **`0.317 s`** (-90%) | **`171 ms`** | **`38.9 ms`** | `1,377.8 ms` | `38.34%` / `12.62%` |
+
+![Figure 2: Write-Only Burst Service vs End-to-End Latency and Stall Trade-Off](figures/fig2_burst_latency_and_stalls.png)
+
+> **图 2（对应论文 Fig. 5.10）**：左图（a）在对数坐标下同时对比了 Service Latency（虚线）与 Total End-to-End Latency（实线）——Pacing 成功将单次写入服务 P99.9 从 `56.3 ms` 压低至 `35.0 ms`，却因把积压转嫁到开环队列而将端到端 P99 从 `592 ms` 恶化 2.8 倍至 `1,675 ms`；右图（b）直观呈现了“内部 L0 硬停时长暴降 90%–95%”与“外部写 SLA 违约率暴涨 3×”的零和博弈。
 
 **实验一洞察**：
 1. 按 Strict 吞吐的 95% 跑稳态，两种策略均 **0 硬停、写 P99 仅 9.3–9.4 ms**，证明 Strict 标定精确命中了可持续吞吐边界。
@@ -194,6 +202,10 @@ flowchart TD
 
 #### （3）决定性证据：第 58s → 64s 每秒级时间序列对撞
 
+![Figure 3: Experiment 2 Synchronized Write, L0 Depth, and Read Telemetry](figures/fig3_cache_miss_burst_timeseries.png)
+
+> **图 3（32× 缓存击穿混合突发三联遥测主图）**：共享时间轴同步展示（a）瞬时写吞吐、（b）L0 文件深度与（c）并发混合读吞吐（50% 100-key Range Scan）。阴影区为两波 8 秒 12× 突发窗口。在第二波突发期（56–64 s），`NoLimitHardStall` 依靠 L0 一路飙升至停写天花板 `16` 完美吸收写入脉冲，但直接引发并发读吞吐断崖式砸穿至 `35.4k ops/s`；`RateLimiterPacing` 将 L0 死死压在 `6–8` 并守住了 `47.5k ops/s` 读谷底（+34%），但代价是写入被削峰并在 64 s 后拖出长达 `3.91 s` 的排空长尾。
+
 从 [stage1-cache-miss-mixed-timeseries.csv](stage1-cache-miss-mixed-timeseries.csv) 截取第二波 12× 突发爬坡的逐秒遥测：
 
 | 时刻 | `hard-stall` L0 深度 | `hard-stall` 读吞吐 (ops/s) | `pacing` L0 深度 | `pacing` 读吞吐 (ops/s) |
@@ -204,6 +216,10 @@ flowchart TD
 | `t=62s` | `11` | `48,537` | `8` | `47,540` |
 | `t=63s` | `13` | `43,938` | `7` | `52,708` |
 | `t=64s` | **`16`（硬停 331 ms）** | **`35,430`（暴跌 -35%）** | **`6`** | **`49,101`（保持平稳）** |
+
+![Figure 4: Write Over-Throttling Penalty vs Empirical Cost of L0 Depth on Reads](figures/fig4_l0_read_vs_write_tradeoff.png)
+
+> **图 4（写队列惩罚 vs L0 读放大实证量化）**：左图（a）展示实验二端到端写延迟分位数对比，激进 Pacing 将写 P99 从 `9.10 ms` 放大 420 倍至 `3,818.9 ms`；右图（b）将全部 1 秒采样点的 `l0_files` 与并发读吞吐做线性回归拟合，定量给出 **每多堆积 1 个 L0 文件，缓存击穿混合读吞吐平均下降 `2.86 kops/s`（$R^2 = 0.48$）** 的经验斜率。
 
 这 6 秒的曲线几乎可以当作 LSM 流控的教科书插图：
 - **`NoLimitHardStall`**：把 `L0 = 0..16` 当成天然蓄水池，几乎零延迟吞下了整波 8 秒 12× 突发（写 P99 仅 `9.10 ms`）；但随着 L0 从 6 涨到 16，4 个并发读线程的 100-key Range Scan 必须同时归并越来越多重叠 L0 文件，**瞬时读吞吐随 L0 深度几乎呈线性断崖下跌，从 `54.6k` 砸到 `35.4k`（-35%）**。需要特别指出：本机仍有 macOS APFS OS Page Cache 兜底，如果放在生产级 `O_DIRECT` 裸盘或云盘环境，这 16 个 L0 带来的物理读放大冲击会比 `-35%` 剧烈得多。
@@ -257,6 +273,9 @@ cargo run --release -p lsm-bench -- \
   --normal-secs 24 --burst-secs 8 --burst-ratio 12 \
   --csv docs/stage1-cache-miss-mixed-timeseries.csv \
   --report docs/stage1-cache-miss-mixed-report.md
+
+# 4. 重新生成全部 300 DPI 论文级图表
+uv run --with matplotlib --with numpy scripts/plot_figures.py
 ```
 
 ---
