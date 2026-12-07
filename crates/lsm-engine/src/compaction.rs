@@ -2,6 +2,10 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
+
+use crate::bitmap::Mutation;
+
 use crate::memtable::Entry;
 use crate::sstable::Table;
 use crate::{CompactionConfig, CompactionSelection, Result};
@@ -92,6 +96,7 @@ pub(crate) struct Plan {
     pub(crate) target: Vec<Arc<Table>>,
     start: Vec<u8>,
     end: Vec<u8>,
+    pub(crate) side: Mutex<Vec<Mutation>>,
 }
 
 impl Plan {
@@ -129,6 +134,7 @@ impl Plan {
             target,
             start,
             end,
+            side: Mutex::default(),
         }
     }
 
@@ -149,6 +155,10 @@ impl Plan {
             .iter()
             .map(|table| (self.level, table))
             .chain(self.target.iter().map(|table| (self.level + 1, table)))
+    }
+
+    pub(crate) fn contains_table(&self, id: u64) -> bool {
+        self.inputs().any(|(_, table)| table.meta.id == id)
     }
 }
 
@@ -281,6 +291,7 @@ mod tests {
                         key: vec![key],
                         seq: id,
                         value: Some(vec![key]),
+                        filter: None,
                     })
                     .unwrap();
             }

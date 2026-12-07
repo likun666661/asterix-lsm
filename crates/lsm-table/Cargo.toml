@@ -1,0 +1,17 @@
+[package]
+name = "lsm-table"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.95"
+
+[dependencies]
+lsm-engine = { path = "../lsm-engine" }
+datafusion.workspace = true
+tokio.workspace = true
+futures = "0.3"
+async-trait = "0.1"
+parking_lot = "0.12"
+
+[dev-dependencies]
+tempfile = "3"
+proptest = "1"

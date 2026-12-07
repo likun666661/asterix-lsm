@@ -80,10 +80,25 @@ cargo run --release -p lsm-bench -- \
 - [docs/stage1-deep-dive-report.md](docs/stage1-deep-dive-report.md) — Comprehensive Chinese deep-dive report (background, theory, experiments, selection guide)
 - [docs/stage1-benchmark-report.md](docs/stage1-benchmark-report.md) & [CSV](docs/stage1-benchmark-timeseries.csv) — Experiment 1 raw benchmark data
 - [docs/stage1-cache-miss-mixed-report.md](docs/stage1-cache-miss-mixed-report.md) & [CSV](docs/stage1-cache-miss-mixed-timeseries.csv) — Experiment 2 (32× cache-miss mixed burst) raw data
+- [SPEC-STAGE2.md](SPEC-STAGE2.md) and [Stage 2 benchmark report](docs/stage2-benchmark-report.md) — query plans, measurements, and linked CSVs
+
+## Stage 2: Indexed Tweets and SQL
+
+`lsm-table::Dataset` exposes `upsert`, `delete`, primary-key lookup, user-index lookups, and timestamp scans. Register an `AsterixTableProvider` constructed from `Arc<Dataset>` with a DataFusion `SessionContext` to query the four-column `tweets` schema. The full workspace needs Rust 1.95 or newer for DataFusion; the Stage 1 engine remains dependency-light.
+
+- **Eager** removes obsolete secondary keys on write and widens a timestamp zone with the old and new timestamps.
+- **Validation** writes without storage lookups; reads validate against either the primary tree or the narrow PKI. Optional merge and standalone repair retire stale secondary keys.
+- **MutableBitmap** uses the previous primary sequence from the PKI to locate and invalidate the disk entry without fetching its payload. Lock CC waits on compactions that own that entry; SideFile CC carries sequenced invalidations into the output before publishing the manifest edit.
+
+The primary tree is authoritative on reopen. Auxiliary entries are reconciled with it, and bitmap checkpoints are verified against the surviving WAL and SSTable versions. Recovery performs a scan; checkpoint sidecars are not an independent source of deletion truth. The dataset serializes mutations across trees and supports a single process per dataset directory.
+
+```sh
+PATH="$HOME/.cargo/bin:$PATH" cargo run --release -p lsm-ch4-bench -- --output docs
+```
 
 ## Roadmap
 
 - [x] **Stage 1**: Partitioned Leveling LSM core + Ch. 5 two-phase benchmark harness + Theorem 5.1 vs Pacing empirical study
-- [ ] **Stage 2**: Ch. 4 auxiliary structures — Mutable Delete-Bitmap + Side-file lock-free compaction concurrency, Range Filter pruning, Secondary Index Batched Point Lookup, and Apache DataFusion integration
+- [x] **Stage 2**: Ch. 4 auxiliary structures — Mutable Delete-Bitmap + Side-file compaction concurrency, Range Filter pruning, Secondary Index Batched Point Lookup, and Apache DataFusion integration
 - [ ] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool, `Min-LSN` flush policy, and white-box online Memory Tuner (analytical derivative + simulated ghost cache)
 - [ ] **Stage 4**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & columnar SSTable experiments

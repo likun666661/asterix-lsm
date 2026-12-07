@@ -1,4 +1,5 @@
-use std::collections::{HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::bitmap::{Location, Mutation};
 use crate::cache::BlockCache;
 use crate::compaction::{self, Merge, Plan, Version};
 use crate::error::corrupt;
+use crate::filter::{FilterScanMode, ScanStats, Zone};
 use crate::flow_control::{Pacer, hard_stop};
 use crate::format::{MAX_RECORD, sync_dir};
 use crate::io::Bandwidth;
@@ -19,9 +22,14 @@ use crate::memtable::{Entry, MemTable};
 use crate::metrics::{Counters, Stalls};
 use crate::sstable::{Builder, Table};
 use crate::wal::{self, Wal};
-use crate::{EngineConfig, Error, MetricsSnapshot, Result};
+use crate::{
+    BitmapConcurrencyMode, BitmapStats, EngineConfig, Error, LookupStats, MetricsSnapshot, Result,
+};
 
 pub type KeyValue = (Vec<u8>, Vec<u8>);
+pub type VersionedRow = (Vec<u8>, u64, Vec<u8>);
+pub type LookupResult = (Vec<Option<Vec<u8>>>, LookupStats);
+pub type CompactionFilter = dyn Fn(&[(Vec<u8>, Vec<u8>)]) -> Result<Vec<bool>> + Send + Sync;
 
 const MAX_KEY: usize = 64 << 10;
 
@@ -44,6 +52,9 @@ struct State {
     stalls: Stalls,
     failure: Option<String>,
     closing: bool,
+    locations: HashMap<u64, Location>,
+    pending: BTreeSet<u64>,
+    bitmap_stats: BitmapStats,
 }
 
 impl State {
@@ -71,6 +82,7 @@ struct Inner {
     cache: BlockCache,
     bandwidth: Option<Bandwidth>,
     next_file: AtomicU64,
+    compaction_filter: Option<Arc<CompactionFilter>>,
     counters: Counters,
 }
 
@@ -122,6 +134,7 @@ impl Inner {
     fn flush_table(&self, frozen: &Frozen) -> Result<()> {
         let started = Instant::now();
         let mut builder = self.builder()?;
+        builder.zone(frozen.table.zone);
         for entry in frozen.table.latest() {
             builder.push(entry)?;
         }
@@ -139,6 +152,26 @@ impl Inner {
             flushed_seq: frozen.table.max_seq,
         };
         let mut levels = state.version.levels.clone();
+        if self.config.bitmap_concurrency.is_some() {
+            table.enable_bitmap()?;
+            for (pos, entry) in frozen.table.latest().enumerate() {
+                if entry.value.is_some() {
+                    if state.pending.remove(&entry.seq) {
+                        state.locations.insert(
+                            entry.seq,
+                            Location {
+                                table: meta.id,
+                                pos: pos as u32,
+                            },
+                        );
+                    } else {
+                        table.bitmap.get().unwrap().mark(pos as u32);
+                    }
+                }
+            }
+            table.save_bitmap()?;
+            sync_dir(&self.dir)?;
+        }
         levels[0].push(table);
         let bytes = meta.size;
         self.commit(
@@ -165,33 +198,99 @@ impl Inner {
 
     fn compact(&self, plan: &Arc<Plan>) -> Result<()> {
         let started = Instant::now();
+        let bitmap = self.config.bitmap_concurrency.is_some();
         let mut sources: Vec<Box<dyn Iterator<Item = Result<Entry>>>> = plan
             .source
             .iter()
-            .map(|table| Box::new(table.full_cursor()) as Box<dyn Iterator<Item = Result<Entry>>>)
+            .map(|table| {
+                Box::new(table.compaction_cursor()) as Box<dyn Iterator<Item = Result<Entry>>>
+            })
             .collect();
         // Destination files are non-overlapping and in key order. One stream
         // can traverse them without decoding the first block of each upfront.
         sources.push(Box::new(
-            plan.target.iter().flat_map(|table| table.full_cursor()),
+            plan.target
+                .iter()
+                .flat_map(|table| table.compaction_cursor()),
         ));
         let mut merge = Merge::new(sources)?;
-        let mut builder = self.builder()?;
+        let mut builder: Option<Builder<'_>> = None;
         let mut size = 0usize;
         let mut outputs = Vec::new();
-        while let Some(entry) = merge.next()? {
-            let estimate = entry.encoded_size() + 8;
-            if size > 0
-                && size.saturating_add(estimate) > self.config.compaction.target_sstable_size
-            {
-                outputs.push(builder.finish()?);
-                builder = self.builder()?;
-                size = 0;
-            }
-            builder.push(&entry)?;
-            size += estimate;
+        let mut zone = Zone::Empty;
+        let mut input_zone = Zone::Empty;
+        for (_, table) in plan.inputs() {
+            input_zone.union(table.meta.zone());
         }
-        outputs.push(builder.finish()?);
+        let mut output_entries = Vec::new();
+        let mut pos = 0u32;
+        loop {
+            let mut batch = Vec::with_capacity(256);
+            while batch.len() < 256 {
+                let Some(entry) = merge.next()? else { break };
+                batch.push(entry);
+            }
+            if batch.is_empty() {
+                break;
+            }
+            if let Some(filter) = &self.compaction_filter {
+                let candidates: Vec<_> = batch
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .value
+                            .as_ref()
+                            .map(|value| (entry.key.clone(), value.clone()))
+                    })
+                    .collect();
+                let keep = filter(&candidates)?;
+                if keep.len() != candidates.len() {
+                    return Err(corrupt(
+                        "compaction filter returned the wrong number of decisions",
+                    ));
+                }
+                for (entry, keep) in batch
+                    .iter_mut()
+                    .filter(|entry| entry.value.is_some())
+                    .zip(keep)
+                {
+                    if !keep {
+                        entry.value = None;
+                    }
+                }
+            }
+            for entry in batch {
+                let estimate = entry.encoded_size() + 8;
+                if size > 0
+                    && size.saturating_add(estimate) > self.config.compaction.target_sstable_size
+                {
+                    let mut full = builder.take().unwrap();
+                    full.zone(if bitmap { zone } else { input_zone });
+                    outputs.push(full.finish()?);
+                    size = 0;
+                    pos = 0;
+                    zone = Zone::Empty;
+                }
+                if builder.is_none() {
+                    builder = Some(self.builder()?);
+                }
+                if bitmap && entry.value.is_some() {
+                    output_entries.push((entry.key.clone(), entry.seq, outputs.len(), pos));
+                    if let Some(filter) = entry.filter {
+                        zone.add(filter);
+                    } else {
+                        zone = Zone::Unknown;
+                    }
+                }
+                builder.as_mut().unwrap().push(&entry)?;
+                size += estimate;
+                pos += 1;
+            }
+        }
+        if let Some(mut builder) = builder {
+            builder.zone(if bitmap { zone } else { input_zone });
+            outputs.push(builder.finish()?);
+        }
         let tables = outputs
             .iter()
             .map(|meta| Table::open(&self.dir, meta).map(Arc::new))
@@ -207,6 +306,40 @@ impl Inner {
             .map(|(level, table)| (level, table.meta.id))
             .collect::<Vec<_>>();
         let ids: HashSet<_> = removed.iter().map(|&(_, id)| id).collect();
+        if bitmap {
+            state.wal.sync()?;
+            for table in &tables {
+                table.enable_bitmap()?;
+            }
+            for mutation in plan.side.lock().drain(..) {
+                if let Ok(index) =
+                    output_entries.binary_search_by(|(key, ..)| key.cmp(&mutation.key))
+                {
+                    let (_, entry_seq, slot, pos) = output_entries[index];
+                    if mutation.invalidates(entry_seq)
+                        && tables[slot].bitmap.get().unwrap().mark(pos)
+                    {
+                        state.bitmap_stats.side_transfers += 1;
+                    }
+                }
+            }
+            for (_, seq, slot, pos) in output_entries {
+                let table = &tables[slot];
+                if !table.bitmap.get().unwrap().contains(pos) {
+                    state.locations.insert(
+                        seq,
+                        Location {
+                            table: table.meta.id,
+                            pos,
+                        },
+                    );
+                }
+            }
+            for table in &tables {
+                table.save_bitmap()?;
+            }
+            sync_dir(&self.dir)?;
+        }
         let mut levels = state.version.levels.clone();
         let target = plan.level + 1;
         levels[plan.level].retain(|table| !ids.contains(&table.meta.id));
@@ -238,6 +371,9 @@ impl Inner {
             .retain(|active| !Arc::ptr_eq(active, plan));
         self.counters.compacted_bytes.fetch_add(bytes, Relaxed);
         self.counters.compactions.fetch_add(1, Relaxed);
+        self.counters
+            .compaction_nanos
+            .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         if plan.level == 0 {
             self.counters.l0_compactions.fetch_add(1, Relaxed);
             self.counters
@@ -328,7 +464,22 @@ pub struct DB {
 
 impl DB {
     pub fn open(path: impl AsRef<Path>, config: EngineConfig) -> Result<Self> {
+        Self::open_with_compaction_filter(path, config, None)
+    }
+
+    /// Replace rejected values with tombstones as they pass through a compaction.
+    /// The callback must not write to this DB or wait for its workers.
+    pub fn open_with_compaction_filter(
+        path: impl AsRef<Path>,
+        config: EngineConfig,
+        compaction_filter: Option<Arc<CompactionFilter>>,
+    ) -> Result<Self> {
         config.validate()?;
+        if config.bitmap_concurrency.is_some() && compaction_filter.is_some() {
+            return Err(Error::InvalidConfig(
+                "bitmap and compaction filter are mutually exclusive",
+            ));
+        }
         let dir = create_directory(path.as_ref())?;
         let lock = OpenOptions::new()
             .read(true)
@@ -383,7 +534,13 @@ impl DB {
                 return Err(corrupt("gap in live WAL IDs"));
             }
             let newest = wals.peek().is_none();
-            let (wal, table) = Wal::recover(&dir, id, &mut last_seq, newest)?;
+            let (wal, table) = Wal::recover(
+                &dir,
+                id,
+                &mut last_seq,
+                newest,
+                config.bitmap_concurrency.is_some(),
+            )?;
             if newest {
                 break (wal, table);
             }
@@ -394,6 +551,11 @@ impl DB {
             immutable.push_back(Arc::new(Frozen { wal_id: id, table }));
         };
         files.cleanup(&dir, &catalog)?;
+        let (locations, pending) = if config.bitmap_concurrency.is_some() {
+            recover_bitmaps(&version, &immutable, &active, &dir)?
+        } else {
+            (HashMap::new(), BTreeSet::new())
+        };
 
         let inner = Arc::new(Inner {
             cache: BlockCache::new(config.block_cache_bytes, config.block_cache_shards),
@@ -412,10 +574,14 @@ impl DB {
                 stalls: Stalls::default(),
                 failure: None,
                 closing: false,
+                locations,
+                pending,
+                bitmap_stats: BitmapStats::default(),
             }),
             next_file: AtomicU64::new(watermark.next_file_id),
             changed: Condvar::new(),
             counters: Counters::default(),
+            compaction_filter,
             _lock: lock,
             dir,
             config,
@@ -444,27 +610,61 @@ impl DB {
     /// Insert or replace a value. Empty keys and values are valid. Keys are
     /// limited to 64 KiB, and each framed payload is limited to 64 MiB.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.write(key, Some(value))
+        self.put_with_filter(key, value, None)
     }
 
     /// Write a tombstone, including when the key is currently absent.
     pub fn delete(&self, key: &[u8]) -> Result<()> {
-        self.write(key, None)
+        self.delete_with_filter(key, None)
     }
 
-    fn write(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    pub fn put_with_filter(&self, key: &[u8], value: &[u8], filter_key: Option<i64>) -> Result<()> {
+        self.write(key, Some(value), filter_key, None, None)
+            .map(|_| ())
+    }
+
+    pub fn delete_with_filter(&self, key: &[u8], filter_key: Option<i64>) -> Result<()> {
+        self.write(key, None, filter_key, None, None).map(|_| ())
+    }
+
+    /// Atomically append a logical write and invalidate its previous live version.
+    /// A serialized caller may supply the previous primary sequence from its PKI
+    /// (`Some(None)` means absent); `None` resolves the old version in this DB.
+    /// The caller must supply an exact hint for this key. `old_filter_key` is
+    /// included in the durable component zone for overlap-only reconciliation.
+    pub fn write_versioned(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        filter_key: Option<i64>,
+        old_filter_key: Option<i64>,
+        previous: Option<Option<u64>>,
+    ) -> Result<u64> {
+        self.write(key, value, filter_key, old_filter_key, previous)
+    }
+
+    fn write(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        filter: Option<i64>,
+        old_filter: Option<i64>,
+        hint: Option<Option<u64>>,
+    ) -> Result<u64> {
         let size = key.len().saturating_add(value.map_or(0, <[u8]>::len));
+        let overhead = 17 + 8 * (usize::from(filter.is_some()) + usize::from(old_filter.is_some()));
         if key.len() > MAX_KEY {
             return Err(Error::RecordTooLarge(MAX_KEY));
         }
-        if size > MAX_RECORD - 17 {
-            return Err(Error::RecordTooLarge(MAX_RECORD - 17));
+        if size > MAX_RECORD - overhead {
+            return Err(Error::RecordTooLarge(MAX_RECORD - overhead));
         }
         let inner = &self.inner;
         let mut state = inner.state.lock();
         let mut pacing_wait = None;
         let mut paced_for = Duration::ZERO;
-        loop {
+        let bitmap = inner.config.bitmap_concurrency;
+        let previous = loop {
             if let Some(started) = pacing_wait.take() {
                 paced_for += Instant::now() - started;
             }
@@ -485,26 +685,79 @@ impl DB {
             }
             let State { version, pacer, .. } = &mut *state;
             let now = Instant::now();
-            let delay = pacer.delay(&inner.config, version, size + 17, now);
+            let delay = pacer.delay(&inner.config, version, size + overhead, now);
             if delay.is_zero() {
-                break;
+                let previous = if bitmap.is_none() {
+                    None
+                } else if let Some(hint) = hint {
+                    hint
+                } else {
+                    point_in_state(&state, key, &inner.cache, &mut LookupStats::default())?
+                        .filter(|entry| entry.value.is_some())
+                        .map(|entry| entry.seq)
+                };
+                if bitmap == Some(BitmapConcurrencyMode::Lock)
+                    && previous
+                        .and_then(|seq| state.locations.get(&seq))
+                        .is_some_and(|loc| {
+                            state
+                                .compactions
+                                .iter()
+                                .any(|plan| plan.contains_table(loc.table))
+                        })
+                {
+                    state.bitmap_stats.lock_waits += 1;
+                    inner.changed.wait(&mut state);
+                    continue;
+                }
+                break previous;
             }
             pacing_wait = Some(now);
             inner.changed.wait_for(&mut state, delay);
-        }
+        };
 
         let seq = state.last_seq.checked_add(1).ok_or(Error::Exhausted)?;
         let entry = Entry {
             key: key.to_vec(),
             seq,
             value: value.map(<[u8]>::to_vec),
+            filter,
         };
-        if let Err(error) = state.wal.append(&entry, inner.config.sync_wal) {
+        if let Err(error) = state.wal.append(&entry, old_filter, inner.config.sync_wal) {
             inner.fail(&mut state, &error);
             return Err(error);
         }
         state.last_seq = seq;
-        state.active.insert(entry);
+        if bitmap.is_some() {
+            if let Some(previous) = previous {
+                state.pending.remove(&previous);
+                if let Some(loc) = state.locations.remove(&previous) {
+                    let table = state
+                        .version
+                        .point_tables(key)
+                        .find(|table| table.meta.id == loc.table)
+                        .ok_or_else(|| corrupt("bitmap location does not match key range"))?;
+                    if table.bitmap.get().unwrap().mark(loc.pos) {
+                        state.bitmap_stats.mutations += 1;
+                    }
+                    if let Some(plan) = state
+                        .compactions
+                        .iter()
+                        .find(|plan| plan.contains_table(loc.table))
+                    {
+                        plan.side.lock().push(Mutation {
+                            key: key.to_vec(),
+                            seq,
+                        });
+                        state.bitmap_stats.side_mutations += 1;
+                    }
+                }
+            }
+            if value.is_some() {
+                state.pending.insert(seq);
+            }
+        }
+        state.active.insert(entry, old_filter, bitmap.is_some());
         inner.counters.writes.fetch_add(1, Relaxed);
         inner
             .counters
@@ -523,43 +776,192 @@ impl DB {
             inner.fail(&mut state, &error);
             return Err(error);
         }
-        Ok(())
+        Ok(seq)
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get_versioned(key)
+            .map(|value| value.map(|(_, value)| value))
+    }
+
+    pub fn get_versioned(&self, key: &[u8]) -> Result<Option<(u64, Vec<u8>)>> {
+        self.get_entry(key, &mut LookupStats::default())
+            .map(|entry| entry.and_then(|entry| entry.value.map(|value| (entry.seq, value))))
+    }
+
+    fn get_entry(&self, key: &[u8], stats: &mut LookupStats) -> Result<Option<Entry>> {
         let inner = &self.inner;
         inner.counters.point_lookups.fetch_add(1, Relaxed);
         let version = {
             let state = inner.state.lock();
             if let Some(entry) = state.active.get(key) {
-                return Ok(entry.value.clone());
+                return Ok(Some(entry.clone()));
             }
             for frozen in state.immutable.iter().rev() {
                 if let Some(entry) = frozen.table.get(key) {
-                    return Ok(entry.value.clone());
+                    return Ok(Some(entry.clone()));
                 }
             }
             Arc::clone(&state.version)
         };
-        let mut best: Option<Entry> = None;
-        for table in version.point_tables(key) {
-            if best
-                .as_ref()
-                .is_some_and(|entry| entry.seq >= table.meta.max_seq)
-            {
-                continue;
-            }
-            if let Some(entry) = table.get(key, &inner.cache)?
-                && best.as_ref().is_none_or(|current| entry.seq > current.seq)
-            {
-                best = Some(entry);
-            }
+        point_in_version(&version, key, &inner.cache, stats)
+    }
+
+    pub fn multi_get_naive(&self, sorted_keys: &[&[u8]]) -> Result<LookupResult> {
+        let mut stats = LookupStats {
+            keys_requested: sorted_keys.len() as u64,
+            ..LookupStats::default()
+        };
+        let mut values = Vec::with_capacity(sorted_keys.len());
+        for key in sorted_keys {
+            let value = self
+                .get_entry(key, &mut stats)?
+                .and_then(|entry| entry.value);
+            stats.keys_found += u64::from(value.is_some());
+            values.push(value);
         }
-        Ok(best.and_then(|entry| entry.value))
+        Ok((values, stats))
+    }
+
+    /// Resolve sorted keys in one snapshot. Each key, including duplicates and
+    /// misses, keeps its input position. A single oversized key forms its own batch.
+    pub fn multi_get_batched(
+        &self,
+        sorted_keys: &[&[u8]],
+        batch_bytes: usize,
+        use_stateful_cursor: bool,
+    ) -> Result<LookupResult> {
+        if batch_bytes == 0 || sorted_keys.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err(Error::InvalidConfig(
+                "batched lookup needs sorted keys and a nonzero byte budget",
+            ));
+        }
+        let inner = &self.inner;
+        inner
+            .counters
+            .point_lookups
+            .fetch_add(sorted_keys.len() as u64, Relaxed);
+        let (memory, version) = {
+            let state = inner.state.lock();
+            let memory: Vec<_> = sorted_keys
+                .iter()
+                .map(|key| mem_entry(&state, key).cloned())
+                .collect();
+            (memory, Arc::clone(&state.version))
+        };
+        let mut stats = LookupStats {
+            keys_requested: sorted_keys.len() as u64,
+            ..LookupStats::default()
+        };
+        let mut values = Vec::with_capacity(sorted_keys.len());
+        let mut start = 0;
+        while start < sorted_keys.len() {
+            let mut end = start;
+            let mut size = 0usize;
+            while let Some(key) = sorted_keys.get(end) {
+                size = size.saturating_add(key.len() + size_of::<usize>());
+                if size > batch_bytes && end > start {
+                    break;
+                }
+                end += 1;
+            }
+            let keys = &sorted_keys[start..end];
+            let mut best = memory[start..end].to_vec();
+            let mut unresolved: Vec<_> =
+                (0..keys.len()).filter(|&pos| best[pos].is_none()).collect();
+            let level_max: Vec<_> = version
+                .levels
+                .iter()
+                .map(|level| {
+                    level
+                        .iter()
+                        .map(|table| table.meta.max_seq)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .collect();
+            let mut lower_max = vec![0; level_max.len()];
+            for level in (1..level_max.len()).rev() {
+                lower_max[level - 1] = lower_max[level].max(level_max[level]);
+            }
+            for (level, tables) in version.levels.iter().enumerate() {
+                if unresolved.is_empty() {
+                    break;
+                }
+                if level == 0 {
+                    for (slot, table) in tables.iter().enumerate().rev() {
+                        let mut cursor = crate::lookup::Cursor::new();
+                        for &pos in &unresolved {
+                            lookup_candidate(
+                                table,
+                                keys[pos],
+                                &inner.cache,
+                                &mut stats,
+                                use_stateful_cursor.then_some(&mut cursor),
+                                &mut best[pos],
+                            )?;
+                        }
+                        let remaining = lower_max[0]
+                            .max(tables[..slot].last().map_or(0, |table| table.meta.max_seq));
+                        unresolved.retain(|&pos| {
+                            best[pos].as_ref().is_none_or(|entry| entry.seq < remaining)
+                        });
+                        if unresolved.is_empty() {
+                            break;
+                        }
+                    }
+                } else {
+                    let mut slot = 0;
+                    let mut cursor = crate::lookup::Cursor::new();
+                    for &pos in &unresolved {
+                        let key = keys[pos];
+                        let initial = slot;
+                        while tables
+                            .get(slot)
+                            .is_some_and(|table| table.meta.max_key.as_slice() < key)
+                        {
+                            slot += 1;
+                        }
+                        if slot != initial {
+                            cursor = crate::lookup::Cursor::new();
+                        }
+                        let Some(table) = tables.get(slot) else { break };
+                        lookup_candidate(
+                            table,
+                            key,
+                            &inner.cache,
+                            &mut stats,
+                            use_stateful_cursor.then_some(&mut cursor),
+                            &mut best[pos],
+                        )?;
+                    }
+                    unresolved.retain(|&pos| {
+                        best[pos]
+                            .as_ref()
+                            .is_none_or(|entry| entry.seq < lower_max[level])
+                    });
+                }
+            }
+            for entry in best {
+                let value = entry.and_then(|entry| entry.value);
+                stats.keys_found += u64::from(value.is_some());
+                values.push(value);
+            }
+            start = end;
+        }
+        Ok((values, stats))
     }
 
     /// Return a consistent snapshot of the half-open user-key range.
     pub fn scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<KeyValue>> {
+        self.scan_versioned(start, end).map(|rows| {
+            rows.into_iter()
+                .map(|(key, _, value)| (key, value))
+                .collect()
+        })
+    }
+
+    pub fn scan_versioned(&self, start: &[u8], end: &[u8]) -> Result<Vec<VersionedRow>> {
         let inner = &self.inner;
         inner.counters.range_scans.fetch_add(1, Relaxed);
         if start >= end {
@@ -589,10 +991,155 @@ impl DB {
         let mut result = Vec::new();
         while let Some(entry) = merge.next()? {
             if let Some(value) = entry.value {
-                result.push((entry.key, value));
+                result.push((entry.key, entry.seq, value));
             }
         }
         Ok(result)
+    }
+
+    /// Scan components with inclusive filter bounds. Returned entries with an
+    /// attached filter key are checked exactly; untagged values are conservative
+    /// candidates and must be checked by the caller if applicable.
+    pub fn scan_filtered(
+        &self,
+        min: Option<i64>,
+        max: Option<i64>,
+        mode: FilterScanMode,
+    ) -> Result<(Vec<KeyValue>, ScanStats)> {
+        if mode == FilterScanMode::PruneWithBitmap && self.inner.config.bitmap_concurrency.is_none()
+        {
+            return Err(Error::InvalidConfig(
+                "bitmap scan requires bitmap-enabled database",
+            ));
+        }
+        self.inner.counters.range_scans.fetch_add(1, Relaxed);
+        let state = self.inner.state.lock();
+        let memtables: Vec<_> = std::iter::once(&state.active)
+            .chain(state.immutable.iter().map(|frozen| &frozen.table))
+            .filter(|table| table.len() != 0)
+            .collect();
+        let tables: Vec<_> = state.version.levels.iter().flatten().collect();
+        let total = (memtables.len() + tables.len()) as u64;
+        let mut stats = ScanStats {
+            components_total: total,
+            ..ScanStats::default()
+        };
+        if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+            stats.components_pruned = total;
+            return Ok((Vec::new(), stats));
+        }
+        let threshold = (mode == FilterScanMode::ReconcileNewer)
+            .then(|| {
+                memtables
+                    .iter()
+                    .map(|table| (table.zone, table.min_seq))
+                    .chain(
+                        tables
+                            .iter()
+                            .map(|table| (table.meta.zone(), table.meta.min_seq)),
+                    )
+                    .filter(|(zone, _)| zone.overlaps(min, max))
+                    .map(|(_, seq)| seq)
+                    .min()
+            })
+            .flatten();
+        let selected = |zone: Zone, max_seq| {
+            zone.overlaps(min, max) || threshold.is_some_and(|seq| max_seq >= seq)
+        };
+        let matches = |entry: &Entry| {
+            entry
+                .filter
+                .is_none_or(|ts| min.is_none_or(|min| ts >= min) && max.is_none_or(|max| ts <= max))
+        };
+        let reads = Cell::new(0);
+        let visited = Cell::new(0);
+        let mut rows = Vec::new();
+        if mode == FilterScanMode::PruneWithBitmap {
+            for table in memtables
+                .into_iter()
+                .filter(|table| selected(table.zone, table.max_seq))
+            {
+                stats.components_scanned += 1;
+                for entry in table.latest() {
+                    stats.entries_scanned += 1;
+                    if state.pending.contains(&entry.seq)
+                        && matches(entry)
+                        && let Some(value) = &entry.value
+                    {
+                        rows.push((entry.key.clone(), value.clone()));
+                    }
+                }
+            }
+            for table in tables
+                .into_iter()
+                .filter(|table| selected(table.meta.zone(), table.meta.max_seq))
+            {
+                stats.components_scanned += 1;
+                let bitmap = table.bitmap.get().unwrap();
+                let mut cursor = table.scan_cursor(&self.inner.cache, &reads);
+                while let Some(entry) = cursor.next() {
+                    let entry = entry?;
+                    stats.entries_scanned += 1;
+                    if bitmap.contains(cursor.ordinal) {
+                        stats.entries_bitmap_skipped += 1;
+                    } else if matches(&entry)
+                        && let Some(value) = entry.value
+                    {
+                        rows.push((entry.key, value));
+                    }
+                }
+            }
+            rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        } else {
+            let count = |_: &Result<Entry>| visited.set(visited.get() + 1);
+            let mut sources: Vec<Box<dyn Iterator<Item = Result<Entry>>>> = Vec::new();
+            for table in memtables
+                .into_iter()
+                .filter(|table| selected(table.zone, table.max_seq))
+            {
+                stats.components_scanned += 1;
+                sources.push(Box::new(table.latest().cloned().map(Ok).inspect(count)));
+            }
+            for table in tables
+                .into_iter()
+                .filter(|table| selected(table.meta.zone(), table.meta.max_seq))
+            {
+                stats.components_scanned += 1;
+                sources.push(Box::new(
+                    table.scan_cursor(&self.inner.cache, &reads).inspect(count),
+                ));
+            }
+            let mut merge = Merge::new(sources)?;
+            while let Some(entry) = merge.next()? {
+                if matches(&entry)
+                    && let Some(value) = entry.value
+                {
+                    rows.push((entry.key, value));
+                }
+            }
+            stats.entries_scanned = visited.get();
+        }
+        stats.components_pruned = total - stats.components_scanned;
+        stats.blocks_read = reads.get();
+        Ok((rows, stats))
+    }
+
+    pub fn bitmap_stats(&self) -> BitmapStats {
+        self.inner.state.lock().bitmap_stats
+    }
+
+    pub fn clear_block_cache(&self) {
+        self.inner.cache.clear();
+    }
+
+    /// No component overlapping this key has writes committed after `sequence`.
+    pub fn may_have_newer(&self, key: &[u8], sequence: u64) -> bool {
+        let state = self.inner.state.lock();
+        mem_entry(&state, key).is_some_and(|entry| entry.seq > sequence)
+            || state
+                .version
+                .point_tables(key)
+                .any(|table| table.meta.max_seq > sequence)
     }
 
     /// Flush writes visible when this call starts and wait for their manifest edit.
@@ -616,6 +1163,12 @@ impl DB {
                 inner.changed.wait(&mut state);
             }
         }
+        if inner.config.bitmap_concurrency.is_some() {
+            for table in state.version.levels.iter().flatten() {
+                table.save_bitmap()?;
+            }
+            sync_dir(&inner.dir)?;
+        }
         Ok(())
     }
 
@@ -638,13 +1191,15 @@ impl DB {
     pub fn metrics(&self) -> MetricsSnapshot {
         let inner = &self.inner;
         let state = inner.state.lock();
-        inner.counters.snapshot(
+        let mut metrics = inner.counters.snapshot(
             &state.version,
             &inner.config.compaction,
             state.immutable.len(),
             state.compactions.len(),
             &state.stalls,
-        )
+        );
+        metrics.block_reads = inner.cache.reads();
+        metrics
     }
 
     /// Flush the current writes and join the background workers.
@@ -676,6 +1231,12 @@ impl DB {
         if let Some(error) = &self.inner.state.lock().failure {
             return Err(Error::Background(error.clone()));
         }
+        if self.inner.config.bitmap_concurrency.is_some() {
+            for table in self.inner.state.lock().version.levels.iter().flatten() {
+                table.save_bitmap()?;
+            }
+            sync_dir(&self.inner.dir)?;
+        }
         Ok(())
     }
 }
@@ -685,6 +1246,129 @@ impl Drop for DB {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+fn mem_entry<'a>(state: &'a State, key: &[u8]) -> Option<&'a Entry> {
+    state.active.get(key).or_else(|| {
+        state
+            .immutable
+            .iter()
+            .rev()
+            .find_map(|frozen| frozen.table.get(key))
+    })
+}
+
+fn lookup_candidate(
+    table: &Table,
+    key: &[u8],
+    cache: &BlockCache,
+    stats: &mut LookupStats,
+    cursor: Option<&mut crate::lookup::Cursor>,
+    best: &mut Option<Entry>,
+) -> Result<()> {
+    if best
+        .as_ref()
+        .is_none_or(|entry| entry.seq < table.meta.max_seq)
+        && let Some(entry) = table.lookup(key, cache, stats, cursor)?
+        && best
+            .as_ref()
+            .is_none_or(|previous| previous.seq < entry.seq)
+    {
+        *best = Some(entry);
+    }
+    Ok(())
+}
+
+fn point_in_version(
+    version: &Version,
+    key: &[u8],
+    cache: &BlockCache,
+    stats: &mut LookupStats,
+) -> Result<Option<Entry>> {
+    let mut best = None;
+    for table in version.point_tables(key) {
+        lookup_candidate(table, key, cache, stats, None, &mut best)?;
+    }
+    Ok(best)
+}
+
+fn point_in_state(
+    state: &State,
+    key: &[u8],
+    cache: &BlockCache,
+    stats: &mut LookupStats,
+) -> Result<Option<Entry>> {
+    if let Some(entry) = mem_entry(state, key) {
+        return Ok(Some(entry.clone()));
+    }
+    point_in_version(&state.version, key, cache, stats)
+}
+
+type LiveLocations = HashMap<u64, Location>;
+
+fn recover_bitmaps(
+    version: &Version,
+    immutable: &VecDeque<Arc<Frozen>>,
+    active: &MemTable,
+    dir: &Path,
+) -> Result<(LiveLocations, BTreeSet<u64>)> {
+    let mut latest = HashMap::<Vec<u8>, (u64, Option<Location>)>::new();
+    let mut tables = HashMap::new();
+    let mut pending = BTreeSet::new();
+    for table in version.levels.iter().flatten() {
+        table.enable_bitmap()?;
+        let bitmap = table.bitmap.get().unwrap();
+        tables.insert(table.meta.id, bitmap);
+        let mut cursor = table.full_cursor();
+        while let Some(entry) = cursor.next() {
+            let entry = entry?;
+            let pos = cursor.ordinal;
+            let slot = latest.entry(entry.key).or_insert((0, None));
+            if entry.seq > slot.0 {
+                if let Some(previous) = slot.1 {
+                    tables[&previous.table].mark(previous.pos);
+                }
+                *slot = (
+                    entry.seq,
+                    entry.value.map(|_| Location {
+                        table: table.meta.id,
+                        pos,
+                    }),
+                );
+            } else if entry.value.is_some() {
+                bitmap.mark(pos);
+            }
+        }
+    }
+    for table in immutable
+        .iter()
+        .map(|frozen| &frozen.table)
+        .chain(std::iter::once(active))
+    {
+        for entry in table.latest() {
+            let slot = latest.entry(entry.key.clone()).or_insert((0, None));
+            if let Some(previous) = slot.1.take() {
+                tables[&previous.table].mark(previous.pos);
+            }
+            pending.remove(&slot.0);
+            slot.0 = entry.seq;
+            if entry.value.is_some() {
+                pending.insert(entry.seq);
+            }
+        }
+    }
+    for table in version.levels.iter().flatten() {
+        table.validate_bitmap()?;
+        table.save_bitmap()?;
+    }
+    sync_dir(dir)?;
+    Ok((
+        latest
+            .into_values()
+            .filter_map(|(seq, loc)| loc.map(|loc| (seq, loc)))
+            .collect(),
+        pending,
+    ))
 }
 
 fn create_directory(path: &Path) -> Result<PathBuf> {

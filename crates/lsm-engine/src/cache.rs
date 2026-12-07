@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -15,6 +16,7 @@ struct Shard {
 
 pub(crate) struct BlockCache {
     shards: Vec<Mutex<Shard>>,
+    reads: AtomicU64,
 }
 
 impl BlockCache {
@@ -28,7 +30,26 @@ impl BlockCache {
                 })
             })
             .collect();
-        Self { shards }
+        Self {
+            shards,
+            reads: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn record_read(&self) {
+        self.reads.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn reads(&self) -> u64 {
+        self.reads.load(Relaxed)
+    }
+
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            let mut shard = shard.lock();
+            shard.blocks.clear();
+            shard.used = 0;
+        }
     }
 
     fn shard(&self, key: BlockKey) -> &Mutex<Shard> {

@@ -71,6 +71,8 @@ pub struct EngineConfig {
     pub sync_wal: bool,
     pub flow_control: FlowControlPolicy,
     pub compaction: CompactionConfig,
+    /// Enable live-entry maps and mutable delete bitmaps. `None` is the Stage 1 path.
+    pub bitmap_concurrency: Option<crate::BitmapConcurrencyMode>,
 }
 
 impl Default for EngineConfig {
@@ -87,6 +89,7 @@ impl Default for EngineConfig {
             sync_wal: true,
             flow_control: FlowControlPolicy::default(),
             compaction: CompactionConfig::default(),
+            bitmap_concurrency: None,
         }
     }
 }

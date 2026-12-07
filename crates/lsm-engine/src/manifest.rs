@@ -8,7 +8,7 @@ use crate::format::{Decoder, Tail, replay, sync_dir, write_frame};
 use crate::sstable::TableMeta;
 
 const NAME: &str = "MANIFEST";
-const EDIT_VERSION: u8 = 1;
+const EDIT_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Watermark {
@@ -54,7 +54,8 @@ impl VersionEdit {
 
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut input = Decoder::new(bytes);
-        if input.u8()? != EDIT_VERSION {
+        let version = input.u8()?;
+        if !matches!(version, 1 | EDIT_VERSION) {
             return Err(corrupt("unsupported manifest edit version"));
         }
         let watermark = Watermark {
@@ -68,7 +69,10 @@ impl VersionEdit {
         }
         let mut added = Vec::new();
         for _ in 0..input.u32()? {
-            added.push((input.u8()? as usize, TableMeta::decode(&mut input)?));
+            added.push((
+                input.u8()? as usize,
+                TableMeta::decode(&mut input, version >= 2)?,
+            ));
         }
         input.finish()?;
         Ok(Self {
@@ -102,7 +106,6 @@ impl Catalog {
             || (!flush
                 && (new.flushed_seq != old.flushed_seq
                     || edit.removed.is_empty()
-                    || edit.added.is_empty()
                     || edit.added.iter().any(|(level, _)| *level == 0)))
         {
             return Err(corrupt("invalid manifest watermark or edit"));
@@ -170,6 +173,8 @@ impl Manifest {
 pub(crate) struct DataFiles {
     pub(crate) tables: BTreeSet<u64>,
     pub(crate) wals: BTreeSet<u64>,
+    sidecars: BTreeSet<u64>,
+    temps: BTreeSet<u64>,
 }
 
 impl DataFiles {
@@ -177,6 +182,8 @@ impl DataFiles {
         let mut files = Self {
             tables: BTreeSet::new(),
             wals: BTreeSet::new(),
+            sidecars: BTreeSet::new(),
+            temps: BTreeSet::new(),
         };
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -191,6 +198,8 @@ impl DataFiles {
             match extension {
                 "sst" => files.tables.insert(id),
                 "wal" => files.wals.insert(id),
+                "bmap" => files.sidecars.insert(id),
+                "bmap.tmp" => files.temps.insert(id),
                 _ => continue,
             };
         }
@@ -207,6 +216,16 @@ impl DataFiles {
         }
         for &id in self.wals.range(..=catalog.watermark.flushed_wal) {
             fs::remove_file(crate::wal::path(dir, id))?;
+            removed = true;
+        }
+        for &id in &self.sidecars {
+            if !catalog.tables.contains_key(&id) {
+                fs::remove_file(crate::bitmap::sidecar(dir, id))?;
+                removed = true;
+            }
+        }
+        for &id in &self.temps {
+            fs::remove_file(crate::bitmap::sidecar(dir, id).with_extension("bmap.tmp"))?;
             removed = true;
         }
         if removed {
@@ -230,6 +249,8 @@ mod tests {
             entries: 2,
             min_seq: 1,
             max_seq: 2,
+            filter_min: None,
+            filter_max: None,
         }
     }
 

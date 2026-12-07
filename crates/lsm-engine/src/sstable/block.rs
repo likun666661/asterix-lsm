@@ -5,6 +5,7 @@ use crate::memtable::Entry;
 
 const RESTART_INTERVAL: usize = 16;
 const TOMBSTONE: u32 = u32::MAX;
+const FILTERED: u32 = 1 << 31;
 
 #[derive(Default)]
 pub(super) struct BlockBuilder {
@@ -38,7 +39,8 @@ impl BlockBuilder {
                 .take_while(|(a, b)| a == b)
                 .count()
         };
-        self.data.extend_from_slice(&(shared as u32).to_le_bytes());
+        let prefix = shared as u32 | if entry.filter.is_some() { FILTERED } else { 0 };
+        self.data.extend_from_slice(&prefix.to_le_bytes());
         self.data
             .extend_from_slice(&((entry.key.len() - shared) as u32).to_le_bytes());
         let value_len = entry.value.as_ref().map_or(TOMBSTONE, |v| v.len() as u32);
@@ -47,6 +49,9 @@ impl BlockBuilder {
         self.data.extend_from_slice(&entry.key[shared..]);
         if let Some(value) = &entry.value {
             self.data.extend_from_slice(value);
+        }
+        if let Some(filter) = entry.filter {
+            self.data.extend_from_slice(&filter.to_le_bytes());
         }
         self.last.clone_from(&entry.key);
         self.entries += 1;
@@ -84,7 +89,8 @@ impl DataBlock {
         let mut restarts = Vec::new();
         let mut position = 0;
         while position < data.len() {
-            let shared = input.u32()? as usize;
+            let prefix_header = input.u32()?;
+            let shared = (prefix_header & !FILTERED) as usize;
             let suffix = input.u32()? as usize;
             let value_len = input.u32()?;
             let seq = input.u64()?;
@@ -108,9 +114,18 @@ impl DataBlock {
             } else {
                 Some(input.take(value_len as usize)?.to_vec())
             };
-            entries.push(Entry { key, seq, value });
+            let filter = (prefix_header & FILTERED != 0)
+                .then(|| input.u64().map(|raw| raw as i64))
+                .transpose()?;
+            entries.push(Entry {
+                key,
+                seq,
+                value,
+                filter,
+            });
             position += 20
                 + suffix.len()
+                + usize::from(filter.is_some()) * 8
                 + if value_len == TOMBSTONE {
                     0
                 } else {

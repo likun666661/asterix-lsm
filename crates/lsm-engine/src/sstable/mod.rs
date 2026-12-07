@@ -1,18 +1,22 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use xxhash_rust::xxh3::xxh3_64;
 
 use self::block::{BlockBuilder, DataBlock};
+use crate::bitmap::DeleteBitmap;
 use crate::bloom::Bloom;
 use crate::cache::BlockCache;
 use crate::error::corrupt;
+use crate::filter::Zone;
 use crate::format::{Decoder, put_bytes};
 use crate::io::{BackgroundWriter, Bandwidth};
+use crate::lookup::{self, LookupStats};
 use crate::memtable::Entry;
 use crate::{EngineConfig, Error, Result};
 
@@ -34,6 +38,8 @@ pub(crate) struct TableMeta {
     pub(crate) entries: u64,
     pub(crate) min_seq: u64,
     pub(crate) max_seq: u64,
+    pub(crate) filter_min: Option<i64>,
+    pub(crate) filter_max: Option<i64>,
 }
 
 impl TableMeta {
@@ -41,6 +47,7 @@ impl TableMeta {
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.size.to_le_bytes());
         self.encode_range(out);
+        self.encode_filter(out);
     }
 
     fn encode_range(&self, out: &mut Vec<u8>) {
@@ -51,10 +58,45 @@ impl TableMeta {
         out.extend_from_slice(&self.max_seq.to_le_bytes());
     }
 
-    pub(crate) fn decode(input: &mut Decoder<'_>) -> Result<Self> {
+    pub(crate) fn zone(&self) -> Zone {
+        self.filter_min
+            .zip(self.filter_max)
+            .map_or(Zone::Unknown, |(lo, hi)| Zone::Bounds(lo, hi))
+    }
+
+    fn encode_filter(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(self.filter_min.is_some()));
+        if let Some((lo, hi)) = self.filter_min.zip(self.filter_max) {
+            out.extend_from_slice(&lo.to_le_bytes());
+            out.extend_from_slice(&hi.to_le_bytes());
+        }
+    }
+
+    fn decode_filter(&mut self, input: &mut Decoder<'_>) -> Result<()> {
+        match input.u8()? {
+            0 => Ok(()),
+            1 => {
+                let lo = input.u64()? as i64;
+                let hi = input.u64()? as i64;
+                if lo > hi {
+                    return Err(corrupt("inverted zone map"));
+                }
+                self.filter_min = Some(lo);
+                self.filter_max = Some(hi);
+                Ok(())
+            }
+            _ => Err(corrupt("invalid zone map tag")),
+        }
+    }
+
+    pub(crate) fn decode(input: &mut Decoder<'_>, extended: bool) -> Result<Self> {
         let id = input.u64()?;
         let size = input.u64()?;
-        Self::decode_range(id, size, input)
+        let mut meta = Self::decode_range(id, size, input)?;
+        if extended {
+            meta.decode_filter(input)?;
+        }
+        Ok(meta)
     }
 
     fn decode_range(id: u64, size: u64, input: &mut Decoder<'_>) -> Result<Self> {
@@ -66,6 +108,8 @@ impl TableMeta {
             entries: input.u64()?,
             min_seq: input.u64()?,
             max_seq: input.u64()?,
+            filter_min: None,
+            filter_max: None,
         };
         if id == 0
             || size <= FOOTER_LEN as u64
@@ -116,6 +160,7 @@ impl Handle {
 struct IndexEntry {
     key: Vec<u8>,
     handle: Handle,
+    first_pos: u32,
 }
 
 pub(crate) struct Builder<'a> {
@@ -149,6 +194,8 @@ impl<'a> Builder<'a> {
                 entries: 0,
                 min_seq: u64::MAX,
                 max_seq: 0,
+                filter_min: None,
+                filter_max: None,
             },
             block: BlockBuilder::default(),
             block_size: config.data_block_bytes,
@@ -164,10 +211,14 @@ impl<'a> Builder<'a> {
         } else if self.meta.max_key >= entry.key {
             return Err(corrupt("unordered table builder input"));
         }
-        if self.block.len() != 0 && self.block.size() + entry.encoded_size() + 7 > self.block_size {
+        if self.block.len() != 0 && self.block.size() + entry.encoded_size() + 15 > self.block_size
+        {
             self.finish_block()?;
         }
         self.meta.entries += 1;
+        if self.meta.entries > u64::from(u32::MAX) {
+            return Err(Error::Exhausted);
+        }
         self.meta.min_seq = self.meta.min_seq.min(entry.seq);
         self.meta.max_seq = self.meta.max_seq.max(entry.seq);
         self.meta.max_key.clone_from(&entry.key);
@@ -176,18 +227,27 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    pub(crate) fn zone(&mut self, zone: Zone) {
+        (self.meta.filter_min, self.meta.filter_max) = zone.bounds().unzip();
+    }
+
     fn finish_block(&mut self) -> Result<()> {
         let block = std::mem::take(&mut self.block);
+        let first_pos = (self.meta.entries - block.len() as u64) as u32;
         let key = block.last_key().to_vec();
         let handle = write_block(&mut self.writer, &block.finish())?;
-        self.index.push(IndexEntry { key, handle });
+        self.index.push(IndexEntry {
+            key,
+            handle,
+            first_pos,
+        });
         Ok(())
     }
 
     pub(crate) fn finish(mut self) -> Result<TableMeta> {
         self.finish_block()?;
         let mut index = Vec::new();
-        for entry in self.index {
+        for entry in &self.index {
             put_bytes(&mut index, &entry.key);
             entry.handle.encode(&mut index);
         }
@@ -200,7 +260,17 @@ impl<'a> Builder<'a> {
 
         let mut meta = Vec::new();
         self.meta.encode_range(&mut meta);
+        let mut zone = Vec::new();
+        self.meta.encode_filter(&mut zone);
         let properties = BTreeMap::from([
+            (b"filter".as_slice(), zone),
+            (
+                b"entry_positions".as_slice(),
+                self.index
+                    .iter()
+                    .flat_map(|entry| entry.first_pos.to_le_bytes())
+                    .collect(),
+            ),
             (b"bloom_bits_per_key".as_slice(), vec![self.bits_per_key]),
             (
                 b"data_block_target_bytes".as_slice(),
@@ -263,6 +333,8 @@ pub(crate) struct Table {
     retired: AtomicBool,
     index: Vec<IndexEntry>,
     bloom: Bloom,
+    pub(crate) bitmap: OnceLock<DeleteBitmap>,
+    legacy_positions: OnceLock<Vec<u32>>,
 }
 
 impl Table {
@@ -293,13 +365,7 @@ impl Table {
         }
         let bytes = read_block(&file, meta)?;
         let mut input = Decoder::new(&bytes);
-        let meta = TableMeta::decode_range(expected.id, size, &mut input)?;
-        if &meta != expected {
-            return Err(corrupt(format!(
-                "table {} metadata disagrees with manifest",
-                expected.id
-            )));
-        }
+        let mut meta = TableMeta::decode_range(expected.id, size, &mut input)?;
         let mut properties = BTreeMap::new();
         for _ in 0..input.u32()? {
             let key = input.bytes()?.to_vec();
@@ -309,6 +375,17 @@ impl Table {
             }
         }
         input.finish()?;
+        if let Some(raw) = properties.get(b"filter".as_slice()) {
+            let mut input = Decoder::new(raw);
+            meta.decode_filter(&mut input)?;
+            input.finish()?;
+        }
+        if &meta != expected {
+            return Err(corrupt(format!(
+                "table {} metadata disagrees with manifest",
+                expected.id
+            )));
+        }
         let bloom = Bloom::decode(&read_block(&file, bloom)?)?;
         let bytes = read_block(&file, index)?;
         let mut entries: Vec<IndexEntry> = Vec::new();
@@ -321,7 +398,11 @@ impl Table {
                 return Err(corrupt("invalid table block index"));
             }
             offset = handle.end()?;
-            entries.push(IndexEntry { key, handle });
+            entries.push(IndexEntry {
+                key,
+                handle,
+                first_pos: 0,
+            });
         }
         input.finish()?;
         if offset != index.offset
@@ -330,6 +411,22 @@ impl Table {
         {
             return Err(corrupt("table block index disagrees with range metadata"));
         }
+        let legacy_positions = OnceLock::new();
+        if let Some(raw) = properties.get(b"entry_positions".as_slice()) {
+            let mut input = Decoder::new(raw);
+            let mut last = None;
+            for entry in &mut entries {
+                entry.first_pos = input.u32()?;
+                if last.map_or(entry.first_pos != 0, |pos| pos >= entry.first_pos)
+                    || u64::from(entry.first_pos) >= meta.entries
+                {
+                    return Err(corrupt("invalid SSTable ordinal index"));
+                }
+                last = Some(entry.first_pos);
+            }
+            input.finish()?;
+            let _ = legacy_positions.set(Vec::new());
+        }
         Ok(Self {
             meta,
             file,
@@ -337,20 +434,99 @@ impl Table {
             retired: AtomicBool::new(false),
             index: entries,
             bloom,
+            bitmap: OnceLock::new(),
+            legacy_positions,
         })
     }
 
+    pub(crate) fn enable_bitmap(&self) -> Result<()> {
+        self.prepare_positions()?;
+        let _ = self.bitmap.set(DeleteBitmap::new(self.meta.entries)?);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_positions(&self) -> Result<()> {
+        if self.legacy_positions.get().is_none() {
+            let mut pos = 0u32;
+            let mut positions = Vec::with_capacity(self.index.len());
+            for slot in 0..self.index.len() {
+                positions.push(pos);
+                pos = pos
+                    .checked_add(self.block_at(slot, None)?.entries.len() as u32)
+                    .ok_or(Error::Exhausted)?;
+            }
+            if u64::from(pos) != self.meta.entries {
+                return Err(corrupt("invalid legacy SSTable entry count"));
+            }
+            let _ = self.legacy_positions.set(positions);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_bitmap(&self) -> Result<()> {
+        if let Some(bitmap) = self.bitmap.get() {
+            bitmap.save(&self.path, self.meta.entries)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_bitmap(&self) -> Result<()> {
+        self.bitmap
+            .get()
+            .unwrap()
+            .validate_checkpoint(&self.path, self.meta.entries)
+    }
+
+    fn pos(&self, slot: usize, entry: usize) -> u32 {
+        entry as u32
+            + self
+                .legacy_positions
+                .get()
+                .and_then(|positions| positions.get(slot))
+                .copied()
+                .unwrap_or(self.index[slot].first_pos)
+    }
+
     fn block_at(&self, index: usize, cache: Option<&BlockCache>) -> Result<Arc<DataBlock>> {
+        self.read_data(index, cache, None, None)
+    }
+
+    fn read_data(
+        &self,
+        index: usize,
+        cache: Option<&BlockCache>,
+        stats: Option<&mut crate::LookupStats>,
+        reads: Option<&Cell<u64>>,
+    ) -> Result<Arc<DataBlock>> {
         let entry = &self.index[index];
         let key = (self.meta.id, entry.handle.offset);
         if let Some(block) = cache.and_then(|cache| cache.get(key)) {
+            if let Some(stats) = stats {
+                stats.cache_hits += 1;
+            }
             return Ok(block);
+        }
+        if let Some(stats) = stats {
+            stats.blocks_fetched += 1;
+            stats.cache_misses += 1;
+        }
+        if let Some(reads) = reads {
+            reads.set(reads.get() + 1);
+        }
+        if let Some(cache) = cache {
+            cache.record_read();
         }
         let block = DataBlock::decode(&read_block(&self.file, entry.handle)?)?;
         let first = &block.entries.first().unwrap().key;
         if block.entries.last().unwrap().key != entry.key
             || (index == 0 && first != &self.meta.min_key)
             || (index > 0 && first <= &self.index[index - 1].key)
+            || (self.legacy_positions.get().is_some_and(Vec::is_empty)
+                && u64::from(entry.first_pos) + block.entries.len() as u64
+                    != self
+                        .index
+                        .get(index + 1)
+                        .map_or(self.meta.entries, |next| u64::from(next.first_pos)))
         {
             return Err(corrupt("data block disagrees with its index"));
         }
@@ -366,11 +542,44 @@ impl Table {
             .partition_point(|entry| entry.key.as_slice() < key)
     }
 
-    pub(crate) fn get(&self, key: &[u8], cache: &BlockCache) -> Result<Option<Entry>> {
-        if !self.meta.overlaps(key, key) || !self.bloom.contains(key) {
+    #[cfg(test)]
+    fn get(&self, key: &[u8], cache: &BlockCache) -> Result<Option<Entry>> {
+        self.lookup(key, cache, &mut crate::LookupStats::default(), None)
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        key: &[u8],
+        cache: &BlockCache,
+        stats: &mut LookupStats,
+        cursor: Option<&mut lookup::Cursor>,
+    ) -> Result<Option<Entry>> {
+        if !self.meta.overlaps(key, key) {
             return Ok(None);
         }
-        let block = self.block_at(self.index_of(key), Some(cache))?;
+        stats.bloom_checks += 1;
+        if !self.bloom.contains(key) {
+            return Ok(None);
+        }
+        stats.bloom_positives += 1;
+        if let Some(cursor) = cursor {
+            let slot = lookup::gallop(&self.index, cursor.slot, |entry| entry.key.as_slice() < key);
+            if slot != cursor.slot || cursor.block.is_none() {
+                cursor.block = Some(self.read_data(slot, Some(cache), Some(stats), None)?);
+                cursor.slot = slot;
+                cursor.entry = 0;
+            }
+            let block = cursor.block.as_ref().unwrap();
+            cursor.entry = lookup::gallop(&block.entries, cursor.entry, |entry| {
+                entry.key.as_slice() < key
+            });
+            return Ok(block
+                .entries
+                .get(cursor.entry)
+                .filter(|entry| entry.key == key)
+                .cloned());
+        }
+        let block = self.read_data(self.index_of(key), Some(cache), Some(stats), None)?;
         Ok(block
             .entries
             .get(block.lower_bound(key))
@@ -386,6 +595,36 @@ impl Table {
             entry: 0,
             end: None,
             cache: None,
+            reads: None,
+            ordinal: 0,
+        }
+    }
+
+    pub(crate) fn compaction_cursor(&self) -> impl Iterator<Item = Result<Entry>> + '_ {
+        let mut cursor = self.full_cursor();
+        std::iter::from_fn(move || {
+            loop {
+                let next = cursor.next()?;
+                if !self
+                    .bitmap
+                    .get()
+                    .is_some_and(|bitmap| bitmap.contains(cursor.ordinal))
+                {
+                    return Some(next);
+                }
+            }
+        })
+    }
+
+    pub(crate) fn scan_cursor<'a>(
+        &'a self,
+        cache: &'a BlockCache,
+        reads: &'a Cell<u64>,
+    ) -> Cursor<'a> {
+        Cursor {
+            cache: Some(cache),
+            reads: Some(reads),
+            ..self.full_cursor()
         }
     }
 
@@ -424,6 +663,9 @@ impl Drop for Table {
             // Existing version snapshots keep the file alive. If unlink fails
             // or is lost in a crash, recovery removes the orphan.
             let _ = fs::remove_file(&self.path);
+            if self.bitmap.get().is_some() {
+                let _ = fs::remove_file(self.path.with_extension("bmap"));
+            }
         }
     }
 }
@@ -435,6 +677,8 @@ pub(crate) struct Cursor<'a> {
     entry: usize,
     end: Option<&'a [u8]>,
     cache: Option<&'a BlockCache>,
+    reads: Option<&'a Cell<u64>>,
+    pub(crate) ordinal: u32,
 }
 
 impl Iterator for Cursor<'_> {
@@ -449,6 +693,7 @@ impl Iterator for Cursor<'_> {
             if self.end.is_some_and(|end| entry.key.as_slice() >= end) {
                 return None;
             }
+            self.ordinal = self.table.pos(self.index - 1, self.entry);
             self.entry += 1;
             return Some(Ok(entry.clone()));
         }
@@ -457,7 +702,7 @@ impl Iterator for Cursor<'_> {
         }
         let index = self.index;
         self.index += 1;
-        match self.table.block_at(index, self.cache) {
+        match self.table.read_data(index, self.cache, None, self.reads) {
             Ok(block) => {
                 self.block = Some(block);
                 self.entry = 0;
@@ -489,6 +734,7 @@ mod tests {
                 key: format!("shared-prefix-{n:04}").into_bytes(),
                 seq: n + 1,
                 value: (n % 5 != 0).then(|| vec![n as u8; 13]),
+                filter: None,
             })
             .collect();
         let mut builder = Builder::new(dir.path(), 1, &config, None).unwrap();
