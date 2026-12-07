@@ -107,10 +107,23 @@ Keeping **`lsm-engine` 100% free of Arrow/DataFusion dependencies** and keeping 
 
 ---
 
+### Stage 3 — Adaptive Multi-LSM Memory Management & White-Box Online Memory Tuner (Ch. 6, `crates/lsm-ch6-bench`)
+👉 Full analysis, 4 publication figures (`fig15`–`fig18`), and exact equations: **[docs/stage3-deep-dive-report.md](docs/stage3-deep-dive-report.md)**
+
+We implemented Chen Luo's complete Chapter 6 memory management architecture directly inside `lsm-engine` (still zero Arrow/DataFusion dependencies): a **shared runtime-resizable `BlockCache` + zero-payload Simulated `GhostCache`** (attributing query vs. merge saved reads separately), a **shared multi-LSM `WriteMemoryPool`** with global LSN tracking, dynamic disk level sizing ($f = 1.5$ hysteresis), and all four flush policies (**`Static`**, **`MaxMemory`**, **`MinLsn`**, **`Optimal`**), plus the **white-box online `MemoryTuner`** (Eq. 6.5 & 6.6 verified to `< 0.5%` against Luo's Example 5.1 & 5.2, 3-point Newton-Raphson fit, and asymmetric shrinking-region cap):
+
+- **Multi-LSM Flush Policies Under Skew (Luo Fig. 6.11, 8 trees, 83 MiB base)**: At `8 MiB` and `80–20` skew, **`Optimal`** cuts SSTable write amplification by **-31.5%** vs. `Static` (`3.18×` vs. `4.65×`) and boosts throughput by **+56.9%** (`21.2k` vs. `13.5k ops/s`; **+62.4%** at `90–10` skew). **`MinLsn`** tracks real hot-tree write skew nearly 1:1 (`68.5% / 78.5% / 89.2%` at `70/80/90%` skew) with zero rate-window tuning and even edges out `Optimal` at `16 MiB` (`2.11×` vs. `2.12×` WA).
+- **Zero-Training U-Curve Convergence & Coupled-Cache Surprise (Luo Fig. 6.5 & 6.15)**: Across `12 / 16 / 24 MiB` total budgets, `MemoryTuner` starting cold at `1 MiB` write memory cuts weighted I/O by **-59% to -72%** and converges within **3.8%–6.6%** of the exhaustive ground-truth grid minimum (`2.61 / 2.23 / 1.65 KiB/op`). On the real engine, growing write memory from `1 -> 4 MiB` cuts **query read I/O by -23.5%** (`0.966 -> 0.739 KiB/op`) even while shrinking the read cache (`15 -> 12 MiB`) because compaction cache pollution subsides!
+- **Phase-Shift Responsiveness vs. Oscillation (Luo Fig. 6.16 & 6.17)**: After an abrupt `50% -> 5%` write shift, Luo's default **`10%` shrinking cap** glides smoothly with **0 reversals** to the lowest steady-state I/O (**`0.796 KiB/op`**), whereas `30% / 50% / 100%` caps trigger **3–4 oscillations** (`100%` slams the `1 MiB` floor twice, spiking I/O **4.8×** to `3.84 KiB/op`).
+
+![Stage 3: White-Box Memory Tuner I/O U-Curve and Accuracy](docs/figures/fig16_ch6_cost_curve_and_accuracy.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (unit, concurrency, 256-case crash/reopen proptest, HTAP crash/columnar, DataFusion SQL)
+# Run full workspace tests (39 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner & pool)
 cargo test --workspace
 
 # Strict lint check
@@ -131,11 +144,15 @@ cargo build --release -p lsm-jsonbench
 target/release/lsm-jsonbench run-htap bench-data/jsonbench-run
 python3 -B scripts/report_jsonbench_htap.py bench-data/jsonbench-run
 
-# Regenerate all 14 publication figures (300 DPI)
+# Run Stage 3 benchmark suite (Ch. 6 multi-LSM memory pool + white-box Memory Tuner)
+cargo run --release -p lsm-ch6-bench
+
+# Regenerate all 18 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
 uv run --with matplotlib --with numpy scripts/plot_htap_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage3_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -148,6 +165,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
 - **Stage 2.5 (Bluesky 1M Row LSM vs. DuckDB 2.0)**: [SPEC-JSONBENCH.md](SPEC-JSONBENCH.md) · [Deep-Dive Report (CN)](docs/jsonbench-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-raw-report.md)
 - **Stage 2.6 (Bluesky 1M HTAP PAX Columnar Revenge)**: [SPEC-HTAP-REVENGE.md](SPEC-HTAP-REVENGE.md) · [Deep-Dive Report (CN)](docs/jsonbench-htap-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-htap-raw-report.md) · [Three-Way Comparison CSV](docs/jsonbench-htap-comparison.csv)
+- **Stage 3 (Ch. 6 Adaptive Multi-LSM Memory Management)**: [SPEC-STAGE3.md](SPEC-STAGE3.md) · [Deep-Dive Report (CN)](docs/stage3-deep-dive-report.md) · [Raw Report](docs/stage3-ch6-raw-report.md)
 
 ## Roadmap
 
@@ -155,5 +173,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 2**: Ch. 4 auxiliary structures — Mutable Delete-Bitmap + Side-file lock-free compaction concurrency, Range Filter pruning, Secondary Index Batched Point Lookup + Stateful Cursor, and Apache DataFusion SQL integration
 - [x] **Stage 2.5**: Concurrency lock fixes (`scan_filtered` snapshot release + 256-way striped `Dataset` locks) & real-world **ClickHouse JSONBench (Bluesky 1M)** head-to-head vs. **DuckDB 2.0.1**
 - [x] **Stage 2.6**: **HTAP Columnar PAX LSM** — PAX stripes, filter-ordered sub-pages (Lethe key-weaving), merge-free `MutableBitmap` columnar scan (Doris MoW), streaming RFC 8259 JSON path extractor, authoritative single-WAL + 1k Group Commit
-- [ ] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool, `Min-LSN` flush policy, and white-box online Memory Tuner
+- [x] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool (`Static`/`MaxMemory`/`MinLsn`/`Optimal`), shared resizable `BlockCache` + Simulated `GhostCache`, and white-box online `MemoryTuner`
 - [ ] **Stage 4**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & Arrow Dictionary zero-copy pushdown
