@@ -1,0 +1,534 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use xxhash_rust::xxh3::xxh3_64;
+
+use self::block::{BlockBuilder, DataBlock};
+use crate::bloom::Bloom;
+use crate::cache::BlockCache;
+use crate::error::corrupt;
+use crate::format::{Decoder, put_bytes};
+use crate::io::{BackgroundWriter, Bandwidth};
+use crate::memtable::Entry;
+use crate::{EngineConfig, Error, Result};
+
+pub(crate) mod block;
+
+const MAGIC: &[u8; 8] = b"ASTRLS01";
+const FOOTER_LEN: usize = 3 * 16 + MAGIC.len() + 4;
+
+pub(crate) fn path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id:020}.sst"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableMeta {
+    pub(crate) id: u64,
+    pub(crate) size: u64,
+    pub(crate) min_key: Vec<u8>,
+    pub(crate) max_key: Vec<u8>,
+    pub(crate) entries: u64,
+    pub(crate) min_seq: u64,
+    pub(crate) max_seq: u64,
+}
+
+impl TableMeta {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.id.to_le_bytes());
+        out.extend_from_slice(&self.size.to_le_bytes());
+        self.encode_range(out);
+    }
+
+    fn encode_range(&self, out: &mut Vec<u8>) {
+        put_bytes(out, &self.min_key);
+        put_bytes(out, &self.max_key);
+        out.extend_from_slice(&self.entries.to_le_bytes());
+        out.extend_from_slice(&self.min_seq.to_le_bytes());
+        out.extend_from_slice(&self.max_seq.to_le_bytes());
+    }
+
+    pub(crate) fn decode(input: &mut Decoder<'_>) -> Result<Self> {
+        let id = input.u64()?;
+        let size = input.u64()?;
+        Self::decode_range(id, size, input)
+    }
+
+    fn decode_range(id: u64, size: u64, input: &mut Decoder<'_>) -> Result<Self> {
+        let meta = Self {
+            id,
+            size,
+            min_key: input.bytes()?.to_vec(),
+            max_key: input.bytes()?.to_vec(),
+            entries: input.u64()?,
+            min_seq: input.u64()?,
+            max_seq: input.u64()?,
+        };
+        if id == 0
+            || size <= FOOTER_LEN as u64
+            || meta.entries == 0
+            || meta.min_key > meta.max_key
+            || meta.min_seq == 0
+            || meta.min_seq > meta.max_seq
+        {
+            return Err(corrupt("invalid table metadata"));
+        }
+        Ok(meta)
+    }
+
+    pub(crate) fn overlaps(&self, start: &[u8], end: &[u8]) -> bool {
+        self.min_key.as_slice() <= end && self.max_key.as_slice() >= start
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Handle {
+    offset: u64,
+    size: u64,
+}
+
+impl Handle {
+    fn encode(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&self.size.to_le_bytes());
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self> {
+        Ok(Self {
+            offset: input.u64()?,
+            size: input.u64()?,
+        })
+    }
+
+    fn end(self) -> Result<u64> {
+        if self.size < 4 {
+            return Err(corrupt("short block handle"));
+        }
+        self.offset
+            .checked_add(self.size)
+            .ok_or_else(|| corrupt("block handle overflow"))
+    }
+}
+
+struct IndexEntry {
+    key: Vec<u8>,
+    handle: Handle,
+}
+
+pub(crate) struct Builder<'a> {
+    writer: BackgroundWriter<'a>,
+    meta: TableMeta,
+    block: BlockBuilder,
+    block_size: usize,
+    index: Vec<IndexEntry>,
+    hashes: Vec<u64>,
+    bits_per_key: u8,
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn new(
+        dir: &Path,
+        id: u64,
+        config: &EngineConfig,
+        io: Option<&'a Bandwidth>,
+    ) -> Result<Self> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path(dir, id))?;
+        Ok(Self {
+            writer: BackgroundWriter::new(file, io, config.periodic_sync_bytes),
+            meta: TableMeta {
+                id,
+                size: 0,
+                min_key: Vec::new(),
+                max_key: Vec::new(),
+                entries: 0,
+                min_seq: u64::MAX,
+                max_seq: 0,
+            },
+            block: BlockBuilder::default(),
+            block_size: config.data_block_bytes,
+            index: Vec::new(),
+            hashes: Vec::new(),
+            bits_per_key: config.bloom_bits_per_key,
+        })
+    }
+
+    pub(crate) fn push(&mut self, entry: &Entry) -> Result<()> {
+        if self.meta.entries == 0 {
+            self.meta.min_key.clone_from(&entry.key);
+        } else if self.meta.max_key >= entry.key {
+            return Err(corrupt("unordered table builder input"));
+        }
+        if self.block.len() != 0 && self.block.size() + entry.encoded_size() + 7 > self.block_size {
+            self.finish_block()?;
+        }
+        self.meta.entries += 1;
+        self.meta.min_seq = self.meta.min_seq.min(entry.seq);
+        self.meta.max_seq = self.meta.max_seq.max(entry.seq);
+        self.meta.max_key.clone_from(&entry.key);
+        self.hashes.push(xxh3_64(&entry.key));
+        self.block.push(entry);
+        Ok(())
+    }
+
+    fn finish_block(&mut self) -> Result<()> {
+        let block = std::mem::take(&mut self.block);
+        let key = block.last_key().to_vec();
+        let handle = write_block(&mut self.writer, &block.finish())?;
+        self.index.push(IndexEntry { key, handle });
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<TableMeta> {
+        self.finish_block()?;
+        let mut index = Vec::new();
+        for entry in self.index {
+            put_bytes(&mut index, &entry.key);
+            entry.handle.encode(&mut index);
+        }
+        let index_handle = write_block(&mut self.writer, &index)?;
+        let mut bloom = Bloom::new(self.hashes.len(), self.bits_per_key);
+        for hash in self.hashes {
+            bloom.insert_hash(hash);
+        }
+        let bloom_handle = write_block(&mut self.writer, &bloom.encode())?;
+
+        let mut meta = Vec::new();
+        self.meta.encode_range(&mut meta);
+        let properties = BTreeMap::from([
+            (b"bloom_bits_per_key".as_slice(), vec![self.bits_per_key]),
+            (
+                b"data_block_target_bytes".as_slice(),
+                (self.block_size as u64).to_le_bytes().to_vec(),
+            ),
+        ]);
+        meta.extend_from_slice(&(properties.len() as u32).to_le_bytes());
+        for (key, value) in properties {
+            put_bytes(&mut meta, key);
+            put_bytes(&mut meta, &value);
+        }
+        let meta_handle = write_block(&mut self.writer, &meta)?;
+
+        let mut footer = Vec::with_capacity(FOOTER_LEN);
+        index_handle.encode(&mut footer);
+        bloom_handle.encode(&mut footer);
+        meta_handle.encode(&mut footer);
+        footer.extend_from_slice(MAGIC);
+        footer.extend_from_slice(&crc32fast::hash(&footer).to_le_bytes());
+        self.writer.write(&footer)?;
+        self.meta.size = self.writer.finish()?;
+        Ok(self.meta)
+    }
+}
+
+fn write_block(writer: &mut BackgroundWriter<'_>, payload: &[u8]) -> Result<Handle> {
+    let offset = writer.offset;
+    writer.write(payload)?;
+    writer.write(&crc32fast::hash(payload).to_le_bytes())?;
+    Ok(Handle {
+        offset,
+        size: writer.offset - offset,
+    })
+}
+
+fn read_block(file: &File, handle: Handle) -> Result<Vec<u8>> {
+    let size = usize::try_from(handle.size).map_err(|_| Error::Exhausted)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| corrupt("cannot allocate table block"))?;
+    bytes.resize(size, 0);
+    file.read_exact_at(&mut bytes, handle.offset)?;
+    let payload_len = bytes.len() - 4;
+    let crc = u32::from_le_bytes(bytes[payload_len..].try_into().unwrap());
+    bytes.truncate(payload_len);
+    if crc != crc32fast::hash(&bytes) {
+        return Err(corrupt(format!(
+            "table block checksum mismatch at byte {}",
+            handle.offset
+        )));
+    }
+    Ok(bytes)
+}
+
+pub(crate) struct Table {
+    pub(crate) meta: TableMeta,
+    file: File,
+    path: PathBuf,
+    retired: AtomicBool,
+    index: Vec<IndexEntry>,
+    bloom: Bloom,
+}
+
+impl Table {
+    pub(crate) fn open(dir: &Path, expected: &TableMeta) -> Result<Self> {
+        let path = path(dir, expected.id);
+        let file = File::open(&path)?;
+        let size = file.metadata()?.len();
+        if size != expected.size || size <= FOOTER_LEN as u64 {
+            return Err(corrupt(format!(
+                "table {} size disagrees with manifest",
+                expected.id
+            )));
+        }
+        let footer_offset = size - FOOTER_LEN as u64;
+        let mut bytes = [0; FOOTER_LEN];
+        file.read_exact_at(&mut bytes, footer_offset)?;
+        let mut footer = Decoder::new(&bytes);
+        let index = Handle::decode(&mut footer)?;
+        let bloom = Handle::decode(&mut footer)?;
+        let meta = Handle::decode(&mut footer)?;
+        if footer.take(MAGIC.len())? != MAGIC
+            || footer.u32()? != crc32fast::hash(&bytes[..FOOTER_LEN - 4])
+            || index.end()? != bloom.offset
+            || bloom.end()? != meta.offset
+            || meta.end()? != footer_offset
+        {
+            return Err(corrupt("invalid table footer"));
+        }
+        let bytes = read_block(&file, meta)?;
+        let mut input = Decoder::new(&bytes);
+        let meta = TableMeta::decode_range(expected.id, size, &mut input)?;
+        if &meta != expected {
+            return Err(corrupt(format!(
+                "table {} metadata disagrees with manifest",
+                expected.id
+            )));
+        }
+        let mut properties = BTreeMap::new();
+        for _ in 0..input.u32()? {
+            let key = input.bytes()?.to_vec();
+            let value = input.bytes()?.to_vec();
+            if properties.insert(key, value).is_some() {
+                return Err(corrupt("duplicate table property"));
+            }
+        }
+        input.finish()?;
+        let bloom = Bloom::decode(&read_block(&file, bloom)?)?;
+        let bytes = read_block(&file, index)?;
+        let mut entries: Vec<IndexEntry> = Vec::new();
+        let mut input = Decoder::new(&bytes);
+        let mut offset = 0;
+        while offset < index.offset {
+            let key = input.bytes()?.to_vec();
+            let handle = Handle::decode(&mut input)?;
+            if handle.offset != offset || entries.last().is_some_and(|last| last.key >= key) {
+                return Err(corrupt("invalid table block index"));
+            }
+            offset = handle.end()?;
+            entries.push(IndexEntry { key, handle });
+        }
+        input.finish()?;
+        if offset != index.offset
+            || entries.first().is_none_or(|first| first.key < meta.min_key)
+            || entries.last().is_none_or(|last| last.key != meta.max_key)
+        {
+            return Err(corrupt("table block index disagrees with range metadata"));
+        }
+        Ok(Self {
+            meta,
+            file,
+            path,
+            retired: AtomicBool::new(false),
+            index: entries,
+            bloom,
+        })
+    }
+
+    fn block_at(&self, index: usize, cache: Option<&BlockCache>) -> Result<Arc<DataBlock>> {
+        let entry = &self.index[index];
+        let key = (self.meta.id, entry.handle.offset);
+        if let Some(block) = cache.and_then(|cache| cache.get(key)) {
+            return Ok(block);
+        }
+        let block = DataBlock::decode(&read_block(&self.file, entry.handle)?)?;
+        let first = &block.entries.first().unwrap().key;
+        if block.entries.last().unwrap().key != entry.key
+            || (index == 0 && first != &self.meta.min_key)
+            || (index > 0 && first <= &self.index[index - 1].key)
+        {
+            return Err(corrupt("data block disagrees with its index"));
+        }
+        let block = Arc::new(block);
+        if let Some(cache) = cache {
+            cache.insert(key, &block);
+        }
+        Ok(block)
+    }
+
+    fn index_of(&self, key: &[u8]) -> usize {
+        self.index
+            .partition_point(|entry| entry.key.as_slice() < key)
+    }
+
+    pub(crate) fn get(&self, key: &[u8], cache: &BlockCache) -> Result<Option<Entry>> {
+        if !self.meta.overlaps(key, key) || !self.bloom.contains(key) {
+            return Ok(None);
+        }
+        let block = self.block_at(self.index_of(key), Some(cache))?;
+        Ok(block
+            .entries
+            .get(block.lower_bound(key))
+            .filter(|entry| entry.key == key)
+            .cloned())
+    }
+
+    pub(crate) fn full_cursor(&self) -> Cursor<'_> {
+        Cursor {
+            table: self,
+            block: None,
+            index: 0,
+            entry: 0,
+            end: None,
+            cache: None,
+        }
+    }
+
+    pub(crate) fn cursor<'a>(
+        &'a self,
+        start: Option<&[u8]>,
+        end: Option<&'a [u8]>,
+        cache: Option<&'a BlockCache>,
+    ) -> Result<Cursor<'a>> {
+        let index = start.map_or(0, |start| self.index_of(start));
+        let mut cursor = Cursor {
+            index,
+            end,
+            cache,
+            ..self.full_cursor()
+        };
+        if let Some(start) = start
+            && index < self.index.len()
+        {
+            let block = self.block_at(index, cache)?;
+            cursor.entry = block.lower_bound(start);
+            cursor.block = Some(block);
+            cursor.index += 1;
+        }
+        Ok(cursor)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        if self.retired.load(Ordering::Relaxed) {
+            // Existing version snapshots keep the file alive. If unlink fails
+            // or is lost in a crash, recovery removes the orphan.
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) struct Cursor<'a> {
+    table: &'a Table,
+    block: Option<Arc<DataBlock>>,
+    index: usize,
+    entry: usize,
+    end: Option<&'a [u8]>,
+    cache: Option<&'a BlockCache>,
+}
+
+impl Iterator for Cursor<'_> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(entry) = self
+            .block
+            .as_ref()
+            .and_then(|block| block.entries.get(self.entry))
+        {
+            if self.end.is_some_and(|end| entry.key.as_slice() >= end) {
+                return None;
+            }
+            self.entry += 1;
+            return Some(Ok(entry.clone()));
+        }
+        if self.index == self.table.index.len() {
+            return None;
+        }
+        let index = self.index;
+        self.index += 1;
+        match self.table.block_at(index, self.cache) {
+            Ok(block) => {
+                self.block = Some(block);
+                self.entry = 0;
+                self.next()
+            }
+            Err(error) => {
+                self.index = self.table.index.len();
+                Some(Err(error))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn build_reopen_seek_scan_and_detect_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EngineConfig {
+            data_block_bytes: 1024,
+            periodic_sync_bytes: 257,
+            ..EngineConfig::default()
+        };
+        let entries: Vec<_> = (0..200u64)
+            .map(|n| Entry {
+                key: format!("shared-prefix-{n:04}").into_bytes(),
+                seq: n + 1,
+                value: (n % 5 != 0).then(|| vec![n as u8; 13]),
+            })
+            .collect();
+        let mut builder = Builder::new(dir.path(), 1, &config, None).unwrap();
+        for entry in &entries {
+            builder.push(entry).unwrap();
+        }
+        let meta = builder.finish().unwrap();
+        let table = Table::open(dir.path(), &meta).unwrap();
+        let cache = BlockCache::new(16 << 10, 2);
+        assert!(table.index.len() > 1);
+        assert_eq!(meta.entries, 200);
+        assert_eq!((meta.min_seq, meta.max_seq), (1, 200));
+        for entry in &entries {
+            assert_eq!(table.get(&entry.key, &cache).unwrap().as_ref(), Some(entry));
+        }
+        assert_eq!(table.get(b"shared-prefix-0041a", &cache).unwrap(), None);
+        let range = table
+            .cursor(
+                Some(&entries[31].key),
+                Some(&entries[164].key),
+                Some(&cache),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(range, entries[31..164]);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(path(dir.path(), 1))
+            .unwrap();
+        file.write_all_at(&[42], 1).unwrap();
+        assert!(
+            table
+                .cursor(None, None, None)
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_err()
+        );
+        file.write_all_at(&[42], meta.size - 1).unwrap();
+        assert!(Table::open(dir.path(), &meta).is_err());
+    }
+}

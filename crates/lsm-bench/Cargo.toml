@@ -1,0 +1,14 @@
+[package]
+name = "lsm-bench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+crossbeam-channel = "0.5"
+hdrhistogram = "7.5"
+lsm-engine = { path = "../lsm-engine" }
+rand = { version = "0.9", features = ["small_rng"] }
+rand_distr = "0.5"
+tempfile = "3"
