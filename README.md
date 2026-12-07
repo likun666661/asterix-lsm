@@ -86,10 +86,31 @@ We replayed **1,000,000 real ClickHouse JSONBench Bluesky events** (`480.8 MB` r
 
 ---
 
+### Stage 2.6 — HTAP PAX Columnar LSM Revenge vs. DuckDB 2.0.1 (`crates/lsm-engine`, `crates/lsm-jsonbench`)
+👉 Full 3-way analysis, 3 publication figures (`fig12`–`fig14`), and column-level I/O breakdowns: **[docs/jsonbench-htap-deep-dive-report.md](docs/jsonbench-htap-deep-dive-report.md)**
+
+Keeping **`lsm-engine` 100% free of Arrow/DataFusion dependencies** and keeping **strict single-threaded SQL parity** (`target_partitions=1` vs. DuckDB `threads=1`), we added five general-purpose HTAP storage primitives — **PAX columnar SSTable stripes**, **filter-ordered 32 KiB sub-pages inside wide `Bytes` chunks (Lethe key-weaving)**, **merge-free `MutableBitmap` columnar scan (Apache Doris MoW) with `fill_cache=false` bypass**, **zero-allocation RFC 8259 streaming JSON path extraction**, and **authoritative single-WAL + 1k Group Commit** — and re-ran the exact same **943,687-live-row** Bluesky 1M workload (all 84 timed SQL samples exact-matched):
+
+| Workload | `Row LSM v1` (Cold / Warm) | **`HTAP PAX v2` (Cold / Warm)** | `DuckDB 2.0` Scan | `DuckDB 2.0` ART | `v2` vs `v1` | `v2` vs `DuckDB ART` (Cold / Warm) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`JQ1`** (`GROUP BY collection`) | `661.9 / 694.5 ms` | **`10.99 / 10.98 ms`** (`1.03 MB`, `0 B json`) | `4.29 / 3.80 ms` | `4.42 / 3.59 ms` | **60× / 63×** | DuckDB `2.5× / 3.1×` (down from `194×`!) |
+| **`JQ2`** (`COUNT(DISTINCT did)`) | `616.6 / 677.1 ms` | **`40.04 / 40.07 ms`** (`0 B json`) | `48.31 / 44.66 ms` | `47.00 / 43.33 ms` | **15× / 17×** | **HTAP wins `1.17× / 1.08×`** |
+| **`JQ3`** (`WHERE did = ...`, 150 rows) | `1.17 / 0.71 ms` | **`0.436 / 0.301 ms`** (`5` chunks) | `21.96 / 13.11 ms` | `6.63 / 1.53 ms` | **2.7× / 2.4×** | **HTAP wins `15.2× / 5.07×`** (`50×` vs Scan) |
+| **`JQ4`** (`COUNT(pk) WHERE did = ...`) | `0.314 / 0.201 ms` | **`0.139 / 0.108 ms`** (`0` reads) | `13.42 / 11.91 ms` | `2.28 / 1.01 ms` | **2.3× / 1.9×** | **HTAP wins `16.4× / 9.35×`** (`110×` vs Scan) |
+| **`JQ5`** (Historical 30s window) | `293.7 / 355.1 ms` | **`7.39 / 7.11 ms`** (`95.3%` json skipped) | `6.71 / 5.50 ms` | `7.04 / 5.74 ms` | **40× / 50×** | Near parity (`1.05× / 1.24×`, down from `65×`!) |
+| **`JQ6`** (Recent 30s posts) | `147.9 / 197.7 ms` | **`9.67 / 9.66 ms`** (`186/317` pruned) | `31.95 / 20.29 ms` | `14.97 / 12.24 ms` | **15× / 20×** | **HTAP wins `1.55× / 1.27×`** (`3.3×` vs Scan) |
+| **`JQ6-json`** (Recent 30s + JSON UDF) | `239.9 / 301.4 ms` | **`35.67 / 35.58 ms`** (`23.6 ms` UDF) | `81.99 / 68.61 ms` | `29.61 / 26.66 ms` | **6.7× / 8.5×** | **HTAP beats Scan `2.3× / 1.9×`** |
+| **50k Mutations (1 op/txn)** | `87 ops/s` (`p99 18.4 ms`) | **`246 ops/s`** (`p99 5.15 ms`) | `40 ops/s` | `2,181 ops/s` | **2.8×** (`3->1` fsync) | **HTAP beats Scan `6.1×`** |
+| **50k Mutations (1k batch)** | — | **`34,415 ops/s`** (`p99 87.2 ms`) | `848 ops/s` (`p99 1,317 ms`) | `6,964 ops/s` (`p99 1,630 ms`) | **394× vs v1** | **HTAP beats ART `4.94×` tput & `18.7×` p99!** |
+
+![HTAP PAX Columnar LSM Revenge vs DuckDB 2.0](docs/figures/fig12_htap_three_way_latency.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (unit, concurrency, 256-case crash/reopen proptest, DataFusion SQL)
+# Run full workspace tests (unit, concurrency, 256-case crash/reopen proptest, HTAP crash/columnar, DataFusion SQL)
 cargo test --workspace
 
 # Strict lint check
@@ -110,10 +131,11 @@ cargo build --release -p lsm-jsonbench
 target/release/lsm-jsonbench run-htap bench-data/jsonbench-run
 python3 -B scripts/report_jsonbench_htap.py bench-data/jsonbench-run
 
-# Regenerate all 11 publication figures (300 DPI)
+# Regenerate all 14 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
+uv run --with matplotlib --with numpy scripts/plot_htap_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -124,13 +146,14 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 
 - **Stage 1 (Ch. 5 Write Stability)**: [SPEC.md](SPEC.md) · [Deep-Dive Report (CN)](docs/stage1-deep-dive-report.md) · [Exp 1 Raw Report](docs/stage1-benchmark-report.md) · [Exp 2 Cache-Miss Report](docs/stage1-cache-miss-mixed-report.md)
 - **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
-- **Bluesky 1M JSONBench vs. DuckDB 2.0**: [SPEC-JSONBENCH.md](SPEC-JSONBENCH.md) · [Deep-Dive Report (CN)](docs/jsonbench-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-raw-report.md)
-- **Bluesky 1M JSONBench HTAP** — [Design spec](SPEC-HTAP-REVENGE.md) · [Raw measurements and EXPLAIN ANALYZE](docs/jsonbench-htap-raw-report.md) · [Three-way comparison CSV](docs/jsonbench-htap-comparison.csv)
+- **Stage 2.5 (Bluesky 1M Row LSM vs. DuckDB 2.0)**: [SPEC-JSONBENCH.md](SPEC-JSONBENCH.md) · [Deep-Dive Report (CN)](docs/jsonbench-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-raw-report.md)
+- **Stage 2.6 (Bluesky 1M HTAP PAX Columnar Revenge)**: [SPEC-HTAP-REVENGE.md](SPEC-HTAP-REVENGE.md) · [Deep-Dive Report (CN)](docs/jsonbench-htap-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-htap-raw-report.md) · [Three-Way Comparison CSV](docs/jsonbench-htap-comparison.csv)
 
 ## Roadmap
 
 - [x] **Stage 1**: Partitioned Leveling LSM core + Ch. 5 two-phase benchmark harness + Theorem 5.1 vs. Pacing empirical study
 - [x] **Stage 2**: Ch. 4 auxiliary structures — Mutable Delete-Bitmap + Side-file lock-free compaction concurrency, Range Filter pruning, Secondary Index Batched Point Lookup + Stateful Cursor, and Apache DataFusion SQL integration
 - [x] **Stage 2.5**: Concurrency lock fixes (`scan_filtered` snapshot release + 256-way striped `Dataset` locks) & real-world **ClickHouse JSONBench (Bluesky 1M)** head-to-head vs. **DuckDB 2.0.1**
-- [ ] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool, `Min-LSN` flush policy, shared WAL + Group Commit, and white-box online Memory Tuner
-- [ ] **Stage 4**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & columnar SSTable experiments
+- [x] **Stage 2.6**: **HTAP Columnar PAX LSM** — PAX stripes, filter-ordered sub-pages (Lethe key-weaving), merge-free `MutableBitmap` columnar scan (Doris MoW), streaming RFC 8259 JSON path extractor, authoritative single-WAL + 1k Group Commit
+- [ ] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool, `Min-LSN` flush policy, and white-box online Memory Tuner
+- [ ] **Stage 4**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & Arrow Dictionary zero-copy pushdown
