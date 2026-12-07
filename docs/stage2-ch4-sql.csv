@@ -1,7 +1,7 @@
 query,operator,ms,speedup,primary_blocks,pki_blocks,secondary_blocks
-user-payload,AsterixFullScanExec,65.111542,1.000000,10976,0,0
-user-payload,AsterixSecondaryIndexExec,10.297917,6.322788,1248,474,11
-time-payload,AsterixFullScanExec,87.676750,1.000000,10976,0,0
-time-payload,AsterixRangeFilterScanExec,2.556542,34.295056,399,0,0
-index-only,AsterixFullScanExec,107.687959,1.000000,10976,0,0
-index-only,AsterixSecondaryIndexExec,7.447083,14.460421,0,474,11
+user-payload,AsterixFullScanExec,72.596625,1.000000,10977,0,0
+user-payload,AsterixSecondaryIndexExec,9.988583,7.267960,1245,474,11
+time-payload,AsterixFullScanExec,73.323875,1.000000,10977,0,0
+time-payload,AsterixRangeFilterScanExec,2.022250,36.258561,399,0,0
+index-only,AsterixFullScanExec,64.028417,1.000000,10977,0,0
+index-only,AsterixSecondaryIndexExec,6.410417,9.988183,0,474,11

@@ -1,104 +1,94 @@
 # asterix-lsm
 
-A modern **Rust** LSM-Tree storage engine and empirical benchmarking workbench inspired by Chen Luo's PhD dissertation (*On Optimizing LSM-based Storage for Big Data Management Systems*, UC Irvine / Apache AsterixDB, 2020).
+A modern **Rust** LSM-Tree storage engine, SQL query integration (**Apache DataFusion + Apache Arrow**), and empirical benchmarking workbench inspired by Chen Luo's PhD dissertation (*On Optimizing LSM-based Storage for Big Data Management Systems*, UC Irvine / Apache AsterixDB, 2020).
 
-Instead of treating academic LSM theorems or industrial heuristics on faith, `asterix-lsm` implements clean, crash-safe storage primitives from scratch and puts them under rigorous, Coordinated-Omission-free benchmarks.
+Instead of treating academic LSM theorems or industrial heuristics on faith, `asterix-lsm` implements clean, crash-safe storage primitives from scratch and puts them under rigorous, reproducible benchmarks.
 
 ---
 
-## Highlights (Stage 1)
+## Architecture & Highlights
 
-- **Clean Partitioned Leveling LSM Engine (`crates/lsm-engine`)**
-  - **Crash-Safe WAL**: CRC32-framed binary log with verified byte-by-byte truncated-tail recovery and strict interior-corruption detection.
-  - **Double-Buffered MemTable**: Active + bounded immutable queue with asynchronous background flush.
-  - **Partitioned Leveling SSTable**: Data blocks with restart points, Index block, **64-byte cache-line aligned Blocked Bloom Filter** (Ch. 4.3.2), extensible Min/Max Range Filter / Meta block, and Sharded LRU Block Cache.
-  - **Durable Manifest & Recovery**: Atomic `VersionEdit` log replay, directory locking, and orphan SSTable/WAL cleanup.
-  - **Compaction & Flow Control Knobs**:
-    - Configurable background I/O bandwidth budget & periodic `sync_data` (Ch. 5.3.1).
-    - `strict_l0_merge_count` toggle to reproduce and fix LevelDB/RocksDB's unsustainable throughput inflation (Ch. 5.6.2).
-    - Pluggable write flow control: **`NoLimitHardStall`** (Paper Theorem 5.1) vs **`RateLimiterPacing`** (RocksDB/Pebble-style soft pacing).
-- **Chapter 5 Two-Phase Benchmark Harness (`crates/lsm-bench`)**
-  - **Phase 1 (Closed-System Testing)**: Measures $W_{\max}$ under both Elastic and Strict $T_0$ L0 batching.
-  - **Phase 2 (Open-System Running)**: True scheduled arrival timestamps free of Coordinated Omission, separating `queue_latency`, `service_latency`, and `total_latency` across steady, bursty, and concurrent mixed read/write workloads, with per-second CSV telemetry.
-- **Anti-Slop Verification Suite**
-  - 256-case `proptest` state-machine test against `BTreeMap` with **real child-process `exit()` crashes** and torn WAL tail injection.
-  - Multi-threaded concurrent read/write + background flush/parallel compaction stress test.
-  - Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
+### Stage 1 — Core LSM Engine & Write Stability (`crates/lsm-engine`, `crates/lsm-bench`)
+- **Partitioned Leveling LSM Engine**: CRC32-framed WAL with byte-by-byte truncated-tail recovery, double-buffered MemTable, **64-byte cache-line aligned Blocked Bloom Filter**, durable Manifest + orphan cleanup, and Sharded LRU Block Cache (kept completely free of Arrow/DataFusion dependencies).
+- **Chapter 5 Two-Phase Benchmark Harness**: Closed-System Testing (`Elastic` vs `Strict T0` calibration) + Coordinated-Omission-free Open-System Running comparing **`NoLimitHardStall` (Theorem 5.1)** vs **`RateLimiterPacing` (RocksDB/Pebble-style)**.
+
+### Stage 2 — Auxiliary Structures, Mutable Delete-Bitmap & DataFusion SQL (`crates/lsm-table`, `crates/lsm-ch4-bench`)
+- **Component-Level Range Filter (Zone Map) & Mutable Delete-Bitmap**: Monotonic `0 -> 1` atomic 1-bit-per-entry delete bitmaps persisted in CRC32 `.bmap` sidecars with crash recovery and both **`Lock` (Alg. 2)** and lock-free **`SideFile` (Alg. 3, `delete_seq > entry_seq` invariant)** compaction concurrency control.
+- **Multi-LSM Structured Dataset**: Wide-record `tweets` table (`primary` + tiny `pki` + `secondary_user_id`) supporting all three Chapter 4 maintenance strategies: **`Eager`**, **`Validation`** (Direct/Timestamp validation + Merge/Standalone repair), and **`MutableBitmap`**.
+- **Index-to-Index Navigation**: `Batched Point Lookup` + **Stateful SSTable Cursor (Exponential Search)** + Blocked Bloom Filter.
+- **Apache DataFusion Integration**: Custom `TableProvider` and physical `ExecutionPlan`s (`AsterixSecondaryIndexExec`, `AsterixRangeFilterScanExec`, `AsterixFullScanExec`) with predicate pushdown, Zone Map + Delete-Bitmap pruning, and **Index-Only projection pushdown**.
+
+### Anti-Slop Verification Suite
+- 256-case `proptest` state-machine test against `BTreeMap` with **real child-process `exit()` crashes** and torn WAL tail injection.
+- Real child-process crash/recovery tests for `.bmap` delete bitmaps, multi-threaded `SideFile`/`Lock` compaction stress tests, and DataFusion SQL equivalence tests against in-memory `MemTable` + `EXPLAIN` pushdown assertions.
+- Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
 
 ---
 
 ## Key Empirical Findings
 
-👉 Read the full background, methodology, per-second time-series breakdown, and architectural takeaways in **[docs/stage1-deep-dive-report.md](docs/stage1-deep-dive-report.md)**.
+### Stage 1: Write Stability (Theorem 5.1 vs. RocksDB-Style Pacing)
+👉 Full background, 4 publication figures, and analysis: **[docs/stage1-deep-dive-report.md](docs/stage1-deep-dive-report.md)**
 
-### 1. Reproducing the "Unsustainable Throughput Trap" (Ch. 5.6.2)
-Under bounded background I/O, default Elastic L0 batching inflates closed-system $W_{\max}$ by **+62.9% to +192%** over Strict $T_0$ batching by temporarily letting L0 grow to the stop ceiling before rewriting L1:
-- **8 MB/s budget (L0 `3/5/8`)**: Elastic `1,287.8 ops/s` vs Strict `790.7 ops/s` (**+62.9%**)
-- **10 MB/s budget (L0 `3/5/16`)**: Elastic `1,196.9 ops/s` vs Strict `409.6 ops/s` (**+192.2%**)
+- **Unsustainable Throughput Trap (Ch. 5.6.2)**: Default Elastic L0 batching inflates closed-system $W_{\max}$ by **+62.9% to +192.2%** over Strict $T_0$ batching (`1,287.8 vs 790.7 ops/s` at L0 `3/5/8`; `1,196.9 vs 409.6 ops/s` at L0 `3/5/16`).
+- **32× Cache-Miss Mixed Burst (8 s × 12× burst, L0 `3/5/16`)**: `NoLimitHardStall` absorbs bursts with **`9.10 ms`** write P99 but drives L0 to `16` and drops concurrent scan throughput by **-35%** (`35.4k ops/s`); `RateLimiterPacing` caps L0 at `6–8` and keeps read trough **+34% higher** (`47.5k ops/s`), but over-throttling explodes end-to-end write P99 to **`3,818.9 ms`** (`-2.86 kops/s` read loss per L0 file, $R^2 = 0.48$).
 
-Running steady open-system traffic at 95% of the Strict rate yields **0 hard stalls** and **8.5–9.7 ms** end-to-end write P99.
+![Stage 1: Synchronized Write, L0 Depth, and Read Telemetry](docs/figures/fig3_cache_miss_burst_timeseries.png)
 
-### 2. Theorem 5.1 (`NoLimitHardStall`) vs RocksDB-Style Pacing (`RateLimiterPacing`)
-Under **32× cache-miss mixed-burst** traffic (64 MiB dataset vs 2 MiB Block Cache, 4 readers doing 50% 100-key range scans, 8s × 12× write bursts, L0 `3/5/16`):
+---
 
-| Metric | `NoLimitHardStall` (Theorem 5.1) | `RateLimiterPacing` (RocksDB-style) |
-| :--- | :---: | :---: |
-| Peak / Avg L0 files | `16` / `3.58` | **`8`** / `2.41` |
-| L0 hard stalls / Longest stall | `1` / `331 ms` | **`0`** / `54 ms` |
-| **Write Total P99 (incl. queueing)** | **`9.10 ms`** | `3,818.91 ms` (24.5% > 1s) |
-| **Worst-second Read Throughput (during burst)** | `35,430 ops/s` (-35% drop) | **`47,540 ops/s`** (+34% higher floor) |
+### Stage 2: Auxiliary Structures, Mutable Delete-Bitmap & DataFusion SQL
+👉 Full background, 4 publication figures, `EXPLAIN` plans, and analysis: **[docs/stage2-deep-dive-report.md](docs/stage2-deep-dive-report.md)**
 
-**Takeaway**: Neither policy gets a free lunch. `NoLimitHardStall` absorbs write bursts into L0 with tiny write P99 (`9.1 ms`) at the cost of L0 piling up to 16 and dragging down concurrent scan throughput by 35%; `RateLimiterPacing` protects L0 depth and read throughput floor, but aggressive early pacing pushes the burst backlog into the client queue and explodes end-to-end write P99 to `3.8 s`.
+- **Index-to-Index Navigation (Luo Fig. 4.9)**: `Batched + Stateful Cursor` eliminates nearly all Block Cache lock/hash probes (`92.3k -> 4` at 100% selectivity) and **still beats full table scan at 50% selectivity** (`33.4 ms vs 40.8 ms`, crossover in `50%–70%`).
+- **Range Filter Pruning Under 50% Updates (Luo Fig. 4.18)**: On 1d/7d historical queries over 35 components, `Validation` prunes **0%** (`50–84 ms`), `Eager` prunes **5.7%** (`47–55 ms`), while **`MutableBitmap` prunes 97.1% (34/35) and finishes in `2.77–2.86 ms` (16×–30× faster)**.
+- **Compaction Concurrency (Luo Fig. 4.22)**: Under 4 concurrent writers at 50% updates, lock-free **`SideFile`** outperforms blocking **`Lock`** by **+35.4%** (`9,975 vs 7,368 rec/s`, `0` vs `11` lock waits).
+- **Apache DataFusion SQL End-to-End Speedup** (100k wide rows, 4 MiB cache):
 
-![Synchronized Write, L0 Depth, and Read Telemetry under 32x Cache-Miss Mixed Bursts](docs/figures/fig3_cache_miss_burst_timeseries.png)
+| SQL Workload | Physical Operator | Full Scan | Optimized | Speedup | Primary Blocks |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `WHERE user_id BETWEEN 0 AND 999` (Payload Agg) | `AsterixSecondaryIndexExec` (`batched`, `stateful`) | `72.60 ms` | **`9.99 ms`** | **7.3×** | `10,977 -> 1,245` |
+| `SELECT COUNT(id) ... WHERE user_id BETWEEN 0 AND 999` | `AsterixSecondaryIndexExec` (`index_only=true`) | `64.03 ms` | **`6.41 ms`** | **10.0×** | `10,977 -> 0` |
+| `WHERE created_ts < 604800` (Historical 7d Agg) | `AsterixRangeFilterScanExec` (`zone_map`, `bitmap`) | `73.32 ms` | **`2.02 ms`** | **36.3×** | `10,977 -> 399` |
 
-> *Figure: Synchronized per-second telemetry from Experiment 2 (32× cache-miss, 4 concurrent readers with 50% 100-key scans, 8 s × 12× write bursts). See [docs/stage1-deep-dive-report.md](docs/stage1-deep-dive-report.md) for all four figures, statistical regression, and full analysis.*
+![Stage 2: Range Filter Pruning Under 50% Updates](docs/figures/fig7_ch4_range_pruning.png)
 
 ---
 
 ## Quick Start
 
 ```bash
-# Run unit tests, concurrency stress test, and 256-case crash/reopen proptest
+# Run full workspace tests (unit, concurrency, 256-case crash/reopen proptest, DataFusion SQL)
 cargo test --workspace
 
-# Lint strictly
+# Strict lint check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the full Stage 1 benchmark suite (quick profile)
+# Run Stage 1 benchmark suite (Ch. 5 write stability)
 cargo run --release -p lsm-bench -- \
   --profile quick --workload all \
   --warmup-secs 12 --closed-secs 32 --open-secs 36 --utilization 0.95 \
   --normal-secs 8 --burst-secs 4 --burst-ratio 8 --io-mb-per-sec 8
+
+# Run Stage 2 benchmark suite (Ch. 4 auxiliary structures + DataFusion SQL)
+cargo run --release -p lsm-ch4-bench -- \
+  --records 100000 --payload-bytes 550 --seed 4622 --repetitions 3 --output docs
+
+# Regenerate all 8 publication figures (300 DPI)
+uv run --with matplotlib --with numpy scripts/plot_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 ```
 
 ---
 
 ## Documentation & Artifacts
 
-- [SPEC.md](SPEC.md) — Stage 1 engineering specification and verification gates
-- [docs/stage1-deep-dive-report.md](docs/stage1-deep-dive-report.md) — Comprehensive Chinese deep-dive report (background, theory, experiments, selection guide)
-- [docs/stage1-benchmark-report.md](docs/stage1-benchmark-report.md) & [CSV](docs/stage1-benchmark-timeseries.csv) — Experiment 1 raw benchmark data
-- [docs/stage1-cache-miss-mixed-report.md](docs/stage1-cache-miss-mixed-report.md) & [CSV](docs/stage1-cache-miss-mixed-timeseries.csv) — Experiment 2 (32× cache-miss mixed burst) raw data
-- [SPEC-STAGE2.md](SPEC-STAGE2.md) and [Stage 2 benchmark report](docs/stage2-benchmark-report.md) — query plans, measurements, and linked CSVs
-
-## Stage 2: Indexed Tweets and SQL
-
-`lsm-table::Dataset` exposes `upsert`, `delete`, primary-key lookup, user-index lookups, and timestamp scans. Register an `AsterixTableProvider` constructed from `Arc<Dataset>` with a DataFusion `SessionContext` to query the four-column `tweets` schema. The full workspace needs Rust 1.95 or newer for DataFusion; the Stage 1 engine remains dependency-light.
-
-- **Eager** removes obsolete secondary keys on write and widens a timestamp zone with the old and new timestamps.
-- **Validation** writes without storage lookups; reads validate against either the primary tree or the narrow PKI. Optional merge and standalone repair retire stale secondary keys.
-- **MutableBitmap** uses the previous primary sequence from the PKI to locate and invalidate the disk entry without fetching its payload. Lock CC waits on compactions that own that entry; SideFile CC carries sequenced invalidations into the output before publishing the manifest edit.
-
-The primary tree is authoritative on reopen. Auxiliary entries are reconciled with it, and bitmap checkpoints are verified against the surviving WAL and SSTable versions. Recovery performs a scan; checkpoint sidecars are not an independent source of deletion truth. The dataset serializes mutations across trees and supports a single process per dataset directory.
-
-```sh
-PATH="$HOME/.cargo/bin:$PATH" cargo run --release -p lsm-ch4-bench -- --output docs
-```
+- **Stage 1 (Ch. 5 Write Stability)**: [SPEC.md](SPEC.md) · [Deep-Dive Report (CN)](docs/stage1-deep-dive-report.md) · [Exp 1 Raw Report](docs/stage1-benchmark-report.md) · [Exp 2 Cache-Miss Report](docs/stage1-cache-miss-mixed-report.md)
+- **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
 
 ## Roadmap
 
-- [x] **Stage 1**: Partitioned Leveling LSM core + Ch. 5 two-phase benchmark harness + Theorem 5.1 vs Pacing empirical study
-- [x] **Stage 2**: Ch. 4 auxiliary structures — Mutable Delete-Bitmap + Side-file compaction concurrency, Range Filter pruning, Secondary Index Batched Point Lookup, and Apache DataFusion integration
+- [x] **Stage 1**: Partitioned Leveling LSM core + Ch. 5 two-phase benchmark harness + Theorem 5.1 vs. Pacing empirical study
+- [x] **Stage 2**: Ch. 4 auxiliary structures — Mutable Delete-Bitmap + Side-file lock-free compaction concurrency, Range Filter pruning, Secondary Index Batched Point Lookup + Stateful Cursor, and Apache DataFusion SQL integration
 - [ ] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool, `Min-LSN` flush policy, and white-box online Memory Tuner (analytical derivative + simulated ghost cache)
 - [ ] **Stage 4**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & columnar SSTable experiments
