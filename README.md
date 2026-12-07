@@ -20,7 +20,8 @@ Instead of treating academic LSM theorems or industrial heuristics on faith, `as
 
 ### Anti-Slop Verification Suite
 - 256-case `proptest` state-machine test against `BTreeMap` with **real child-process `exit()` crashes** and torn WAL tail injection.
-- Real child-process crash/recovery tests for `.bmap` delete bitmaps, multi-threaded `SideFile`/`Lock` compaction stress tests, and DataFusion SQL equivalence tests against in-memory `MemTable` + `EXPLAIN` pushdown assertions.
+- Real child-process crash/recovery tests for `.bmap` delete bitmaps, multi-threaded `SideFile`/`Lock` compaction stress tests, lock-free `scan_filtered` concurrency test, Side-file ABA (`delete` -> `reinsert` during compaction) test, multi-tree partial-crash reconciliation test, and DataFusion SQL equivalence tests against in-memory `MemTable` + `EXPLAIN` pushdown assertions.
+- Full **943,687-row field-for-field equivalence verification** between `asterix-lsm + DataFusion 56.0` and all four `DuckDB v2.0.1` variants on ClickHouse JSONBench Bluesky 1M.
 - Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
 
 ---
@@ -61,6 +62,30 @@ Instead of treating academic LSM theorems or industrial heuristics on faith, `as
 
 ---
 
+### Real-World Benchmark: Bluesky 1M JSONBench vs. DuckDB 2.0.1 (`crates/lsm-jsonbench`)
+👉 Full analysis, 3 publication figures (`fig9`–`fig11`), and `EXPLAIN ANALYZE` breakdowns: **[docs/jsonbench-deep-dive-report.md](docs/jsonbench-deep-dive-report.md)**
+
+We replayed **1,000,000 real ClickHouse JSONBench Bluesky events** (`480.8 MB` raw NDJSON: `954,611 create`, `33,212 delete`, `6,849 update`, `5,328 identity`) followed by **50,000 online historical edits & deletes** (resulting in **943,687 live rows** verified field-for-field across all engines) on `asterix-lsm + Apache DataFusion 56.0.0` vs. `DuckDB v2.0.1` (`duckdb-scan` and ART-indexed `duckdb-indexed`):
+
+| Workload | `asterix-lsm + DataFusion` (Cold / Warm) | `DuckDB 2.0` Scan (Cold / Warm) | `DuckDB 2.0` ART Indexed (Cold / Warm) | Winner & Warm Speedup |
+| :--- | :---: | :---: | :---: | :--- |
+| **`JQ3`** (`WHERE did = ...`, 150 rows + `raw_json` avg) | **`1.17 / 0.71 ms`** (`12` blocks) | `21.96 / 13.11 ms` | `6.63 / 1.53 ms` | **LSM `2.1×` vs ART / `18.4×` vs Scan** |
+| **`JQ4`** (`SELECT COUNT(pk) WHERE did = ...`, Index-Only) | **`0.31 / 0.20 ms`** (`0` blocks) | `13.42 / 11.91 ms` | `2.28 / 1.01 ms` | **LSM `5.0×` vs ART / `59.3×` vs Scan** |
+| **`JQ1`** (`GROUP BY collection TOP 10`, full table) | `661.86 / 694.48 ms` | `4.29 / 3.80 ms` | **`4.42 / 3.59 ms`** | **DuckDB `183×–194×` (columnar)** |
+| **`JQ5`** (Historical 30s `time_us < T0+30s`) | `293.73 / 355.13 ms` (`9/83` pruned) | **`6.71 / 5.50 ms`** (`1/10` RG) | `7.04 / 5.74 ms` (`1/11` RG) | **DuckDB `61.9×–64.5×`** |
+| **`JQ6-json`** (Recent 30s + `$.commit.record.text <> ''`) | `239.85 / 301.38 ms` (`46/83` pruned) | `81.99 / 68.61 ms` (`10/10` RG) | **`29.61 / 26.66 ms`** (`3/11` RG) | **DuckDB `4.4×` (Scan) / `11.3×` (ART)** |
+| **50k Online Mutations** (1 op/txn durable ack) | **`87 ops/s`** (`p99 18.4 ms`) | `40 ops/s` (`p99 44.0 ms`) | **`2,181 ops/s`** (`p99 0.80 ms`) | **DuckDB ART `25×` / LSM `2.2×` vs Scan** |
+
+**Four Real-World Architectural Discoveries (detailed in the report)**:
+1. **Secondary-Index Point & Index-Only Supremacy**: `asterix-lsm` beats even **ART-indexed DuckDB 2.0** by **`5.1×–7.8×` cold / `2.0×–5.3×` warm** on `JQ3`/`JQ4` (`12` and `0` primary blocks read).
+2. **Key-Order Orthogonality Trap (`JQ5`)**: Unlike Stage 2's time-correlated `tweets` (`97.1%` pruned), Bluesky's AT-URI primary key (`did/collection/rkey`) is orthogonal to `time_us`. Partitioned Leveling shreds deep-level temporal locality (`9/83 = 10.8%` pruned), showing why real-world time-window LSMs require time-prefixed keys or Full-Component Tiering.
+3. **DuckDB 2.0 In-Place `UPDATE` Zone-Map Pollution (`JQ6`)**: `duckdb-scan`'s in-place `UPDATE` pollutes `max(time_us)` of old Row Groups (`10/10` scanned, `82.0 ms` on `JQ6-json`), whereas `duckdb-indexed`'s delete-and-append `INSERT OR REPLACE` preserves old Row Group Zone Maps (`3/11` scanned, `29.6 ms`, **2.8× faster**) — reproducing Chen Luo's Ch. 4 Zone-Map theorem on a modern columnar engine!
+4. **3-Tree Independent WAL `fsync` Ceiling & Scan Cache Thrashing**: `asterix-lsm`'s 50k single-op mutations are capped at `87 ops/s` (`p50 11.95 ms`) by 3 serial APFS `sync_data()` calls per write (motivating a shared Dataset WAL + Group Commit), and full-table warm scans reveal classic 256 MiB LRU thrashing over a 480+ MB working set.
+
+![Bluesky 1M JSONBench SQL Latency vs DuckDB 2.0](docs/figures/fig9_jsonbench_query_latency.png)
+
+---
+
 ## Quick Start
 
 ```bash
@@ -80,9 +105,17 @@ cargo run --release -p lsm-bench -- \
 cargo run --release -p lsm-ch4-bench -- \
   --records 100000 --payload-bytes 550 --seed 4622 --repetitions 3 --output docs
 
-# Regenerate all 8 publication figures (300 DPI)
+# Run Bluesky 1M JSONBench vs. DuckDB 2.0.1
+cargo build --release -p lsm-jsonbench
+target/release/lsm-jsonbench prepare bench-data/bluesky_file_0001.json.gz bench-data/jsonbench-run
+target/release/lsm-jsonbench run bench-data/jsonbench-run
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_jsonbench.py
+uv run python3 scripts/report_jsonbench.py
+
+# Regenerate all 11 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
+uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
 ```
 
 ---
@@ -91,10 +124,12 @@ uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 
 - **Stage 1 (Ch. 5 Write Stability)**: [SPEC.md](SPEC.md) · [Deep-Dive Report (CN)](docs/stage1-deep-dive-report.md) · [Exp 1 Raw Report](docs/stage1-benchmark-report.md) · [Exp 2 Cache-Miss Report](docs/stage1-cache-miss-mixed-report.md)
 - **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
+- **Bluesky 1M JSONBench vs. DuckDB 2.0**: [SPEC-JSONBENCH.md](SPEC-JSONBENCH.md) · [Deep-Dive Report (CN)](docs/jsonbench-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-raw-report.md)
 
 ## Roadmap
 
 - [x] **Stage 1**: Partitioned Leveling LSM core + Ch. 5 two-phase benchmark harness + Theorem 5.1 vs. Pacing empirical study
 - [x] **Stage 2**: Ch. 4 auxiliary structures — Mutable Delete-Bitmap + Side-file lock-free compaction concurrency, Range Filter pruning, Secondary Index Batched Point Lookup + Stateful Cursor, and Apache DataFusion SQL integration
-- [ ] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool, `Min-LSN` flush policy, and white-box online Memory Tuner (analytical derivative + simulated ghost cache)
+- [x] **Stage 2.5**: Concurrency lock fixes (`scan_filtered` snapshot release + 256-way striped `Dataset` locks) & real-world **ClickHouse JSONBench (Bluesky 1M)** head-to-head vs. **DuckDB 2.0.1**
+- [ ] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool, `Min-LSN` flush policy, shared WAL + Group Commit, and white-box online Memory Tuner
 - [ ] **Stage 4**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & columnar SSTable experiments
