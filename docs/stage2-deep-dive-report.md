@@ -205,7 +205,50 @@ flowchart TD
 
 ---
 
-## 五、工业界视角总结与选型矩阵
+## 五、五个反直觉的深度发现（Beyond the Paper）
+
+相比单纯复现论文图表，这轮在 2026 年 Apple Silicon + NVMe 硬件上的真实实验，还挖出了五个极有味道、甚至颠覆常规直觉的底层发现：
+
+### 5.1 把二级索引适用边界推过 50% 的头号功臣，居然是“绕开了 Block Cache 本身”
+在实验 2.1（图 5）中，`batched` 与 `batched-stateful` 在 50% 选择率下读取的 `primary_blocks` **完全相同**（均为 `7,702` 块），但 `batched-stateful` 却稳定快出约 15%，并击败了全表扫描（`33.4 ms` vs `40.8 ms`）。看 `cache_hits` 指标立刻破案：
+- `batched` 命中了 **`42,298` 次 Block Cache**（100% 选择率下高达 `92,298` 次），每次都要算哈希、抢 shard 锁、查 LRU、更新链表；
+- **`batched-stateful` 的 `cache_hits` 为 `0`（100% 选择率下也仅 `4` 次）**——Stateful Cursor 直接把当前解码好的 `DataBlock` 握在栈上局部变量里，连续命中的有序主键直接指针指数推进，彻底绕开了自家 Block Cache 的锁与哈希开销。
+
+> **工程启示**：在现代高速闪存时代，消除热路径上对共享 Block Cache 的锁与哈希查询，本身就是极具性价比的 CPU 优化。
+
+### 5.2 `Eager` 和 `Validation` 在历史查询上双双阵亡，但“死法”截然不同
+同样是在 50% 更新后查 1 天历史老数据（35 个主表组件，图 7）：
+- **`Validation` 死于“不敢剪”**：由于没有原地标死老记录，只要命中任意老组件，扫描器就被迫扫描其后**全部更新的组件**做去重，裁剪率恒为 **`0/35`（0%）**（耗时 `83.7 ms`）。
+- **`Eager` 死于“区间被污染”**：虽然它每次更新都回主表查出旧行，并把旧时间戳写入新组件的 `[min_ts, max_ts]`，但高频更新历史记录很快把几乎所有新组件的 Zone Map 都拉扯成了 `[第0天, 第365天]`，裁剪率坍塌至 **`2/35`（5.7%）**（耗时 `54.7 ms`）。
+- 只有 **`MutableBitmap`** 靠每行 1 bit 原地把老文件里的过期行“点死”，让新文件的 Zone Map 保持纯净，保住了 **`34/35`（97.1%）** 裁剪率（耗时 **`2.77 ms`**）。这正是工业界 Apache Doris MoW、StarRocks 与 Iceberg Deletion Vectors 殊途同归的物理根因。
+
+### 5.3 “顺手修索引”反而是最慢的：257 倍的 I/O 暴击
+直觉上很容易觉得：“二级索引后台 Compaction 本来就要扫一遍数据，加个 Compaction Filter 顺手查一下 PKI 把过期记录顺手清了，一举两得。”
+
+实验 2.2（图 6(b)）直接给出 **257 倍的 I/O 差距**：
+- `validation-merge`（合并回调中逐条查 PKI）：狂读 **`125,669` 个 PKI 块**，把写入吞吐拖成全场最低（`13.5k rec/s`）；
+- `validation-standalone`（单独拉出按主键排序批查 PKI）：只读了 **`488` 个 PKI 块**，整趟修复仅耗 `415 ms`。
+
+根因在于二级索引按 `user_id` 排序，其中的主键 `id` 是**完全乱序**的：合并时逐条点查 PKI 等价于几万次随机点查；先按主键排序再批查，则是顺序扫一遍极小的 PKI。
+
+### 5.4 现代 NVMe 时代，Delete-Bitmap 的核心买单理由已从“写更快”迁移到“读剪枝”
+在 Chen Luo 2019 年的论文中（HDD 与早期 SATA SSD），`MutableBitmap` 因只查极小 PKI 而不查主表，在写吞吐上大幅领先 `Eager`。但在本机 Apple M5 + 高速 NVMe + OS Page Cache 上跑 50% Uniform 更新时，`Eager`（`16.1k rec/s`）与 `MutableBitmap`（`14.6k rec/s`）写吞吐已相当接近（仅在 50% Zipf 热点更新下 `MutableBitmap` 以 `15.8k` 小幅反超 `15.4k`）。
+
+也就是说，在现代硬件上，**工业界引入 Delete-Bitmap 的首要收益已经从“写侧省点查”，彻底演变为“读侧保住 97% Zone Map 裁剪率（带来 20×–36× 查询加速）”**。
+
+### 5.5 “0 主表读取”的覆盖索引，居然比“读完整 550B 宽行”还慢 3 倍
+在实验 2.4b 的 DataFusion SQL 对比中：
+- `Q2`（`SELECT COUNT(id) WHERE user_id BETWEEN 0 AND 999`，Index-Only 覆盖索引，**主表读块 = 0**）：耗时 **`6.41 ms`**；
+- `Q3`（`SELECT COUNT(*), AVG(LENGTH(payload)) WHERE created_ts < 604800`，**读取完整 550B 宽行 payload**）：反而仅需 **`2.02 ms`**（快 3.2 倍）！
+
+原因在于：在懒维护二级索引下，哪怕 Index-Only 不回主表，也必须去 PKI 做一轮 Timestamp Validation 防幽灵行（`474` 个零散 PKI 块）；而主表配合 Delete-Bitmap + Zone Map 直接锁定 1 个老文件（`399` 块连续顺序扫 + 1 bit 跳过死行），**顺序读完整宽行反而比零散查 PKI 校验更快**。
+
+### 5.6 附记：一次真实的基准噪音排雷（Peer Review 案例）
+在首次并行执行全套测试与压测时，我们曾观测到 `validation`（不修复）吞吐反常跌至 `2.9k rec/s`（比多做一次修复的 `validation-standalone` `22.8k` 还慢 7 倍）。代码审计确认两者写入热路径完全一致后，立即定位为后台并行 `cargo test`（256-case 崩溃恢复压测）抢占 CPU/fsync 所致。清场并在完全空闲独享主机重跑后，总耗时从 570 s 降至 281 s，所有物理趋势与单调性 100% 恢复自洽。
+
+---
+
+## 六、工业界视角总结与选型矩阵
 
 结合 Stage 2 的全部实证结果与现代数据系统演进（Apache Doris / StarRocks、Iceberg / Delta Lake、Snowflake Hybrid Tables），我们提炼出四条工程架构准则：
 
@@ -218,7 +261,7 @@ flowchart TD
 
 ---
 
-## 六、一键复现命令
+## 七、一键复现命令
 
 ```bash
 # 1. 运行全量 Stage 1 + Stage 2 测试与严格 Clippy 检查

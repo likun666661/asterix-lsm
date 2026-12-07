@@ -51,6 +51,12 @@ Instead of treating academic LSM theorems or industrial heuristics on faith, `as
 | `SELECT COUNT(id) ... WHERE user_id BETWEEN 0 AND 999` | `AsterixSecondaryIndexExec` (`index_only=true`) | `64.03 ms` | **`6.41 ms`** | **10.0×** | `10,977 -> 0` |
 | `WHERE created_ts < 604800` (Historical 7d Agg) | `AsterixRangeFilterScanExec` (`zone_map`, `bitmap`) | `73.32 ms` | **`2.02 ms`** | **36.3×** | `10,977 -> 399` |
 
+**Counter-Intuitive Takeaways (detailed in the deep-dive report)**:
+1. **Bypassing the Block Cache itself** is what pushes `batched-stateful` past 50% selectivity (`0` vs `42.3k` cache lock/hash lookups at 50%).
+2. **Sorted batch repair beats inline compaction-filter repair by 257× in PKI I/O** (`488` vs `125,669` PKI blocks) because secondary-index keys are in random primary-key order.
+3. **On modern fast NVMe**, the primary justification for `MutableBitmap` shifts from write-side speedup to preserving **97% historical Zone-Map pruning** (`2.77 ms` vs `55–84 ms`).
+4. **Sequential wide-row scan with Zone-Map + Delete-Bitmap (`2.02 ms`) beats 0-primary-read Index-Only scan (`6.41 ms`)** when lazy secondary indexes must still validate scattered keys against PKI.
+
 ![Stage 2: Range Filter Pruning Under 50% Updates](docs/figures/fig7_ch4_range_pruning.png)
 
 ---
