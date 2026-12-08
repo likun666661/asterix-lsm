@@ -176,10 +176,33 @@ Adding pure-Rust `lz4_flex` (`default-features = false`, 1-byte codec framing wi
 
 ---
 
+### Stage 5 — Full-Scale Real-World Log & Observability Showdown: 7.46M Real Logs (`crates/lsm-logbench`)
+👉 Full 3-way analysis (`asterix-lsm` vs. `Tantivy 0.27.0` vs. `DuckDB 2.0.1`), 3 publication figures (`fig26`–`fig28`), and 1,008 verified samples: **[docs/stage5-logbench-deep-dive-report.md](docs/stage5-logbench-deep-dive-report.md)**
+
+To evaluate our **single-tree append-only time-ordered PAX LZ4 + 3-Tier `.inv`** architecture on its native log-analytics turf with **zero sampling**, we benchmarked **all `4,747,963` LogHub BGL supercomputer system logs** (`427,568` unique terms, `29,414,997` postings — `25×` Bluesky scale) and **all `2,708,746` Elastic Rally `http_logs` web access logs** (`7,456,709` rows total, 100% monotonic timestamps) against **append-only lean `Tantivy 0.27.0` (`MultiSeg` & `1Seg`, NO PK term overhead)** and **timestamp-ordered `DuckDB 2.0.1`** (strictly single-threaded; all 1,008 timed samples exact-matched the source oracle):
+
+- **29.4M-Posting Inverted Codec Scaling (BGL 4.75M)**: **`83.50%`** of all 1.37M local SSTable terms inline in 62 bits (`0 B` `.pst`, **`91–93 ns`** warm lookup on `DirectFst`). `BlockFst + Hybrid3Tier` shrinks `.inv` by **`-56.8%`** vs Pure Roaring (`61.72 -> 26.65 MB`, **`97.5 KB` resident FST RAM — `107×` less than `DirectFst`**, which blows up `+158.9%` from inline IDs!), and its **`.pst` postings (`15.84 MB`, `4.31 b/p`) actually beat Tantivy's own `.idx` (`16.85–17.38 MB`) by `-6.0% to -8.9%`!**
+- **Single-Tree Bulk & Streaming Append**: Removing OLTP auxiliary trees lifts bulk ingest `3.3×–4.7×` to **`108k–153k rows/s`** (Tantivy `1.05M–1.25M/s`, DuckDB `6.17M–7.22M/s`), while **50k durable streaming log appends (`1k rows/commit`)** flip dramatically: **`asterix-lsm` (`235,819 rows/s`, `P50 4.01 ms`) crushes Tantivy (`14,071 rows/s`, `P50 61.98 ms`) by `16.8×` throughput & `15.4×` lower P50!**
+
+| Log Workload (Warm Median, Single-Threaded) | `asterix-lsm` (Rust / SQL) | `Tantivy-MultiSeg` | `Tantivy-1Seg` | `DuckDB 2.0.1` | Verdict & Speedup |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`BGL1`** (Rare hex `0x0639e2e0`, 2 rows / 4.75M) | `0.037 / 0.041 ms` | `0.0013 / 0.0025 ms` | **`0.0003 / 0.0018 ms`** | `111.2 / 80.9 ms` | Tantivy wins; **LSM beats DuckDB `1,974×–3,004×`** |
+| **`BGL3`–`BGL5`** (28.5k–35.7k rows, payload agg) | **`1.20 – 2.55 ms`** | `11.58 – 17.93 ms` | `12.02 – 18.60 ms` | `28.1 – 103.4 ms` | **`asterix-lsm` crushes Tantivy `7.0×–10.0×` & DuckDB `23×–52×`!** |
+| **`BGL6`** (Last-7d window + `error`, 2,977 rows payload) | **`0.159 ms`** (`BlockFst`) | `0.646 ms` | `6.139 ms` | `0.901 ms` | **`asterix-lsm` sweeps: `4.1×` MultiSeg, `38.6×` 1Seg, `5.7×` DuckDB!** |
+| **`BGL7`** (Last-7d `GROUP BY level`, 4,832 rows) | **`0.112 ms`** (`0.159 ms` SQL) | `0.184 ms` | `5.185 ms` | `0.234 ms` (`0.458` cold) | **`asterix-lsm` sweeps ALL THREE (`2.1×` warm / `4.1×` cold vs DuckDB)!** |
+| **`HTTP1`** (Rare URL `saphoto3`, `SUM(size)`, 2 rows) | **`0.016 ms`** | `0.056 ms` | `0.057 ms` | `9.33 ms` | **`asterix-lsm` beats Tantivy `3.5×` & DuckDB `583×`!** |
+| **`HTTP4`** (`status=404 AND images`, 762 rows) | `12.25 ms` | `3.255 ms` | **`3.177 ms`** | `5.135 ms` | **Tantivy wins `3.8×`** (indexes numeric `status`; `images` is dense) |
+| **`HTTP5`** (Last-1h spike + `html`, `SUM(size)`, 1,741 rows) | **`0.032 ms`** (`0.027` cnt) | `1.264 ms` | `2.994 ms` | `0.901 ms` | **`asterix-lsm` crushes MultiSeg `39.5×`, 1Seg `93.6×`, DuckDB `28.2×`!** |
+| **`HTTP6`** (Full 2.71M-row `GROUP BY status`) | `19.91 ms` (SQL) | `43.29 ms` | `42.95 ms` | **`6.865 ms`** | **DuckDB wins `2.9×`**; **DataFusion SQL beats Tantivy `2.16×`!** |
+
+![Stage 5: Full-Scale LogHub BGL 4.75M Query Showdown](docs/figures/fig27_logbench_bgl_queries.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (53 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4 + Tantivy parity)
+# Run full workspace tests (55 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy & Stage 5 logbench parity)
 cargo test --workspace
 
 # Strict lint check
@@ -214,7 +237,13 @@ target/release/lsm-tantivy-bench ingest bench-data/jsonbench-run "$work" docs
 target/release/lsm-tantivy-bench footprint bench-data/jsonbench-run "$work" docs
 target/release/lsm-tantivy-bench queries bench-data/jsonbench-run "$work" docs
 
-# Regenerate all 25 publication figures (300 DPI)
+# Run Stage 5 full-scale 7.46M-log showdown (LogHub BGL 4.75M + Elastic Rally http_logs 2.71M)
+cargo build --release -p lsm-logbench
+target/release/lsm-logbench prepare bench-data/logbench bench-data/stage5-logbench-run
+target/release/lsm-logbench run bench-data/stage5-logbench-run
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_logbench.py
+
+# Regenerate all 28 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -222,6 +251,7 @@ uv run --with matplotlib --with numpy scripts/plot_htap_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage3_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage4_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage4_tantivy_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage5_logbench_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -237,6 +267,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 3 (Ch. 6 Adaptive Multi-LSM Memory Management)**: [SPEC-STAGE3.md](SPEC-STAGE3.md) · [Deep-Dive Report (CN)](docs/stage3-deep-dive-report.md) · [Raw Report](docs/stage3-ch6-raw-report.md)
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
+- **Stage 5 (Full-Scale 7.46M Real Log & Observability Showdown)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [Raw Report](docs/stage5-logbench-raw-report.md)
 
 ## Roadmap
 
@@ -247,4 +278,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool (`Static`/`MaxMemory`/`MinLsn`/`Optimal`), shared resizable `BlockCache` + Simulated `GhostCache`, and white-box online `MemoryTuner`
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
-- [ ] **Stage 5**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & Arrow Dictionary zero-copy pushdown
+- [x] **Stage 5**: **Full-Scale 7.46M Real-World Log Showdown** — LogHub BGL (4.75M, 29.4M postings) + Elastic Rally `http_logs` (2.71M) three-way benchmark vs. `Tantivy 0.27.0` & `DuckDB 2.0.1`
+- [ ] **Stage 6**: Cloud-native storage (`object_store` / S3 + local NVMe cache), Delta/FOR compression for monotonic `(pk, seq, ts)`, and numeric column inverted indexes
