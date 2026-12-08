@@ -271,14 +271,42 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 10. 复现命令
+## 10. Stage 6.9 实证：多组件 LSM 惰性批量列跳过（`LazyBatched` vs `EagerCursor`，对应原文 §4.4，Fig. 39）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.9-LAZY-SKIP.md](../SPEC-STAGE6.9-LAZY-SKIP.md) · [Stage 6.9 Raw Report](stage6.9-lazy-skip-raw-report.md) · [Bluesky Reconcile CSV](stage6.9-reconcile-bluesky.csv) · [Shadowing Sweep CSV](stage6.9-shadowing-sweep.csv)
+
+针对原文 §4.4 的多组件 LSM 混合查询问题（内存行存 `MemComponent` + 盘上多个未合并 AMAX `Table` Run + `MutableBitmap` 实时删除），我们在 **`reconcile.rs`** 中实现了统一多组件栈 `ComponentStack`（零新增依赖、零磁盘格式变动），并对 **`LazyBatched`（原文 §4.4：先纯主键归并 → 不重叠 Leaf 零 KeySeqBlock 快路径 → 全覆盖 Leaf `0 B` 列跳过 → 存活 Leaf 批量向量化扫描）** 与 **`EagerCursor`（逐行进入 Leaf 即急切解码投影列）** 进行了 558 组严格等价同会话实测。
+
+![Stage 6.9: Multi-Component LSM Reconciliation with Lazy Batched Column Skip](figures/fig39_stage6_9_lazy_batched_reconcile.png)
+
+### 10.1 Exp B：覆盖率扫描（50k Bluesky 文档 × 13 Base Leaves，`SQ1+SQ3+SQ6` 汇总）
+
+| 上层形态 | 覆盖模式 | 覆盖比例 | 跳过整 Leaf 数 | `Eager` 冷列读字节 | **`Lazy` 冷列读字节** | `Eager` 冷 / 热耗时 | **`Lazy` 冷 / 热耗时** |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :---: |
+| `MemComponent` | 连续区间 | `0%`（无重叠） | `0/13`（13/13 零 KeyBlock!） | `550.2 KB` | `550.2 KB` | `9.76 / 7.40 ms` | **`1.31 / 0.19 ms` (`7.4× / 38.9×`!)** |
+| `MemComponent` | 连续区间 | `25%` | `3/13` | `550.2 KB` | **`408.2 KB` (`-25.8%`)** | `11.04 / 8.38 ms` | **`4.41 / 3.08 ms`** |
+| `MemComponent` | 连续区间 | `50%` | `7/13` | `550.2 KB` | **`237.2 KB` (`-56.9%`)** | `12.27 / 9.51 ms` | **`8.76 / 7.27 ms`** |
+| `MemComponent` | 连续区间 | `75%` | `10/13` | `550.2 KB` | **`101.0 KB` (`-81.6%`)** | `12.94 / 10.43 ms` | **`11.37 / 10.07 ms`** |
+| `MemComponent` | 连续区间 | **`100%`** | **`13/13`** | `550.2 KB` | **`0 B` (`-100%`!)** | `14.39 / 11.51 ms` | `14.10 / 12.83 ms` |
+| `MemComponent` | **散点对照** | `50%`（隔行） | `0/13` | `550.2 KB` | `550.2 KB`（无整页跳过） | `13.64 / 10.74 ms` | `14.14 / 11.61 ms` |
+| `Disk Run 1` | 连续区间 | **`100%`** | **`13/13`** | `819.4 KB` | **`269.2 KB` (`-67.1%`, 底层 0 B!)** | `19.47 / 14.65 ms` | **`17.47 / 13.71 ms`** |
+
+- **四条核心系统洞察**：
+  1. **无重叠 Leaf 零 KeySeqBlock 快路径（`0%`）**：当 Leaf 键域与上层无重叠且无位图删除时，`LazyBatched` 彻底绕开 k 路归并（`0 B` KeySeqBlock），冷读提速 **`7.43×`**、热读提速 **`38.9×`**（`7.40 -> 0.19 ms`），直接证明 Partitioned Leveling 保持底层键域不重叠的巨大分析红利；
+  2. **连续覆盖线性消融 I/O**：从 `0%` 到 `100%` 连续覆盖，`LazyBatched` 跳过全部被覆盖 Leaf（底层列 I/O 从 `550.2 KB` 线性归零至 **`0 B`**，即使被覆盖 Leaf 盘上列页损坏也零报错通过）；
+  3. **未压缩 Bluesky 1M 活栈实测（Exp A：16 个原生 Run + 50k 改删 `MemComponent`）**：`LazyBatched` 在 6/7 冷查询与全部 7/7 热查询上胜过 `EagerCursor`（`SQ1` `159.5 -> 130.5 ms`、`SQ3` `167.9 -> 142.4 ms`），且 **`SQ3` 借助时间 Zone Map + 延迟物化狂砍 `-91.8%` 列页 I/O（`10.57 MB -> 868.6 KB`，甚至比单文件压缩态 `10.77 MB` 少读 `12.4×` 列字节，因为未压缩的按时间刷盘 L0 Run 保留了时间局部性！）**；
+  4. **诚实边界暴露**：一方面，在 16 个键域全重叠的未压缩 Run 上，纯 1.04M 键 k 路堆归并（`24.27 MB` KeySeqBlock）耗时高达 `110–140 ms`，远超压缩态的 `1.5–2.6 ms`；另一方面，50% 均匀隔行散点覆盖下 `0/13` Leaf 被完全遮蔽，两模式列读字节相同——这诚实界定了 §4.4 的适用边界：**整 Leaf 遮蔽与分区不重叠靠 LazyBatched，散点高频更新靠 `MutableBitmap` + 后台 Compaction**！
+
+---
+
+## 11. 复现命令
 
 ```bash
-# 1. 运行全部 81 个测试与严格 Clippy 检查
+# 1. 运行全部 84 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.8 压测与消融
+# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.9 压测与消融
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 rust_work=bench-data/stage6-work
@@ -293,12 +321,14 @@ target/release/lsm-schemaless-bench stress "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench poison "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage67 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage68 "$source_data" "$rust_work"
+target/release/lsm-schemaless-bench stage69 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6–6.8 七张 300 DPI 高清论文配图 (fig32-fig38)
+# 3. 重新生成 Stage 6–6.9 八张 300 DPI 高清论文配图 (fig32-fig39)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_7_page_zero_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_8_array_delimiter_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_9_lazy_skip_figures.py
 ```
