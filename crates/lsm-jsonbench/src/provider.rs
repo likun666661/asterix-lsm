@@ -21,7 +21,8 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 use lsm_engine::{
-    ColumnarBatch, ColumnarScan, ColumnarScanOptions, ColumnarScanStats, PRIMARY_KEY_COLUMN,
+    ColumnarBatch, ColumnarScan, ColumnarScanOptions, ColumnarScanStats, InvertedIndexStats,
+    InvertedQuery, PRIMARY_KEY_COLUMN,
 };
 
 use crate::BlueskyDataset;
@@ -77,7 +78,9 @@ impl TableProvider for BlueskyTableProvider {
         Ok(filters
             .iter()
             .map(|expr| {
-                if Predicates::parse(expr).is_some() {
+                if Predicates::parse(expr)
+                    .is_some_and(|parts| parts.text.is_none() || self.dataset.has_inverted())
+                {
                     TableProviderFilterPushDown::Exact
                 } else {
                     TableProviderFilterPushDown::Unsupported
@@ -109,7 +112,12 @@ impl TableProvider for BlueskyTableProvider {
             .into_iter()
             .map(|column| SQL_COLUMNS[column])
             .collect();
-        let mode = if let Some(spans) = predicates.did {
+        let mode = if let Some(query) = predicates.text {
+            ScanMode::Inverted {
+                query,
+                did: predicates.did,
+            }
+        } else if let Some(spans) = predicates.did {
             ScanMode::Secondary {
                 spans,
                 index_only: predicates.time.is_none()
@@ -142,6 +150,10 @@ impl TableProvider for BlueskyTableProvider {
 
 #[derive(Clone, Debug)]
 enum ScanMode {
+    Inverted {
+        query: InvertedQuery,
+        did: Option<Vec<DidSpan>>,
+    },
     Secondary {
         spans: Vec<DidSpan>,
         index_only: bool,
@@ -176,6 +188,11 @@ impl DisplayAs for BlueskyScanExec {
             self.time, self.equality
         )?;
         match &self.mode {
+            ScanMode::Inverted { query, .. } => write!(
+                formatter,
+                ", query={query:?}, projection={:?}",
+                self.projection
+            ),
             ScanMode::Columnar => {
                 write!(formatter, ", zone_map=true, bitmap=true, fill_cache=false")
             }
@@ -191,6 +208,7 @@ impl DisplayAs for BlueskyScanExec {
 impl ExecutionPlan for BlueskyScanExec {
     fn name(&self) -> &str {
         match self.mode {
+            ScanMode::Inverted { .. } => "BlueskyInvertedIndexExec",
             ScanMode::Columnar => "BlueskyColumnarScanExec",
             ScanMode::Secondary { .. } => "BlueskySecondaryIndexExec",
         }
@@ -241,25 +259,44 @@ impl ExecutionPlan for BlueskyScanExec {
         let limit = self.limit.unwrap_or(usize::MAX);
         let batch_size = context.session_config().batch_size().max(1);
         let source = match &self.mode {
-            ScanMode::Columnar => {
+            ScanMode::Columnar | ScanMode::Inverted { .. } => {
                 let time = self.time.unwrap_or_default();
                 let eq_filters = self
                     .equality
                     .iter()
                     .map(|(i, value)| (*i, value.as_bytes()))
                     .collect::<Vec<_>>();
+                let mut read_projection = projection.clone();
+                let did_filter = if let ScanMode::Inverted {
+                    did: Some(spans), ..
+                } = &self.mode
+                {
+                    let did_slot = read_projection
+                        .iter()
+                        .position(|&i| i == DID)
+                        .unwrap_or_else(|| {
+                            read_projection.push(DID);
+                            read_projection.len() - 1
+                        });
+                    Some((did_slot, spans.clone()))
+                } else {
+                    None
+                };
+                let options = ColumnarScanOptions {
+                    projected_columns: &read_projection,
+                    filter_bounds: (time.min, time.max),
+                    eq_filters: &eq_filters,
+                    fill_cache: false,
+                };
+                let scan = match &self.mode {
+                    ScanMode::Inverted { query, .. } => self.dataset.query_inverted(query, options),
+                    _ => self.dataset.columnar_scan(options),
+                }
+                .map_err(external)?;
                 Source::Columnar {
-                    scan: Box::new(
-                        self.dataset
-                            .columnar_scan(ColumnarScanOptions {
-                                projected_columns: &projection,
-                                filter_bounds: (time.min, time.max),
-                                eq_filters: &eq_filters,
-                                fill_cache: false,
-                            })
-                            .map_err(external)?,
-                    ),
+                    scan: Box::new(scan),
                     pending: None,
+                    did_filter,
                 }
             }
             ScanMode::Secondary { spans, index_only } => Source::Secondary {
@@ -289,7 +326,11 @@ impl ExecutionPlan for BlueskyScanExec {
             primary_projection,
             limit,
             batch_size,
-            metrics: ScanMetrics::new(&self.metrics, partition),
+            metrics: ScanMetrics::new(
+                &self.metrics,
+                partition,
+                matches!(self.mode, ScanMode::Inverted { .. }),
+            ),
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
@@ -302,6 +343,7 @@ enum Source {
     Columnar {
         scan: Box<ColumnarScan>,
         pending: Option<(ColumnarBatch, usize)>,
+        did_filter: Option<(usize, Vec<DidSpan>)>,
     },
     Secondary {
         dataset: Arc<BlueskyDataset>,
@@ -343,13 +385,34 @@ impl ScanStream {
     fn next_batch(&mut self) -> Option<Result<RecordBatch>> {
         let capacity = self.batch_size.min(self.limit);
         match &mut self.source {
-            Source::Columnar { scan, pending } => {
-                if pending.is_none() {
+            Source::Columnar {
+                scan,
+                pending,
+                did_filter,
+            } => {
+                while pending.is_none() {
                     let next = scan.next();
                     self.metrics.add(scan.stats(), true);
-                    match next? {
-                        Ok(batch) => *pending = Some((batch, 0)),
+                    if let Some(stats) = scan.inverted_stats() {
+                        self.metrics.add_inverted(stats, scan.stats());
+                    }
+                    let mut batch = match next? {
+                        Ok(batch) => batch,
                         Err(error) => return Some(Err(external(error))),
+                    };
+                    if let Some((slot, spans)) = did_filter {
+                        let did = &batch.columns[*slot];
+                        let mut key = Vec::new();
+                        batch.selection.retain(|&row| {
+                            key.clear();
+                            key.extend_from_slice(did.value(row as usize));
+                            key.push(0);
+                            let i = spans.partition_point(|span| span.end <= key);
+                            spans.get(i).is_some_and(|span| span.start <= key)
+                        });
+                    }
+                    if !batch.selection.is_empty() {
+                        *pending = Some((batch, 0));
                     }
                 }
                 let (batch, start) = pending.as_mut().unwrap();
@@ -438,10 +501,11 @@ const PAYLOAD_METRICS: [&str; 6] = [
 struct ScanMetrics {
     counters: Vec<(&'static str, datafusion::physical_plan::metrics::Count)>,
     previous: Vec<u64>,
+    inverted: Vec<(datafusion::physical_plan::metrics::Count, u64)>,
 }
 
 impl ScanMetrics {
-    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize, inverted: bool) -> Self {
         let counters: Vec<_> = [
             "primary_block_reads",
             "components_total",
@@ -459,8 +523,38 @@ impl ScanMetrics {
         .map(|name| (name, MetricBuilder::new(metrics).counter(name, partition)))
         .collect();
         Self {
+            inverted: [
+                "inline_hits",
+                "for_delta_hits",
+                "roaring_hits",
+                "pst_bytes_read",
+                "dict_bytes_read",
+                "bitmap_rows_filtered",
+                "primary_column_bytes_read",
+            ]
+            .into_iter()
+            .filter(|_| inverted)
+            .map(|name| (MetricBuilder::new(metrics).counter(name, partition), 0))
+            .collect(),
             previous: vec![0; counters.len()],
             counters,
+        }
+    }
+
+    fn add_inverted(&mut self, stats: &InvertedIndexStats, columns: &ColumnarScanStats) {
+        for ((metric, previous), count) in self.inverted.iter_mut().zip([
+            stats.inline_hits,
+            stats.for_delta_hits,
+            stats.roaring_hits,
+            stats.pst_bytes_read,
+            stats.dict_bytes_read,
+            stats.bitmap_rows_filtered,
+            columns.primary_key_bytes_read
+                + columns.sequence_bytes_read
+                + columns.column_bytes_read.iter().sum::<u64>(),
+        ]) {
+            metric.add((count - *previous) as usize);
+            *previous = count;
         }
     }
 
@@ -653,6 +747,7 @@ fn append_secondary(
 /// Extract a string at a dot-separated JSON object path, such as
 /// `$.commit.record.text`. Missing keys and non-string values yield SQL NULL.
 pub fn register_json_udf(context: &SessionContext) {
+    crate::text::register(context);
     context.register_udf(create_udf(
         "json_get_str",
         vec![DataType::Utf8, DataType::Utf8],

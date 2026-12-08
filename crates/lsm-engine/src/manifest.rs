@@ -8,7 +8,7 @@ use crate::format::{Decoder, Tail, replay, sync_dir, write_frame};
 use crate::sstable::TableMeta;
 
 const NAME: &str = "MANIFEST";
-const EDIT_VERSION: u8 = 2;
+const INDEX_EDIT: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Watermark {
@@ -35,7 +35,12 @@ pub(crate) struct VersionEdit {
 
 impl VersionEdit {
     fn encode(&self) -> Vec<u8> {
-        let mut out = vec![EDIT_VERSION];
+        let version = if self.added.iter().any(|(_, meta)| meta.inv_size != 0) {
+            3
+        } else {
+            2
+        };
+        let mut out = vec![version];
         out.extend_from_slice(&self.watermark.next_file_id.to_le_bytes());
         out.extend_from_slice(&self.watermark.flushed_wal.to_le_bytes());
         out.extend_from_slice(&self.watermark.flushed_seq.to_le_bytes());
@@ -47,7 +52,7 @@ impl VersionEdit {
         out.extend_from_slice(&(self.added.len() as u32).to_le_bytes());
         for (level, meta) in &self.added {
             out.push(*level as u8);
-            meta.encode(&mut out);
+            meta.encode(&mut out, version);
         }
         out
     }
@@ -55,7 +60,7 @@ impl VersionEdit {
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut input = Decoder::new(bytes);
         let version = input.u8()?;
-        if !matches!(version, 1 | EDIT_VERSION) {
+        if !matches!(version, 1..=3) {
             return Err(corrupt("unsupported manifest edit version"));
         }
         let watermark = Watermark {
@@ -71,7 +76,7 @@ impl VersionEdit {
         for _ in 0..input.u32()? {
             added.push((
                 input.u8()? as usize,
-                TableMeta::decode(&mut input, version >= 2)?,
+                TableMeta::decode(&mut input, version)?,
             ));
         }
         input.finish()?;
@@ -158,13 +163,44 @@ impl Manifest {
         };
         let mut catalog = Catalog::default();
         replay(&mut file, Tail::Manifest, |bytes| {
-            catalog.apply(VersionEdit::decode(bytes)?)
+            if bytes.first() == Some(&INDEX_EDIT) {
+                let mut input = Decoder::new(&bytes[1..]);
+                for _ in 0..input.u32()? {
+                    let id = input.u64()?;
+                    let size = input.u64()?;
+                    let (_, meta) = catalog.tables.get_mut(&id).ok_or_else(|| {
+                        corrupt("inverted index edit references an unknown table")
+                    })?;
+                    if size == 0 || meta.inv_size != 0 {
+                        return Err(corrupt("duplicate or empty manifest inverted index"));
+                    }
+                    meta.inv_size = size;
+                }
+                input.finish()
+            } else {
+                catalog.apply(VersionEdit::decode(bytes)?)
+            }
         })?;
         Ok((Self(file), catalog))
     }
 
+    pub(crate) fn append_indexes(&mut self, indexes: &[(u64, u64)]) -> Result<()> {
+        let count = u32::try_from(indexes.len()).map_err(|_| crate::Error::Exhausted)?;
+        let mut out = vec![INDEX_EDIT];
+        out.extend_from_slice(&count.to_le_bytes());
+        for &(id, size) in indexes {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+        }
+        self.write(&out)
+    }
+
     pub(crate) fn append(&mut self, edit: &VersionEdit) -> Result<()> {
-        write_frame(&mut self.0, &edit.encode())?;
+        self.write(&edit.encode())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        write_frame(&mut self.0, bytes)?;
         self.0.sync_data()?;
         Ok(())
     }
@@ -175,6 +211,7 @@ pub(crate) struct DataFiles {
     pub(crate) wals: BTreeSet<u64>,
     sidecars: BTreeSet<u64>,
     temps: BTreeSet<u64>,
+    inverted: BTreeSet<u64>,
 }
 
 impl DataFiles {
@@ -184,6 +221,7 @@ impl DataFiles {
             wals: BTreeSet::new(),
             sidecars: BTreeSet::new(),
             temps: BTreeSet::new(),
+            inverted: BTreeSet::new(),
         };
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -191,10 +229,18 @@ impl DataFiles {
             let Some((id, extension)) = name.to_str().and_then(|name| name.split_once('.')) else {
                 continue;
             };
-            if id.len() != 20 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            if !id.bytes().all(|byte| byte.is_ascii_digit()) {
                 continue;
             }
+            let width = id.len();
             let Ok(id) = id.parse() else { continue };
+            if extension == "inv" && name.to_str() == Some(&format!("{id:06}.inv")) {
+                files.inverted.insert(id);
+                continue;
+            }
+            if width != 20 {
+                continue;
+            }
             match extension {
                 "sst" => files.tables.insert(id),
                 "wal" => files.wals.insert(id),
@@ -228,6 +274,16 @@ impl DataFiles {
             fs::remove_file(crate::bitmap::sidecar(dir, id).with_extension("bmap.tmp"))?;
             removed = true;
         }
+        for &id in &self.inverted {
+            if !catalog
+                .tables
+                .get(&id)
+                .is_some_and(|(_, meta)| meta.inv_size != 0)
+            {
+                fs::remove_file(crate::inverted::path(dir, id))?;
+                removed = true;
+            }
+        }
         if removed {
             sync_dir(dir)?;
         }
@@ -251,6 +307,7 @@ mod tests {
             max_seq: 2,
             filter_min: None,
             filter_max: None,
+            inv_size: 0,
         }
     }
 

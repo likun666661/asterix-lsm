@@ -283,7 +283,7 @@ impl Inner {
             sync_dir(&self.dir)?;
         }
         levels[0].push(table);
-        let bytes = meta.size;
+        let bytes = meta.size + meta.inv_size;
         self.commit(
             &mut state,
             &VersionEdit {
@@ -484,7 +484,7 @@ impl Inner {
             next_file_id: self.next_file.load(Relaxed),
             ..state.watermark
         };
-        let bytes: u64 = outputs.iter().map(|meta| meta.size).sum();
+        let bytes: u64 = outputs.iter().map(|meta| meta.size + meta.inv_size).sum();
         let pages: u64 = outputs
             .iter()
             .map(|meta| meta.size.div_ceil(self.config.data_block_bytes as u64))

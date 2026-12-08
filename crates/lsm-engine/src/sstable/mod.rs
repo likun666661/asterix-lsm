@@ -17,6 +17,7 @@ use crate::columnar::LookupProjection;
 use crate::error::corrupt;
 use crate::filter::Zone;
 use crate::format::{Decoder, put_bytes};
+use crate::inverted::{self, IndexBuilder, IndexReader};
 use crate::io::{BackgroundWriter, Bandwidth};
 use crate::lookup::{self, LookupStats};
 use crate::memtable::Entry;
@@ -46,14 +47,18 @@ pub(crate) struct TableMeta {
     pub(crate) max_seq: u64,
     pub(crate) filter_min: Option<i64>,
     pub(crate) filter_max: Option<i64>,
+    pub(crate) inv_size: u64,
 }
 
 impl TableMeta {
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>, version: u8) {
         out.extend_from_slice(&self.id.to_le_bytes());
         out.extend_from_slice(&self.size.to_le_bytes());
         self.encode_range(out);
         self.encode_filter(out);
+        if version >= 3 {
+            out.extend_from_slice(&self.inv_size.to_le_bytes());
+        }
     }
 
     fn encode_range(&self, out: &mut Vec<u8>) {
@@ -95,12 +100,15 @@ impl TableMeta {
         }
     }
 
-    pub(crate) fn decode(input: &mut Decoder<'_>, extended: bool) -> Result<Self> {
+    pub(crate) fn decode(input: &mut Decoder<'_>, version: u8) -> Result<Self> {
         let id = input.u64()?;
         let size = input.u64()?;
         let mut meta = Self::decode_range(id, size, input)?;
-        if extended {
+        if version >= 2 {
             meta.decode_filter(input)?;
+        }
+        if version >= 3 {
+            meta.inv_size = input.u64()?;
         }
         Ok(meta)
     }
@@ -116,6 +124,7 @@ impl TableMeta {
             max_seq: input.u64()?,
             filter_min: None,
             filter_max: None,
+            inv_size: 0,
         };
         if id == 0
             || size <= FOOTER_LEN as u64
@@ -178,6 +187,9 @@ pub(crate) struct Builder<'a> {
     hashes: Vec<u64>,
     bits_per_key: u8,
     pax: Option<PaxBuilder>,
+    inverted: Option<(crate::InvertedIndexConfig, IndexBuilder, PathBuf)>,
+    sync_bytes: usize,
+    bandwidth: Option<&'a Bandwidth>,
 }
 
 struct PaxBuilder {
@@ -210,7 +222,14 @@ impl<'a> Builder<'a> {
                 max_seq: 0,
                 filter_min: None,
                 filter_max: None,
+                inv_size: 0,
             },
+            inverted: config
+                .inverted_index
+                .clone()
+                .map(|config| (config, IndexBuilder::default(), inverted::path(dir, id))),
+            sync_bytes: config.periodic_sync_bytes,
+            bandwidth: io,
             block: BlockBuilder::default(),
             block_size: config.data_block_bytes,
             index: Vec::new(),
@@ -248,6 +267,11 @@ impl<'a> Builder<'a> {
         self.meta.entries += 1;
         if self.meta.entries > u64::from(u32::MAX) {
             return Err(Error::Exhausted);
+        }
+        if let (Some((config, index, _)), Some(value)) = (&mut self.inverted, &entry.value) {
+            index.add(self.meta.entries as u32 - 1, |visit| {
+                (config.tokenizer)(value, visit)
+            });
         }
         self.meta.min_seq = self.meta.min_seq.min(entry.seq);
         self.meta.max_seq = self.meta.max_seq.max(entry.seq);
@@ -363,6 +387,20 @@ impl<'a> Builder<'a> {
         footer.extend_from_slice(&crc32fast::hash(&footer).to_le_bytes());
         self.writer.write(&footer)?;
         self.meta.size = self.writer.finish()?;
+        if let Some((config, builder, path)) = self.inverted {
+            self.meta.inv_size = builder
+                .write_with_io(
+                    &path,
+                    self.meta.id,
+                    self.meta.entries as u32,
+                    config.layout,
+                    config.policy,
+                    config.roaring_threshold,
+                    self.bandwidth,
+                    self.sync_bytes,
+                )?
+                .total_inv_bytes;
+        }
         Ok(self.meta)
     }
 }
@@ -416,6 +454,7 @@ pub(crate) struct Table {
     index: Vec<IndexEntry>,
     bloom: Bloom,
     pub(crate) bitmap: OnceLock<DeleteBitmap>,
+    pub(crate) inverted: OnceLock<IndexReader>,
     legacy_positions: OnceLock<Vec<u32>>,
     pub(crate) pax: Option<PaxTable>,
 }
@@ -474,6 +513,7 @@ impl Table {
             meta.decode_filter(&mut input)?;
             input.finish()?;
         }
+        meta.inv_size = expected.inv_size;
         if &meta != expected {
             return Err(corrupt(format!(
                 "table {} metadata disagrees with manifest",
@@ -563,6 +603,18 @@ impl Table {
             input.finish()?;
             let _ = legacy_positions.set(Vec::new());
         }
+        let inverted = if expected.inv_size == 0 {
+            OnceLock::new()
+        } else {
+            let reader = IndexReader::open(&inverted::path(dir, meta.id))?;
+            if reader.table_id != meta.id
+                || reader.stats.total_inv_bytes != meta.inv_size
+                || u64::from(reader.docs) != meta.entries
+            {
+                return Err(corrupt("inverted index disagrees with table metadata"));
+            }
+            OnceLock::from(reader)
+        };
         Ok(Self {
             cache_tree,
             meta,
@@ -572,6 +624,7 @@ impl Table {
             index: entries,
             bloom,
             bitmap: OnceLock::new(),
+            inverted,
             legacy_positions,
             pax,
         })
@@ -583,6 +636,14 @@ impl Table {
 
     pub(crate) fn block_count(&self) -> usize {
         self.index.len()
+    }
+
+    pub(crate) fn ordinal_range(&self, slot: usize) -> std::ops::Range<u32> {
+        self.pos(slot, 0)..if slot + 1 < self.index.len() {
+            self.pos(slot + 1, 0)
+        } else {
+            self.meta.entries as u32
+        }
     }
 
     pub(crate) fn row_block_for_scan(
@@ -903,6 +964,9 @@ impl Drop for Table {
             // Existing version snapshots keep the file alive. If unlink fails
             // or is lost in a crash, recovery removes the orphan.
             let _ = fs::remove_file(&self.path);
+            if self.inverted.get().is_some() {
+                let _ = fs::remove_file(inverted::path(self.path.parent().unwrap(), self.meta.id));
+            }
             if self.bitmap.get().is_some() {
                 let _ = fs::remove_file(self.path.with_extension("bmap"));
             }

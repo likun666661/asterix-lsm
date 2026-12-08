@@ -77,6 +77,8 @@ pub struct EngineConfig {
     pub bitmap_concurrency: Option<crate::BitmapConcurrencyMode>,
     /// Opt in to PAX tables. Requires mutable delete bitmaps.
     pub columnar_schema: Option<crate::ColumnarSchema>,
+    /// Build per-SSTable text indexes. Requires mutable delete bitmaps.
+    pub inverted_index: Option<crate::InvertedIndexConfig>,
     /// Optional stable label within a write pool. Cache namespaces are unique
     /// per open, including when a caller reuses this identifier after closing.
     pub tree_id: Option<u64>,
@@ -100,6 +102,7 @@ impl Default for EngineConfig {
             compaction: CompactionConfig::default(),
             bitmap_concurrency: None,
             columnar_schema: None,
+            inverted_index: None,
             tree_id: None,
             shared_cache: None,
             write_pool: None,
@@ -116,6 +119,13 @@ impl EngineConfig {
                     "columnar tables require mutable bitmaps",
                 ));
             }
+        }
+        if let Some(index) = &self.inverted_index
+            && (self.bitmap_concurrency.is_none() || index.roaring_threshold < 3)
+        {
+            return Err(Error::InvalidConfig(
+                "inverted indexes require mutable bitmaps and a threshold of at least 3",
+            ));
         }
         let c = &self.compaction;
         if self.memtable_bytes == 0

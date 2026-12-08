@@ -11,6 +11,8 @@ mod error;
 mod filter;
 mod flow_control;
 mod format;
+pub mod inverted;
+
 mod io;
 mod lookup;
 mod manifest;
@@ -36,5 +38,9 @@ pub use db::{
 };
 pub use error::{Error, Result};
 pub use filter::{FilterScanMode, ScanStats};
+pub use inverted::{
+    DictLayout, InvertedIndexConfig, InvertedIndexStats, InvertedQuery, PostingPolicy,
+};
+
 pub use lookup::LookupStats;
 pub use metrics::MetricsSnapshot;

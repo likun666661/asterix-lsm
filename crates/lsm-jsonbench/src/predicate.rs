@@ -38,10 +38,17 @@ pub(crate) struct Predicates {
     pub(crate) did: Option<Vec<DidSpan>>,
     pub(crate) time: Option<TimeBounds>,
     pub(crate) equality: Vec<(usize, String)>,
+    pub(crate) text: Option<lsm_engine::InvertedQuery>,
 }
 
 impl Predicates {
     pub(crate) fn parse(expr: &Expr) -> Option<Self> {
+        if let Some(text) = crate::text::parse(expr) {
+            return Some(Self {
+                text: Some(text),
+                ..Self::default()
+            });
+        }
         match expr {
             Expr::BinaryExpr(binary) if binary.op == Operator::And => {
                 let mut left = Self::parse(&binary.left)?;
@@ -102,6 +109,12 @@ impl Predicates {
 
     pub(crate) fn intersect(&mut self, other: Self) {
         self.equality.extend(other.equality);
+        if let Some(right) = other.text {
+            self.text = Some(match self.text.take() {
+                Some(left) => crate::text::combine(left, right, true),
+                None => right,
+            });
+        }
         if let Some(right) = other.time {
             self.time = Some(self.time.map_or(right, |left| left.intersect(right)));
         }
@@ -130,7 +143,7 @@ impl Predicates {
 
 fn did_only(expr: &Expr) -> Option<Vec<DidSpan>> {
     let predicates = Predicates::parse(expr)?;
-    (predicates.time.is_none() && predicates.equality.is_empty())
+    (predicates.time.is_none() && predicates.equality.is_empty() && predicates.text.is_none())
         .then_some(predicates.did)
         .flatten()
 }
@@ -139,7 +152,7 @@ fn is_column(expr: &Expr, name: &str) -> bool {
     matches!(expr, Expr::Column(column) if column.name == name)
 }
 
-fn string(expr: &Expr) -> Option<&str> {
+pub(crate) fn string(expr: &Expr) -> Option<&str> {
     let Expr::Literal(
         ScalarValue::Utf8(Some(value))
         | ScalarValue::LargeUtf8(Some(value))

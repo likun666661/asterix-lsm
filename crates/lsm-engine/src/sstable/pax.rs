@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use roaring::RoaringBitmap;
+
 use super::{Handle, Table, pax_pages::Pages, read_block, write_block};
 use crate::cache::{BlockCache, CachedBlock, ReadOrigin};
 use crate::columnar::{
@@ -15,6 +17,12 @@ use crate::memtable::Entry;
 use crate::{ColumnarBatch, ColumnarScanOptions, ColumnarScanStats, LookupStats, Result};
 
 pub(super) const STRIPE_TARGET_BYTES: usize = 8 << 20;
+
+pub(crate) enum PaxSelection<'a> {
+    Live(&'a [u64]),
+    TextScan(&'a [u64], &'a dyn Fn(&[u8]) -> bool),
+    Ordinals(&'a RoaringBitmap),
+}
 
 pub(crate) struct PaxTable {
     pub(super) schema: ColumnarSchema,
@@ -563,7 +571,7 @@ impl Table {
         &self,
         slot: usize,
         options: ColumnarScanOptions<'_>,
-        deleted: &[u64],
+        rows: PaxSelection<'_>,
         cache: Option<&BlockCache>,
         stats: &mut ColumnarScanStats,
     ) -> Result<Option<ColumnarBatch>> {
@@ -594,30 +602,39 @@ impl Table {
             .collect::<Option<Vec<_>>>();
         let Some(codes) = codes else { return Ok(None) };
 
-        // Enumerate only live rows. Untouched groups of 64 need no per-row
-        // bitmap checks. A stripe can start at an unaligned table ordinal.
-        let mut selection = Vec::with_capacity(stripe.rows);
-        for (i, &live) in stripe.live.iter().enumerate() {
-            let start = stripe.first_pos as usize + i * 64;
-            let shift = start % 64;
-            let lo = deleted[start / 64] >> shift;
-            let hi = if shift == 0 {
-                0
-            } else {
-                deleted.get(start / 64 + 1).copied().unwrap_or(0) << (64 - shift)
-            };
-            let masked = live & (lo | hi);
-            stats.bitmap_entries_skipped += u64::from(masked.count_ones());
-            let mut kept = live & !masked;
-            if kept == u64::MAX {
-                selection.extend(i as u32 * 64..(i as u32 + 1) * 64);
-            } else {
-                while kept != 0 {
-                    selection.push(i as u32 * 64 + kept.trailing_zeros());
-                    kept &= kept - 1;
+        let mut selection = match rows {
+            PaxSelection::Ordinals(docs) => docs
+                .range(stripe.first_pos..stripe.first_pos + stripe.rows as u32)
+                .map(|ord| ord - stripe.first_pos)
+                .collect(),
+            PaxSelection::Live(deleted) | PaxSelection::TextScan(deleted, _) => {
+                let mut selection = Vec::with_capacity(stripe.rows);
+                // Enumerate only live rows. Untouched groups of 64 need no per-row
+                // bitmap checks. A stripe can start at an unaligned table ordinal.
+                for (i, &live) in stripe.live.iter().enumerate() {
+                    let start = stripe.first_pos as usize + i * 64;
+                    let shift = start % 64;
+                    let lo = deleted[start / 64] >> shift;
+                    let hi = if shift == 0 {
+                        0
+                    } else {
+                        deleted.get(start / 64 + 1).copied().unwrap_or(0) << (64 - shift)
+                    };
+                    let masked = live & (lo | hi);
+                    stats.bitmap_entries_skipped += u64::from(masked.count_ones());
+                    let mut kept = live & !masked;
+                    if kept == u64::MAX {
+                        selection.extend(i as u32 * 64..(i as u32 + 1) * 64);
+                    } else {
+                        while kept != 0 {
+                            selection.push(i as u32 * 64 + kept.trailing_zeros());
+                            kept &= kept - 1;
+                        }
+                    }
                 }
+                selection
             }
-        }
+        };
         if selection.is_empty() {
             return Ok(None);
         }
@@ -675,6 +692,43 @@ impl Table {
             selection.retain(|&row| match code {
                 Some(code) => chunk.code(row as usize) == code,
                 None => chunk.value(row as usize) == value,
+            });
+        }
+        if let PaxSelection::TextScan(_, matches) = rows
+            && !selection.is_empty()
+        {
+            for column in 0..pax.schema.columns.len() {
+                let slot = &mut chunks[Stripe::slot(column)];
+                if slot.is_none() {
+                    *slot = Some(read(column, &selection)?);
+                }
+            }
+            selection.retain(|&row| {
+                let row = row as usize;
+                let ints = pax
+                    .schema
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(column, kind)| {
+                        (*kind == ColumnType::Int64).then(|| {
+                            chunks[Stripe::slot(column)]
+                                .as_ref()
+                                .unwrap()
+                                .int64(row)
+                                .to_le_bytes()
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let tuple = pax
+                    .schema
+                    .join(ints.iter().enumerate().map(|(column, value)| {
+                        value.as_ref().map_or_else(
+                            || chunks[Stripe::slot(column)].as_ref().unwrap().value(row),
+                            |bytes| bytes.as_slice(),
+                        )
+                    }));
+                matches(&tuple)
             });
         }
         let batch = if selection.is_empty() {

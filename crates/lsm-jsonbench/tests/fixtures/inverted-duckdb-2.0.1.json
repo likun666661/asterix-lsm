@@ -1,0 +1,194 @@
+{
+  "duckdb": "2.0.1",
+  "flush_after": 4,
+  "events": [
+    {
+      "pk": "did:plc:fixture/app.bsky.feed.post/one",
+      "did": "did:plc:fixture",
+      "collection": "app.bsky.feed.post",
+      "kind": "commit",
+      "operation": "create",
+      "time_us": 10,
+      "raw_json": "{\"commit\": {\"record\": {\"text\": \"RARETOKEN fox\"}}}"
+    },
+    {
+      "pk": "did:plc:fixture/app.bsky.feed.post/two",
+      "did": "did:plc:fixture",
+      "collection": "app.bsky.feed.post",
+      "kind": "commit",
+      "operation": "create",
+      "time_us": 20,
+      "raw_json": "{\"commit\": {\"record\": {\"text\": \"rareToken fox caT\"}}}"
+    },
+    {
+      "pk": "did:plc:fixture/app.bsky.feed.post/three",
+      "did": "did:plc:fixture",
+      "collection": "app.bsky.feed.post",
+      "kind": "commit",
+      "operation": "create",
+      "time_us": 30,
+      "raw_json": "{\"commit\": {\"record\": {\"text\": \"fox cat stale\"}}}"
+    },
+    {
+      "pk": "did:plc:fixture/app.bsky.feed.post/four",
+      "did": "did:plc:fixture",
+      "collection": "app.bsky.feed.post",
+      "kind": "commit",
+      "operation": "create",
+      "time_us": 40,
+      "raw_json": "{\"commit\": {\"record\": {\"text\": \"fox cat deletedtoken\"}}}"
+    },
+    {
+      "pk": "did:plc:fixture/app.bsky.feed.post/three",
+      "did": "did:plc:fixture",
+      "collection": "app.bsky.feed.post",
+      "kind": "commit",
+      "operation": "update",
+      "time_us": 50,
+      "raw_json": "{\"commit\": {\"record\": {\"text\": \"Dog \\u212aELVIN a\\u00e942 a xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"}}}"
+    },
+    {
+      "pk": "did:plc:fixture/app.bsky.feed.post/four",
+      "did": "did:plc:fixture",
+      "collection": "app.bsky.feed.post",
+      "kind": "commit",
+      "operation": "delete",
+      "time_us": 60,
+      "raw_json": "{\"commit\": {\"record\": {\"text\": null}}}"
+    },
+    {
+      "pk": "did:plc:fixture/app.bsky.feed.post/five",
+      "did": "did:plc:fixture",
+      "collection": "app.bsky.feed.post",
+      "kind": "commit",
+      "operation": "create",
+      "time_us": 70,
+      "raw_json": "{\"commit\": {\"record\": {\"text\": {\"not\": \"text\"}}}}"
+    },
+    {
+      "pk": "did:plc:fixture/app.bsky.feed.post/six",
+      "did": "did:plc:fixture",
+      "collection": "app.bsky.feed.post",
+      "kind": "commit",
+      "operation": "create",
+      "time_us": 80,
+      "raw_json": "{\"commit\": {\"record\": {\"text\": \"FoX_cat \\t caf\\u00e9 aB123\"}}}"
+    }
+  ],
+  "queries": [
+    {
+      "id": "inline",
+      "clause": "has_token(raw_json, 'RARETOKEN')",
+      "count": 2,
+      "length_sum": 102,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/one",
+        "did:plc:fixture/app.bsky.feed.post/two"
+      ]
+    },
+    {
+      "id": "and",
+      "clause": "has_token(raw_json, 'fox') AND has_token(raw_json, 'cat')",
+      "count": 2,
+      "length_sum": 115,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/six",
+        "did:plc:fixture/app.bsky.feed.post/two"
+      ]
+    },
+    {
+      "id": "or",
+      "clause": "has_token(raw_json, 'dog') OR has_token(raw_json, 'aB123')",
+      "count": 2,
+      "length_sum": 256,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/six",
+        "did:plc:fixture/app.bsky.feed.post/three"
+      ]
+    },
+    {
+      "id": "or_time",
+      "clause": "(has_token(raw_json, 'cat') OR has_token(raw_json, 'dog')) AND time_us >= 40",
+      "count": 2,
+      "length_sum": 256,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/six",
+        "did:plc:fixture/app.bsky.feed.post/three"
+      ]
+    },
+    {
+      "id": "all_udf",
+      "clause": "has_all_tokens(raw_json, ' cat Fox ')",
+      "count": 2,
+      "length_sum": 115,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/six",
+        "did:plc:fixture/app.bsky.feed.post/two"
+      ]
+    },
+    {
+      "id": "any_udf",
+      "clause": "has_any_tokens(raw_json, '?? stale DOG')",
+      "count": 1,
+      "length_sum": 194,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/three"
+      ]
+    },
+    {
+      "id": "no_unicode_casefold",
+      "clause": "has_token(raw_json, 'kelvin')",
+      "count": 0,
+      "length_sum": null,
+      "keys": []
+    },
+    {
+      "id": "unicode_separator",
+      "clause": "has_token(raw_json, 'elvin')",
+      "count": 1,
+      "length_sum": 194,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/three"
+      ]
+    },
+    {
+      "id": "no_subwords",
+      "clause": "has_token(raw_json, 'xxy') OR has_token(raw_json, 'xx')",
+      "count": 0,
+      "length_sum": null,
+      "keys": []
+    },
+    {
+      "id": "max_size",
+      "clause": "has_token(raw_json, 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz')",
+      "count": 1,
+      "length_sum": 194,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/three"
+      ]
+    },
+    {
+      "id": "min_size",
+      "clause": "has_token(raw_json, '42') OR has_token(raw_json, 'a')",
+      "count": 1,
+      "length_sum": 194,
+      "keys": [
+        "did:plc:fixture/app.bsky.feed.post/three"
+      ]
+    },
+    {
+      "id": "deleted_or_updated",
+      "clause": "has_token(raw_json, 'deletedtoken') OR has_token(raw_json, 'stale')",
+      "count": 0,
+      "length_sum": null,
+      "keys": []
+    },
+    {
+      "id": "non_string",
+      "clause": "has_token(raw_json, 'text')",
+      "count": 0,
+      "length_sum": null,
+      "keys": []
+    }
+  ]
+}

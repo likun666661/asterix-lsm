@@ -1,3 +1,4 @@
+mod inverted_bench;
 mod workload;
 
 use std::collections::BTreeMap;
@@ -30,7 +31,14 @@ async fn main() -> Result<()> {
         [command, directory] if command == "run-htap" || command == "run" => {
             run(Path::new(directory)).await
         }
-        _ => Err("usage: lsm-jsonbench prepare SOURCE.json.gz RUN_DIR | run-htap RUN_DIR".into()),
+        [command, directory] if command == "run-inverted" => {
+            let root = Path::new(directory);
+            inverted_bench::run(root, &root.join("stage4-inverted")).await
+        }
+        [command, directory, output] if command == "run-inverted" => {
+            inverted_bench::run(Path::new(directory), Path::new(output)).await
+        }
+        _ => Err("usage: lsm-jsonbench prepare SOURCE.json.gz RUN_DIR | run-htap RUN_DIR | run-inverted RUN_DIR [OUTPUT_DIR]".into()),
     }
 }
 
@@ -411,7 +419,7 @@ async fn query_rows(context: &SessionContext, sql: &str) -> Result<(QueryRows, f
 fn visit_scan_metrics(plan: &dyn ExecutionPlan, scan: &mut ScanMetrics) {
     if matches!(
         plan.name(),
-        "BlueskyColumnarScanExec" | "BlueskySecondaryIndexExec"
+        "BlueskyColumnarScanExec" | "BlueskySecondaryIndexExec" | "BlueskyInvertedIndexExec"
     ) && let Some(metrics) = plan.metrics()
     {
         for metric in metrics.iter() {

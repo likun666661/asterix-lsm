@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use lsm_engine::{
     BatchWrite, BitmapConcurrencyMode, BitmapStats, ColumnType, ColumnarScan, ColumnarScanOptions,
-    ColumnarSchema, DB, EngineConfig, Error, MetricsSnapshot, PRIMARY_KEY_COLUMN, Result,
-    SEQUENCE_COLUMN,
+    ColumnarSchema, DB, EngineConfig, Error, InvertedIndexConfig, InvertedQuery, MetricsSnapshot,
+    PRIMARY_KEY_COLUMN, Result, SEQUENCE_COLUMN,
 };
 
 use crate::predicate::DidSpan;
@@ -41,12 +41,21 @@ pub struct BlueskyDataset {
     pki: DB,
     primary: DB,
     healthy: bool,
+    inverted: bool,
     root: PathBuf,
     _lock: File,
 }
 
 impl BlueskyDataset {
     pub fn open(root: impl AsRef<Path>, sync_wal: bool) -> Result<Self> {
+        Self::open_with_inverted(root, sync_wal, None)
+    }
+
+    pub fn open_with_inverted(
+        root: impl AsRef<Path>,
+        sync_wal: bool,
+        inverted_index: Option<InvertedIndexConfig>,
+    ) -> Result<Self> {
         let root = root.as_ref();
         fs::create_dir_all(root)?;
         let root = root.canonicalize()?;
@@ -79,7 +88,9 @@ impl BlueskyDataset {
             max_imm_memtables: 2,
             ..EngineConfig::default()
         };
+        let inverted = inverted_index.is_some();
         let primary = EngineConfig {
+            inverted_index,
             sync_wal,
             columnar_schema: Some(ColumnarSchema {
                 columns: vec![
@@ -103,6 +114,7 @@ impl BlueskyDataset {
             pki: DB::open(root.join("pki"), index.clone())?,
             secondary_did: DB::open(root.join("secondary_did"), index)?,
             healthy: true,
+            inverted,
             root,
             _lock: lock,
         };
@@ -110,6 +122,24 @@ impl BlueskyDataset {
             dataset.reconcile_indexes()?;
         }
         Ok(dataset)
+    }
+
+    pub fn backfill_inverted_indexes(&mut self) -> Result<Vec<lsm_engine::inverted::IndexStats>> {
+        self.check()?;
+        self.primary.backfill_inverted_indexes()
+    }
+
+    pub(crate) fn has_inverted(&self) -> bool {
+        self.inverted
+    }
+
+    pub(crate) fn query_inverted(
+        &self,
+        query: &InvertedQuery,
+        options: ColumnarScanOptions<'_>,
+    ) -> Result<ColumnarScan> {
+        self.check()?;
+        self.primary.query_inverted_with_options(query, options)
     }
 
     /// Apply an event using the AT-URI key already decoded from its envelope.
