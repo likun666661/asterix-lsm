@@ -63,6 +63,15 @@ impl Dataset {
     }
 
     pub fn read(self, input: &Path, mut visit: impl FnMut(usize, Row) -> Result<()>) -> Result<()> {
+        self.read_with_source(input, |id, row, _| visit(id, row))
+    }
+
+    /// Read the parsed row and its original line, excluding the line ending.
+    pub fn read_with_source(
+        self,
+        input: &Path,
+        mut visit: impl FnMut(usize, Row, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let mut command = match self {
             Self::Bgl => {
                 let mut command = Command::new("unzip");
@@ -105,7 +114,7 @@ impl Dataset {
                     self.name()
                 );
                 previous = row.ts;
-                visit(count, row)?;
+                visit(count, row, &line)?;
                 count += 1;
                 line.clear();
             }

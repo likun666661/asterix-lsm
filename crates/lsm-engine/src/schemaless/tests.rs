@@ -693,6 +693,13 @@ fn five_generations_support_point_reads_vector_queries_and_migration() {
             let path = [field("spill"), field("x")];
             assert_eq!(leaf.filter_int64(&path, Some(9), Some(9)).unwrap(), [0]);
             assert_eq!(leaf.count_variant(&path, VariantTag::Int64).unwrap(), 1);
+            assert_sum_filter_oracle(
+                leaf,
+                &[field("kept")],
+                &path,
+                &[field("spill"), field("list"), PathStep::Each],
+                &[],
+            );
         }
     }
 
@@ -752,6 +759,7 @@ fn five_generations_support_point_reads_vector_queries_and_migration() {
             assert_eq!(leaf.count_rows_containing_str(&a, "y", None).unwrap(), 1);
             assert_eq!(leaf.filter_int64(&b, Some(2), Some(3)).unwrap(), [0, 1]);
             assert_eq!(leaf.key_seq_bytes_read(), 0);
+            assert_sum_filter_oracle(leaf, &b, &b, &a, &[]);
             for (ordinal, doc) in docs.iter().enumerate() {
                 assert_eq!(
                     table.lookup_key(&doc.key).unwrap(),
@@ -919,6 +927,7 @@ fn assert_vector_oracle(leaf: &Leaf, paths: &[Vec<PathStep>]) {
         .collect();
     let selections = [None, Some(selected.as_slice()), Some(&[][..])];
     for path in paths {
+        assert_sum_filter_oracle(leaf, path, path, path, &[]);
         let int_projection = leaf.project_variant(path, VariantTag::Int64).unwrap();
         let str_projection = leaf.project_variant(path, VariantTag::Str).unwrap();
         let mut ints = Vec::new();
@@ -1057,6 +1066,195 @@ fn assert_vector_oracle(leaf: &Leaf, paths: &[Vec<PathStep>]) {
                 .unwrap();
                 assert_eq!(groups, expected, "{path:?}");
             }
+        }
+    }
+}
+
+fn assert_sum_filter_oracle(
+    leaf: &Leaf,
+    group_path: &[PathStep],
+    sum_path: &[PathStep],
+    string_path: &[PathStep],
+    bitmap_deletes: &[usize],
+) {
+    use std::collections::{HashMap, HashSet};
+
+    fn visit(value: &JsonValue, path: &[PathStep], apply: &mut impl FnMut(&JsonValue)) {
+        match path.split_first() {
+            None => apply(value),
+            Some((PathStep::Field(key), rest)) => {
+                if let Some(child) = value.field(key) {
+                    visit(child, rest, apply);
+                }
+            }
+            Some((PathStep::Each, rest)) => {
+                if let JsonValue::Array(items) = value {
+                    for child in items {
+                        visit(child, rest, apply);
+                    }
+                }
+            }
+        }
+    }
+
+    let ordinals: Vec<_> = (0..leaf.zero.row_count)
+        .filter(|&row| leaf.zero.is_live(row))
+        .collect();
+    let docs = leaf.assemble(&ordinals).unwrap();
+    let selection: Vec<_> = (0..leaf.zero.row_count as u16)
+        .rev()
+        .filter(|row| row % 3 != 1)
+        .flat_map(|row| [row, row])
+        .collect();
+    for selected in [None, Some(selection.as_slice()), Some(&[][..])] {
+        let mut totals = (0, 0);
+        let mut groups = HashMap::new();
+        let needles = [
+            "hit",
+            "",
+            "en",
+            "雪",
+            "a\0雪",
+            "dead-only",
+            "text 0319",
+            "missing",
+        ];
+        let mut matches = needles.map(|_| Vec::new());
+        for (&row, doc) in ordinals.iter().zip(&docs) {
+            let ordinal = row as u16;
+            if bitmap_deletes.contains(&(leaf.zero.first_pos as usize + row))
+                || selected.is_some_and(|rows| !rows.contains(&ordinal))
+            {
+                continue;
+            }
+            let Some(doc) = doc else { continue };
+            let mut ints = Vec::new();
+            visit(doc, sum_path, &mut |value| {
+                if let JsonValue::Int64(n) = value {
+                    ints.push(i128::from(*n));
+                }
+            });
+            let sum = ints.iter().sum::<i128>();
+            totals.0 += usize::from(!ints.is_empty());
+            totals.1 += sum;
+            let mut keys = HashSet::new();
+            visit(doc, group_path, &mut |value| {
+                if let JsonValue::Int64(n) = value {
+                    keys.insert(*n);
+                }
+            });
+            for key in keys {
+                let (count, total) = groups.entry(key).or_insert((0, 0));
+                *count += 1;
+                *total += sum;
+            }
+            visit(doc, string_path, &mut |value| {
+                for (needle, rows) in needles.iter().zip(&mut matches) {
+                    if matches!(value, JsonValue::Str(s) if s == needle)
+                        && rows.last() != Some(&ordinal)
+                    {
+                        rows.push(ordinal);
+                    }
+                }
+            });
+        }
+        assert_eq!(leaf.sum_int64_selected(sum_path, selected).unwrap(), totals);
+        assert_eq!(
+            leaf.aggregate_int64_sum_by_int64(group_path, sum_path, selected)
+                .unwrap(),
+            groups,
+        );
+        for (needle, expected) in needles.iter().zip(matches) {
+            assert_eq!(
+                leaf.filter_str_eq_selected(string_path, needle, selected)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn selected_sums_integer_groups_and_string_filters_respect_both_delete_masks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut docs: Vec<_> = (0..48)
+        .map(|i| {
+            document(
+                i,
+                u64::from(i),
+                match i {
+                    23 | 37 => None,
+                    22 => Some(r#"{"g":2,"n":null,"items":[3,3,2],"text":["hit","hit"]}"#),
+                    36 => Some(r#"{"g":1,"text":["",null]}"#),
+                    _ => Some(r#"{"g":1,"n":9223372036854775807,"items":[1,1,2],"text":["hit"]}"#),
+                },
+            )
+        })
+        .collect();
+    docs[47].value = Some(json(r#"{"g":2,"n":-9223372036854775808,"text":["hit"]}"#));
+    let group = [field("g")];
+    let sum = [field("n")];
+    let strings = [field("text"), PathStep::Each];
+    let repeated = [field("items"), PathStep::Each];
+    for limit in [1, 64] {
+        let path = dir.path().join(limit.to_string());
+        let mut writer = TableWriter::create_with_options(
+            &path,
+            TableOptions {
+                max_dynamic_paths: limit,
+                max_leaf_rows: 12,
+                ..TableOptions::default()
+            },
+        )
+        .unwrap();
+        writer.append(&docs).unwrap();
+        writer.finish().unwrap();
+        let table = Table::open(&path, None).unwrap();
+        let leaf = &table.leaves()[0];
+        assert_eq!(
+            leaf.zero.typed_variant(&sum, VariantTag::Int64).is_some(),
+            limit == 64
+        );
+        table.reset_pread_count();
+        assert_eq!(leaf.sum_int64_selected(&sum, Some(&[])).unwrap(), (0, 0));
+        assert!(
+            leaf.aggregate_int64_sum_by_int64(&group, &sum, Some(&[]))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            leaf.filter_str_eq_selected(&strings, "hit", Some(&[]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(table.pread_count(), 0);
+        assert!(leaf.sum_int64_selected(&sum, Some(&[12])).is_err());
+        assert!(
+            leaf.aggregate_int64_sum_by_int64(&group, &sum, Some(&[12]))
+                .is_err()
+        );
+        assert!(
+            leaf.filter_str_eq_selected(&strings, "hit", Some(&[12]))
+                .is_err()
+        );
+        let bitmap_deletes = [0, 12, 22, 47];
+        for row in bitmap_deletes {
+            table.bitmap().mark_deleted(row).unwrap();
+        }
+        for threads in [1, 2, 4, 8] {
+            let partials = table
+                .par_for_each_leaf(threads, |leaf| {
+                    assert_sum_filter_oracle(leaf, &group, &sum, &strings, &bitmap_deletes);
+                    assert_sum_filter_oracle(leaf, &repeated, &repeated, &strings, &bitmap_deletes);
+                    leaf.sum_int64_selected(&sum, None)
+                })
+                .unwrap();
+            assert_eq!(partials.len(), 4);
+            assert_eq!(partials.iter().map(|(count, _)| count).sum::<usize>(), 41);
+            assert_eq!(
+                partials.iter().map(|(_, sum)| sum).sum::<i128>(),
+                41 * i128::from(i64::MAX)
+            );
         }
     }
 }

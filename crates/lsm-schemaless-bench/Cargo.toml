@@ -8,6 +8,7 @@ rust-version = "1.95"
 csv = "1"
 lsm-engine = { path = "../lsm-engine" }
 lsm-jsonbench = { path = "../lsm-jsonbench" }
+lsm-logbench = { path = "../lsm-logbench" }
 serde = "1"
 serde_json = "1"
 tantivy = "0.27.0"

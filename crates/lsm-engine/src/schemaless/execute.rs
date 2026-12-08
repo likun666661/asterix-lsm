@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::assemble::VariantColumns;
 use super::shared::bucket_for;
 use super::typed::{CellRef, TypedValues};
 use super::{ExactStringSet, JsonValue, Leaf, PathStep, VariantTag};
@@ -180,6 +181,161 @@ impl Leaf {
                         matches_rows.push(row as u16);
                     }
                 }
+            }
+        }
+        Ok(matches_rows)
+    }
+
+    /// Sum all integers at the path, counting each selected live row that
+    /// contributes an integer once. Missing and non-integer values are skipped.
+    pub fn sum_int64_selected(
+        &self,
+        path: &[PathStep],
+        selected: Option<&[u16]>,
+    ) -> Result<(usize, i128)> {
+        let selected = self.checked_selection(selected)?;
+        let mut rows = self
+            .live_ordinals(selected.as_deref())
+            .filter(|&row| self.is_live(row))
+            .peekable();
+        if rows.peek().is_none() {
+            return Ok((0, 0));
+        }
+        let columns = self.variant_columns(path, VariantTag::Int64)?;
+        if columns.legacy.is_none() {
+            let Some(column) = &columns.column else {
+                return Ok((0, 0));
+            };
+            let TypedValues::Int64(values) = &column.values else {
+                unreachable!("integer variant has an integer payload");
+            };
+            if column.offsets.is_empty() {
+                return Ok(rows.fold((0, 0), |(count, sum), row| {
+                    (count + 1, sum + i128::from(values[row]))
+                }));
+            }
+            return Ok(rows.fold((0, 0), |(count, sum), row| {
+                let values = &values[column.range(row)];
+                (
+                    count + usize::from(!values.is_empty()),
+                    sum + sum_ints(values),
+                )
+            }));
+        }
+        let mut result = (0, 0);
+        for row in rows {
+            let (present, sum) = int64_row_sum(&columns, row)?;
+            result.0 += usize::from(present);
+            result.1 += sum;
+        }
+        Ok(result)
+    }
+
+    /// Count selected live rows per integer key and sum their integer values.
+    /// A row with a repeated key contributes once to each distinct key at
+    /// that path. A group row without an integer at the sum path adds zero.
+    pub fn aggregate_int64_sum_by_int64(
+        &self,
+        group_path: &[PathStep],
+        sum_path: &[PathStep],
+        selected: Option<&[u16]>,
+    ) -> Result<HashMap<i64, (usize, i128)>> {
+        let selected = self.checked_selection(selected)?;
+        let mut rows = self
+            .live_ordinals(selected.as_deref())
+            .filter(|&row| self.is_live(row))
+            .peekable();
+        let mut groups = HashMap::new();
+        if rows.peek().is_none() {
+            return Ok(groups);
+        }
+        let keys = self.variant_columns(group_path, VariantTag::Int64)?;
+        if keys.column.is_none() && keys.legacy.is_none() {
+            return Ok(groups);
+        }
+        let values = self.variant_columns(sum_path, VariantTag::Int64)?;
+        if keys.legacy.is_none()
+            && values.legacy.is_none()
+            && let (Some(keys), Some(values)) = (&keys.column, &values.column)
+            && keys.offsets.is_empty()
+            && values.offsets.is_empty()
+            && let (TypedValues::Int64(keys), TypedValues::Int64(values)) =
+                (&keys.values, &values.values)
+        {
+            for row in rows {
+                let (count, sum) = groups.entry(keys[row]).or_insert((0, 0));
+                *count += 1;
+                *sum += i128::from(values[row]);
+            }
+            return Ok(groups);
+        }
+        let mut row_keys = Vec::new();
+        for row in rows {
+            keys.visit_row(row, |_, cell| {
+                if let CellRef::Int64(key) = cell {
+                    row_keys.push(key);
+                }
+            })?;
+            if row_keys.is_empty() {
+                continue;
+            }
+            row_keys.sort_unstable();
+            row_keys.dedup();
+            let (_, row_sum) = int64_row_sum(&values, row)?;
+            for key in row_keys.drain(..) {
+                let (count, sum) = groups.entry(key).or_insert((0, 0));
+                *count += 1;
+                *sum += row_sum;
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Return sorted, unique selected live rows with an exact string match.
+    pub fn filter_str_eq_selected(
+        &self,
+        path: &[PathStep],
+        needle: &str,
+        selected: Option<&[u16]>,
+    ) -> Result<Vec<u16>> {
+        let selected = self.checked_selection(selected)?;
+        let mut rows = self
+            .live_ordinals(selected.as_deref())
+            .filter(|&row| self.is_live(row))
+            .peekable();
+        if !self.zero.may_contain_str(path, needle) || rows.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let columns = self.variant_columns(path, VariantTag::Str)?;
+        let mut matches_rows = Vec::new();
+        if columns.legacy.is_some() {
+            for row in rows {
+                let mut found = false;
+                columns.visit_row(row, |_, cell| {
+                    found |= matches!(cell, CellRef::Str(text) if text == needle);
+                })?;
+                if found {
+                    matches_rows.push(row as u16);
+                }
+            }
+        } else if let Some(column) = &columns.column {
+            let needle = needle.as_bytes();
+            match &column.values {
+                TypedValues::DictStrings(dict) => {
+                    if let Some(code) = dict.find(needle) {
+                        matches_rows.extend(
+                            rows.filter(|&row| dict.codes[column.range(row)].contains(&code))
+                                .map(|row| row as u16),
+                        );
+                    }
+                }
+                TypedValues::FlatStrings(flat) => {
+                    matches_rows.extend(
+                        rows.filter(|&row| column.range(row).any(|i| flat.get(i) == needle))
+                            .map(|row| row as u16),
+                    );
+                }
+                _ => unreachable!("string variant has a string payload"),
             }
         }
         Ok(matches_rows)
@@ -495,6 +651,22 @@ impl Leaf {
             )
             .filter(|&row| self.zero.all_live() || self.zero.is_live(row))
     }
+}
+
+fn sum_ints(values: &[i64]) -> i128 {
+    values.iter().copied().map(i128::from).sum()
+}
+
+fn int64_row_sum(columns: &VariantColumns<'_>, row: usize) -> Result<(bool, i128)> {
+    let mut present = false;
+    let mut sum = 0;
+    columns.visit_row(row, |_, cell| {
+        if let CellRef::Int64(value) = cell {
+            present = true;
+            sum += i128::from(value);
+        }
+    })?;
+    Ok((present, sum))
 }
 
 fn non_null_at(value: &JsonValue, path: &[PathStep]) -> bool {

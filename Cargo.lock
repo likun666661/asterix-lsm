@@ -2208,6 +2208,7 @@ dependencies = [
  "csv",
  "lsm-engine",
  "lsm-jsonbench",
+ "lsm-logbench",
  "serde",
  "serde_json",
  "tantivy",

@@ -33,10 +33,10 @@ const STRING_PATHS: [&str; 7] = [
     "doc.commit.record.subject",
 ];
 
-pub(super) struct JsonIndex {
+pub(crate) struct JsonIndex {
     pub index: Index,
     pub pk: Field,
-    doc: Field,
+    pub(crate) doc: Field,
     indexed_subject: bool,
 }
 
@@ -60,7 +60,21 @@ impl JsonIndex {
         })
     }
 
-    pub fn build(path: &Path, rows: &[Row], threads: usize, single: bool) -> Result<()> {
+    pub(super) fn build(path: &Path, rows: &[Row], threads: usize, single: bool) -> Result<()> {
+        Self::build_rows(
+            path,
+            rows.iter().map(|row| (row.pk.as_str(), row.raw.as_str())),
+            threads,
+            single,
+        )
+    }
+
+    pub(crate) fn build_rows<'a>(
+        path: &Path,
+        rows: impl IntoIterator<Item = (&'a str, &'a str)>,
+        threads: usize,
+        single: bool,
+    ) -> Result<()> {
         std::fs::create_dir(path)?;
         let mut schema = Schema::builder();
         schema.add_text_field("pk", STRING | STORED);
@@ -79,8 +93,8 @@ impl JsonIndex {
         let index = Self::from_index(Index::create_in_dir(path, schema.build())?, 1, false)?;
         let mut writer = index.writer(threads)?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
-        for row in rows {
-            index.add(&writer, &row.pk, &row.raw)?;
+        for (pk, raw) in rows {
+            index.add(&writer, pk, raw)?;
         }
         writer.commit()?;
         if single {
@@ -229,7 +243,7 @@ impl JsonIndex {
     }
 }
 
-fn distinct(segment: &SegmentReader, path: &str) -> tantivy::Result<Vec<String>> {
+pub(crate) fn distinct(segment: &SegmentReader, path: &str) -> tantivy::Result<Vec<String>> {
     let Some(column) = segment.fast_fields().str(path)? else {
         return Ok(Vec::new());
     };

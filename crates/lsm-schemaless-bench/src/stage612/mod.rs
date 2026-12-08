@@ -1,7 +1,7 @@
 mod amax;
 mod mixed;
 mod oracle;
-mod tantivy_json;
+pub(super) mod tantivy_json;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -239,7 +239,7 @@ fn lifecycle(
     Ok(settled)
 }
 
-fn disk_bytes(path: &Path) -> Result<u64> {
+pub(super) fn disk_bytes(path: &Path) -> Result<u64> {
     let meta = path.metadata()?;
     if meta.is_file() {
         return Ok(meta.len());
@@ -399,14 +399,14 @@ fn measure_serving(
     Ok(())
 }
 
-fn random_index(state: &mut u64, len: usize) -> usize {
+pub(super) fn random_index(state: &mut u64, len: usize) -> usize {
     *state ^= *state << 13;
     *state ^= *state >> 7;
     *state ^= *state << 17;
     (*state % len as u64) as usize
 }
 
-fn check_doc(actual: Option<JsonValue>, expected: Option<&str>, pk: &str) -> Result<()> {
+pub(super) fn check_doc(actual: Option<JsonValue>, expected: Option<&str>, pk: &str) -> Result<()> {
     match (actual, expected) {
         (Some(actual), Some(raw)) if actual.semantic_eq(&JsonValue::parse(raw)?) => Ok(()),
         (None, None) => Ok(()),
@@ -414,7 +414,7 @@ fn check_doc(actual: Option<JsonValue>, expected: Option<&str>, pk: &str) -> Res
     }
 }
 
-fn percentiles(samples: &mut [f64]) -> [f64; 3] {
+pub(super) fn percentiles(samples: &mut [f64]) -> [f64; 3] {
     samples.sort_unstable_by(f64::total_cmp);
     [50, 95, 99].map(|p| {
         samples
@@ -425,7 +425,7 @@ fn percentiles(samples: &mut [f64]) -> [f64; 3] {
 }
 
 /// Release all clients against one monotonic measurement deadline.
-fn workers<T: Send>(
+pub(super) fn workers<T: Send>(
     count: usize,
     duration: Duration,
     job: impl Fn(usize, Instant) -> Result<T> + Sync,
