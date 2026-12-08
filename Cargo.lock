@@ -2184,6 +2184,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lsm-logbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "csv",
+ "datafusion",
+ "futures",
+ "lsm-engine",
+ "roaring",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "lsm-table"
 version = "0.1.0"
 dependencies = [
