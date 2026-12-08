@@ -10,6 +10,7 @@ mod distinct;
 mod execute;
 mod format;
 mod json;
+pub(crate) mod key_seq;
 mod merge;
 mod overflow;
 mod schema;
@@ -24,11 +25,12 @@ pub use assemble::{Projection, ScalarProjection};
 pub use codec::Encoding;
 pub use distinct::ExactStringSet;
 pub use format::{
-    ColumnMeta, Leaf, MAX_LEAF_ROWS, MutableBitmap, PageZero, RowMeta, SharedBucketMeta, Table,
-    TableWriter,
+    ColumnMeta, DEFAULT_MAX_LEAF_ROWS, Leaf, LookupHit, MAX_LEAF_ROWS_LIMIT, MutableBitmap,
+    PageZero, RowMeta, SharedBucketMeta, Table, TableOptions, TableWriter,
 };
 pub use json::{JsonTextOperations, JsonValue, json_text_operations};
-pub use merge::{compact, compact_reassemble, compact_with_policy};
+pub use key_seq::RESTART_INTERVAL;
+pub use merge::{compact, compact_reassemble, compact_with_options, compact_with_policy};
 pub use schema::{
     ColumnId, ColumnMapping, ColumnPath, DEFAULT_MAX_DYNAMIC_PATHS, NodeId, PathPolicy, PathStep,
     SchemaNode, SchemaTree, VariantTag, merge_schemas,

@@ -55,9 +55,9 @@ impl Footprint {
 pub(crate) fn verify_all(table: &Table, expected: impl Fn(usize) -> Document) -> Result<usize> {
     let mut verified = 0;
     for leaf in table.leaves() {
-        let rows: Vec<_> = (0..leaf.zero.rows.len()).collect();
+        let rows: Vec<_> = (0..leaf.zero.row_count).collect();
         let values = leaf.assemble(&rows)?;
-        for (meta, value) in leaf.zero.rows.iter().zip(values) {
+        for (meta, value) in leaf.rows()?.iter().zip(values) {
             let doc = expected(verified);
             assert_eq!(meta.key, doc.key);
             assert_eq!(meta.seq, doc.seq);
@@ -112,7 +112,7 @@ pub(crate) fn scan_pair(
         let mut count = 0;
         for leaf in table.leaves() {
             let scan = leaf.project_variant(key, VariantTag::Int64)?;
-            for ord in 0..leaf.zero.rows.len() {
+            for ord in 0..leaf.zero.row_count {
                 for cell in scan.row(ord) {
                     let Cell::Int64(value) = cell else {
                         unreachable!()
@@ -222,7 +222,7 @@ pub fn run(work: &Path) -> Result<()> {
                     assert!(sample.bytes * 20 < footprint.shared_bytes as u64);
                 }
                 results.write_record([
-                    "ASTRSC02".into(),
+                    "ASTRSC03".into(),
                     "FrequencyRanked".into(),
                     cap.to_string(),
                     ROWS.to_string(),

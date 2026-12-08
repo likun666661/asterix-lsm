@@ -1,6 +1,46 @@
 use super::{PathStep, schema::StepRef};
 use crate::{Error, Result, error::corrupt};
 
+pub(crate) const FRAME_OVERHEAD: usize = 5;
+
+pub(crate) fn frame(raw: &[u8]) -> Vec<u8> {
+    let compressed = lz4_flex::block::compress(raw);
+    let use_lz4 = compressed.len() < raw.len();
+    let payload = if use_lz4 { &compressed } else { raw };
+    let mut frame = Vec::with_capacity(FRAME_OVERHEAD + payload.len());
+    frame.push(u8::from(use_lz4));
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(&crc32fast::hash(&frame).to_le_bytes());
+    frame
+}
+
+pub(crate) fn check_crc(frame: &[u8]) -> Result<&[u8]> {
+    let (body, crc) = frame
+        .split_last_chunk::<4>()
+        .ok_or_else(|| corrupt("short AMAX frame"))?;
+    if crc32fast::hash(body).to_le_bytes() != *crc {
+        return Err(corrupt("AMAX frame CRC"));
+    }
+    Ok(body)
+}
+
+pub(crate) fn unframe(frame: &[u8], raw_size: usize) -> Result<Vec<u8>> {
+    let (codec, payload) = check_crc(frame)?
+        .split_first()
+        .ok_or_else(|| corrupt("missing AMAX frame codec"))?;
+    let raw = match codec {
+        0 => payload.to_vec(),
+        1 => {
+            lz4_flex::block::decompress(payload, raw_size).map_err(|_| corrupt("AMAX frame LZ4"))?
+        }
+        _ => return Err(corrupt("AMAX frame codec")),
+    };
+    if raw.len() != raw_size {
+        return Err(corrupt("AMAX frame raw size"));
+    }
+    Ok(raw)
+}
+
 pub(crate) fn put_var(out: &mut Vec<u8>, mut n: u64) {
     while n >= 128 {
         out.push(n as u8 | 128);

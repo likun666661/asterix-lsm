@@ -207,8 +207,8 @@ fn zero_reparse_compaction_matches_oracle_and_keeps_deletes() {
         let expected = &oracle.leaves()[0];
         for result in [&merged, &repeated] {
             let actual = &result.leaves()[0];
-            assert_eq!(actual.zero.rows, expected.zero.rows);
-            let ordinals = (0..actual.zero.rows.len()).collect::<Vec<_>>();
+            assert_eq!(actual.rows().unwrap(), expected.rows().unwrap());
+            let ordinals = (0..actual.zero.row_count).collect::<Vec<_>>();
             let output = actual.assemble(&ordinals).unwrap();
             for (a, b) in output.iter().zip(expected.assemble(&ordinals).unwrap()) {
                 match (a, b) {
@@ -387,7 +387,7 @@ fn failed_or_unfinished_writer_cannot_replace_a_published_run() {
     writer.append(&[document(0, 2, None)]).unwrap();
     assert!(writer.finish().is_err());
     let table = Table::open(&path, None).unwrap();
-    assert_eq!(table.leaves()[0].zero.rows[0].seq, 1);
+    assert_eq!(table.leaves()[0].rows().unwrap()[0].seq, 1);
     assert_eq!(
         table.leaves()[0].assemble(&[0]).unwrap(),
         vec![rows[0].value.clone()]
@@ -584,9 +584,9 @@ fn cross_run_compaction_promotes_and_demotes_surviving_paths() {
     assert_eq!(hot.row(7).next(), Some(&Cell::Int64(7)));
     assert_eq!(cold.row(0).next(), Some(&Cell::Int64(0)));
     assert!(cold.row(2).next().is_none());
-    assert_eq!(output.zero.rows, reference.zero.rows);
-    assert!(!output.zero.rows[2].live && !output.zero.rows[3].live);
-    let rows: Vec<_> = (0..output.zero.rows.len()).collect();
+    assert_eq!(output.rows().unwrap(), reference.rows().unwrap());
+    assert!(!output.zero.is_live(2) && !output.zero.is_live(3));
+    let rows: Vec<_> = (0..output.zero.row_count).collect();
     for (actual, expected) in output
         .assemble(&rows)
         .unwrap()
@@ -602,30 +602,63 @@ fn cross_run_compaction_promotes_and_demotes_surviving_paths() {
 }
 
 #[test]
-fn astrsc01_fixture_remains_readable_and_migrates_to_astrsc02() {
-    // Frozen output from the Stage 6 writer (ce5244e, sys format ASTRSC01).
+fn frozen_astrsc01_and_astrsc02_support_point_reads_and_migration() {
+    // V1 comes from ce5244e. V2 was produced by the pre-Stage 6.7 writer
+    // compacting the V1 fixture with max_dynamic_paths = 2.
     let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("old");
-    let new = dir.path().join("new");
-    let fixture = include_bytes!("fixtures/astrsc01.amax");
-    assert_eq!(&fixture[..8], b"ASTRSC01");
-    std::fs::write(&old, fixture).unwrap();
-    let old = Table::open(old, None).unwrap();
-    compact(&[&old], &new, 2).unwrap();
-    assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC02");
-    let new = Table::open(new, None).unwrap();
     let expected =
         json(r#"{"kept":5,"spill":{"list":[null,{},[],123456789012345678901.1234],"x":9,"x":11}}"#);
-    for table in [&old, &new] {
-        let leaf = &table.leaves()[0];
-        assert!(!leaf.zero.rows[1].live);
-        let docs = leaf.assemble(&[0, 1]).unwrap();
-        assert!(docs[0].as_ref().unwrap().semantic_eq(&expected));
-        assert!(docs[1].is_none());
-        let x = leaf
-            .project_variant(&[field("spill"), field("x")], VariantTag::Int64)
-            .unwrap();
-        assert_eq!(x.row(0).collect::<Vec<_>>(), [&Cell::Int64(9)]);
+    for (fixture, magic) in [
+        (
+            include_bytes!("fixtures/astrsc01.amax").as_slice(),
+            b"ASTRSC01",
+        ),
+        (
+            include_bytes!("fixtures/astrsc02.amax").as_slice(),
+            b"ASTRSC02",
+        ),
+    ] {
+        let name = std::str::from_utf8(magic).unwrap();
+        let old = dir.path().join(name);
+        let new = dir.path().join(format!("{name}-migrated"));
+        assert_eq!(&fixture[..8], magic);
+        std::fs::write(&old, fixture).unwrap();
+        let old = Table::open(old, None).unwrap();
+        assert_eq!(
+            old.leaves()[0].zero.shared_bucket_count() != 0,
+            magic == b"ASTRSC02"
+        );
+        compact(&[&old], &new, 2).unwrap();
+        assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC03");
+        let new = Table::open(new, None).unwrap();
+        for table in [&old, &new] {
+            let leaf = &table.leaves()[0];
+            for (ordinal, (key, seq, live)) in
+                [(b"a", 1, true), (b"b", 2, false)].into_iter().enumerate()
+            {
+                let hit = LookupHit { ordinal, seq, live };
+                assert_eq!(leaf.lookup_key(key).unwrap(), Some(hit));
+                assert_eq!(table.lookup_key(key).unwrap(), Some((0, hit)));
+            }
+            assert!(
+                table
+                    .get_document(b"a")
+                    .unwrap()
+                    .unwrap()
+                    .semantic_eq(&expected)
+            );
+            assert!(table.get_document(b"b").unwrap().is_none());
+            assert!(table.lookup_key(b"ab").unwrap().is_none());
+            assert!(table.get_document(b"ab").unwrap().is_none());
+            assert_eq!(
+                leaf.filter_int64(&[field("kept")], Some(5), Some(5))
+                    .unwrap(),
+                [0]
+            );
+            let path = [field("spill"), field("x")];
+            assert_eq!(leaf.filter_int64(&path, Some(9), Some(9)).unwrap(), [0]);
+            assert_eq!(leaf.count_variant(&path, VariantTag::Int64).unwrap(), 1);
+        }
     }
 }
 
@@ -763,15 +796,11 @@ fn assert_vector_oracle(leaf: &Leaf, paths: &[Vec<PathStep>]) {
         }
     }
 
-    let rows: Vec<_> = leaf
-        .zero
-        .rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, row)| row.live.then_some(i))
+    let rows: Vec<_> = (0..leaf.zero.row_count)
+        .filter(|&row| leaf.zero.is_live(row))
         .collect();
     let docs = leaf.assemble(&rows).unwrap();
-    let selected: Vec<_> = (0..leaf.zero.rows.len() as u16)
+    let selected: Vec<_> = (0..leaf.zero.row_count as u16)
         .rev()
         .filter(|row| row % 3 != 0)
         .flat_map(|row| [row, row])
@@ -960,7 +989,7 @@ fn dictionary_pages_stay_compact_in_block_cache() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("dictionary");
-    let docs: Vec<_> = (0..MAX_LEAF_ROWS as u32)
+    let docs: Vec<_> = (0..DEFAULT_MAX_LEAF_ROWS as u32)
         .map(|row| {
             let key = if row % 2 == 0 {
                 "repeated first key"
@@ -985,13 +1014,257 @@ fn dictionary_pages_stay_compact_in_block_cache() {
         panic!("dictionary expanded");
     };
     assert_eq!(dict.len(), 2);
-    assert_eq!(dict.codes.len(), MAX_LEAF_ROWS);
+    assert_eq!(dict.codes.len(), DEFAULT_MAX_LEAF_ROWS);
     assert!(page.offsets.is_empty());
     assert_eq!(page.range(101), 101..102);
-    assert!(page.memory_size() >= MAX_LEAF_ROWS * size_of::<u32>() + 37);
+    assert!(page.memory_size() >= DEFAULT_MAX_LEAF_ROWS * size_of::<u32>() + 37);
     assert!(page.memory_size() < 17 << 10);
     leaf.reset_read_stats();
     let warm = leaf.read(id, crate::ReadOrigin::Query).unwrap();
     assert!(Arc::ptr_eq(&page, &warm));
     assert_eq!(leaf.column_bytes_read(id), 0);
+}
+
+#[test]
+fn restart_point_lookup_exhausts_rows_and_misses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restart.amax");
+    let max_leaf_rows = 79;
+    let docs: Vec<_> = (0..253)
+        .map(|i| {
+            let key = format!("at://did:plc:test/app.bsky.feed.post/{:05}", i * 2);
+            let seq = [0, u64::MAX, 1 << 63, 27, 20, 20][i % 6];
+            let live = !matches!(i % max_leaf_rows, 0 | 16 | 63 | 78);
+            Document {
+                key: key.into_bytes(),
+                seq,
+                value: live.then_some(JsonValue::Int64(i as i64)),
+            }
+        })
+        .collect();
+    let options = TableOptions {
+        max_leaf_rows,
+        ..TableOptions::default()
+    };
+    let mut writer = TableWriter::create_with_options(&path, options).unwrap();
+    writer.append(&docs).unwrap();
+    writer.finish().unwrap();
+
+    let table = Table::open(&path, Some(Arc::new(BlockCache::new(1 << 20, 1)))).unwrap();
+    assert_eq!(table.leaves().len(), 4);
+    for key in [b"0".as_slice(), b"z"] {
+        assert!(table.lookup_key(key).unwrap().is_none());
+        assert!(table.get_document(key).unwrap().is_none());
+    }
+    for leaf in table.leaves() {
+        assert!(leaf.lookup_key(b"0").unwrap().is_none());
+        assert!(leaf.lookup_key(b"z").unwrap().is_none());
+        assert_eq!(leaf.key_seq_bytes_read(), 0);
+    }
+    for (i, doc) in docs.iter().enumerate() {
+        let leaf_index = i / max_leaf_rows;
+        let leaf = &table.leaves()[leaf_index];
+        let ordinal = i % max_leaf_rows;
+        let hit = LookupHit {
+            ordinal,
+            seq: doc.seq,
+            live: doc.value.is_some(),
+        };
+        assert_eq!(leaf.lookup_key(&doc.key).unwrap(), Some(hit), "row {i}");
+        assert_eq!(table.lookup_key(&doc.key).unwrap(), Some((leaf_index, hit)));
+        let actual = table.get_document(&doc.key).unwrap();
+        match (&doc.value, actual) {
+            (Some(expected), Some(actual)) => assert!(actual.semantic_eq(expected), "row {i}"),
+            (None, None) => {}
+            _ => panic!("liveness mismatch at row {i}"),
+        }
+        if i + 1 < docs.len() {
+            let key = format!("at://did:plc:test/app.bsky.feed.post/{:05}", i * 2 + 1);
+            assert!(leaf.lookup_key(key.as_bytes()).unwrap().is_none());
+            assert!(table.lookup_key(key.as_bytes()).unwrap().is_none());
+            assert!(table.get_document(key.as_bytes()).unwrap().is_none());
+        }
+    }
+    for leaf in table.leaves() {
+        assert_eq!(
+            leaf.key_seq_bytes_read(),
+            leaf.zero.key_seq_block_bytes() as u64
+        );
+        let begin = leaf.zero.first_pos as usize;
+        for (row, doc) in leaf
+            .rows()
+            .unwrap()
+            .iter()
+            .zip(&docs[begin..begin + leaf.zero.row_count])
+        {
+            assert_eq!(row.key, doc.key);
+            assert_eq!(row.seq, doc.seq);
+            assert_eq!(row.live, doc.value.is_some());
+        }
+    }
+}
+
+#[test]
+fn tunable_leaf_granularity_preserves_documents_and_vectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let sizes = [1, 17, 256, 4096, 15000, 32768, MAX_LEAF_ROWS_LIMIT];
+    let docs: Vec<_> = (0..=MAX_LEAF_ROWS_LIMIT as u32)
+        .map(|i| {
+            let s = if i % 2 == 0 { "even" } else { "odd" };
+            let value = format!(r#"{{"n":{i},"s":"{s}"}}"#);
+            document(i, u64::from(i), (i % 23 != 0).then_some(value.as_str()))
+        })
+        .collect();
+    let write_run = |path: &Path, docs: &[Document], max_leaf_rows| {
+        let options = TableOptions {
+            max_leaf_rows,
+            ..TableOptions::default()
+        };
+        let mut writer = TableWriter::create_with_options(path, options).unwrap();
+        writer.append(docs).unwrap();
+        writer.finish().unwrap();
+        Table::open(path, None).unwrap()
+    };
+    let mid = docs.len() / 2 + 73;
+    let first = write_run(&dir.path().join("first"), &docs[..mid], 256);
+    let second = write_run(&dir.path().join("second"), &docs[mid..], 4096);
+    let verify = |table: &Table, cap: usize, expected: &[Document]| {
+        assert_eq!(table.leaves().len(), expected.len().div_ceil(cap));
+        let (lo, hi) = (cap.saturating_sub(10) as i64, (cap + 10) as i64);
+        let (mut expected_selected, mut selected) = (Vec::new(), Vec::new());
+        let (mut expected_counts, mut counts) = (
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        );
+        for (index, (leaf, chunk)) in table.leaves().iter().zip(expected.chunks(cap)).enumerate() {
+            let start = index * cap;
+            assert_eq!(leaf.zero.row_count, chunk.len());
+            assert_eq!(leaf.zero.first_pos, start as u64);
+            let rows: Vec<_> = (0..chunk.len()).collect();
+            for (ordinal, (actual, doc)) in leaf
+                .assemble(&rows)
+                .unwrap()
+                .into_iter()
+                .zip(chunk)
+                .enumerate()
+            {
+                assert_eq!(doc.value.is_some(), leaf.zero.is_live(ordinal));
+                match (actual, &doc.value) {
+                    (Some(actual), Some(expected)) => {
+                        assert!(actual.semantic_eq(expected));
+                        let i = start + ordinal;
+                        let group = if i.is_multiple_of(2) { "even" } else { "odd" };
+                        *expected_counts.entry(group.to_owned()).or_insert(0) += 1;
+                        if (lo..=hi).contains(&(i as i64)) {
+                            expected_selected.push(i);
+                        }
+                    }
+                    (None, None) => {}
+                    _ => panic!("document liveness changed"),
+                }
+            }
+            let filter = leaf
+                .filter_int64(&[field("n")], Some(lo), Some(hi))
+                .unwrap();
+            selected.extend(filter.into_iter().map(|row| start + usize::from(row)));
+            leaf.aggregate_str_counts(&[field("s")], true, None, &mut |key, count| {
+                *counts.entry(key.unwrap().to_owned()).or_insert(0) += count;
+            })
+            .unwrap();
+        }
+        assert_eq!(selected, expected_selected);
+        assert_eq!(counts, expected_counts);
+    };
+    for size in sizes {
+        let docs = if size == 1 { &docs[..3] } else { &docs };
+        let table = write_run(&dir.path().join(format!("flush-{size}")), docs, size);
+        verify(&table, size, docs);
+        if size != 1 {
+            let output = dir.path().join(format!("compact-{size}"));
+            let options = TableOptions {
+                max_leaf_rows: size,
+                ..TableOptions::default()
+            };
+            compact_with_options(&[&first, &second], &output, options).unwrap();
+            verify(&Table::open(output, None).unwrap(), size, docs);
+        }
+    }
+    for max_leaf_rows in [0, MAX_LEAF_ROWS_LIMIT + 1] {
+        let path = dir.path().join("invalid-size");
+        let options = TableOptions {
+            max_leaf_rows,
+            ..TableOptions::default()
+        };
+        assert!(matches!(
+            TableWriter::create_with_options(&path, options),
+            Err(crate::Error::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            compact_with_options(&[&first], &path, options),
+            Err(crate::Error::InvalidConfig(_))
+        ));
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn analytical_scans_do_not_read_key_seq_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("analytical.amax");
+    let docs = [
+        document(0, 2, Some(r#"{"n":1,"s":"alpha"}"#)),
+        document(1, 1, None),
+        document(2, 3, Some(r#"{"n":4,"s":"alpha"}"#)),
+    ];
+    write(&path, &docs, DEFAULT_MAX_DYNAMIC_PATHS);
+    let cache = Arc::new(BlockCache::new(1 << 20, 1));
+    let table = Table::open(&path, Some(Arc::clone(&cache))).unwrap();
+    let leaf = &table.leaves()[0];
+    assert!(leaf.zero.key_seq_block_bytes() > 0);
+    assert_eq!(leaf.zero.live_rows, 2);
+    assert_eq!(leaf.key_seq_bytes_read(), 0);
+    assert_eq!(cache.used_bytes(), 0);
+    let check_scan = |leaf: &Leaf| {
+        let mut groups = Vec::new();
+        leaf.aggregate_str_counts(&[field("s")], true, None, &mut |key, count| {
+            groups.push((key.map(str::to_owned), count));
+        })
+        .unwrap();
+        assert_eq!(groups, [(Some("alpha".to_owned()), 2)]);
+        assert_eq!(
+            leaf.filter_int64(&[field("n")], Some(4), None).unwrap(),
+            [2]
+        );
+        assert_eq!(leaf.key_seq_bytes_read(), 0);
+        assert!(
+            leaf.zero
+                .columns
+                .iter()
+                .enumerate()
+                .any(|(id, _)| leaf.column_bytes_read(id) > 0)
+        );
+    };
+    check_scan(leaf);
+    assert!(leaf.lookup_key(&docs[0].key).unwrap().unwrap().live);
+    assert_eq!(
+        leaf.key_seq_bytes_read(),
+        leaf.zero.key_seq_block_bytes() as u64
+    );
+
+    // A corrupt key block cannot affect open or a scan, but must fail lookup.
+    let key_offset = 16 + leaf.zero.meta_header_bytes() as u64;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut codec = [0];
+    file.read_exact_at(&mut codec, key_offset).unwrap();
+    file.write_all_at(&[codec[0] ^ 1], key_offset).unwrap();
+    let table = Table::open(&path, None).unwrap();
+    check_scan(&table.leaves()[0]);
+    assert!(matches!(
+        table.lookup_key(&docs[0].key),
+        Err(crate::Error::Corruption(_))
+    ));
 }

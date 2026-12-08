@@ -36,8 +36,8 @@ impl Leaf {
             && let TypedValues::Int64(values) = &column.values
         {
             if column.offsets.is_empty() {
-                for (row, (&value, meta)) in values.iter().zip(&self.zero.rows).enumerate() {
-                    if matches(value) && meta.live {
+                for (row, &value) in values.iter().enumerate() {
+                    if matches(value) && self.zero.is_live(row) {
                         selected.push(row as u16);
                     }
                 }
@@ -264,19 +264,19 @@ impl Leaf {
         };
         if selected
             .last()
-            .is_some_and(|&row| usize::from(row) >= self.zero.rows.len())
+            .is_some_and(|&row| usize::from(row) >= self.zero.row_count)
         {
             return Err(Error::InvalidConfig("AMAX row ordinal outside leaf"));
         }
         Ok(Some(selected))
     }
 
-    fn live_ordinals<'a>(
+    pub(crate) fn live_ordinals<'a>(
         &'a self,
         selected: Option<&'a [u16]>,
     ) -> impl Iterator<Item = usize> + 'a {
         let all_rows = if selected.is_none() {
-            self.zero.rows.len()
+            self.zero.row_count
         } else {
             0
         };
@@ -288,6 +288,6 @@ impl Leaf {
                     .copied()
                     .map(usize::from),
             )
-            .filter(|&row| self.zero.rows[row].live)
+            .filter(|&row| self.zero.all_live() || self.zero.is_live(row))
     }
 }

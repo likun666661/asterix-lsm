@@ -163,6 +163,33 @@ impl SchemaTree {
         &self.columns
     }
 
+    pub(crate) fn heap_bytes_estimate(&self) -> usize {
+        let fields = self
+            .nodes
+            .iter()
+            .flat_map(|node| node.fields.keys())
+            .map(|name| size_of::<(Arc<str>, NodeId)>() + name.len())
+            .sum::<usize>();
+        let paths = self
+            .columns
+            .iter()
+            .map(|column| {
+                column.path.capacity() * size_of::<PathStep>()
+                    + column
+                        .path
+                        .iter()
+                        .map(|step| match step {
+                            PathStep::Field(name) => name.len(),
+                            PathStep::Each => 0,
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        self.nodes.capacity() * size_of::<Node>()
+            + self.columns.capacity() * size_of::<ColumnPath>()
+            + fields
+            + paths
+    }
     pub fn node_id(&self, path: &[PathStep]) -> Option<NodeId> {
         path.iter()
             .try_fold(0, |id, step| self.child(id, step.into()))

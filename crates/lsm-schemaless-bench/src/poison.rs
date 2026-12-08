@@ -91,9 +91,9 @@ impl Workload {
 
     fn write(&self, path: &Path, rows: std::ops::Range<usize>, policy: PathPolicy) -> Result<()> {
         let mut writer = TableWriter::create_with_policy(path, CAP, policy)?;
-        for start in (rows.start..rows.end).step_by(lsm_engine::schemaless::MAX_LEAF_ROWS) {
+        for start in (rows.start..rows.end).step_by(lsm_engine::schemaless::DEFAULT_MAX_LEAF_ROWS) {
             let docs: Vec<_> = (start
-                ..(start + lsm_engine::schemaless::MAX_LEAF_ROWS).min(rows.end))
+                ..(start + lsm_engine::schemaless::DEFAULT_MAX_LEAF_ROWS).min(rows.end))
                 .map(|row| self.document(row))
                 .collect();
             writer.append(&docs)?;
@@ -212,7 +212,7 @@ pub fn run(work: &Path) -> Result<()> {
             for sample in scan_pair(&table, &block_cache, &key, expected)? {
                 results.write_record([
                     "flush".into(),
-                    "ASTRSC02".into(),
+                    "ASTRSC03".into(),
                     format!("{policy:?}"),
                     CAP.to_string(),
                     ROWS.to_string(),
@@ -294,7 +294,7 @@ pub fn run(work: &Path) -> Result<()> {
     assert_eq!(verified, ROWS);
     results.write_record([
         "compact".into(),
-        "ASTRSC02".into(),
+        "ASTRSC03".into(),
         "FrequencyRanked".into(),
         CAP.to_string(),
         ROWS.to_string(),

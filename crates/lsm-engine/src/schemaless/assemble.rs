@@ -38,7 +38,7 @@ impl Leaf {
         rows: &[usize],
         origin: ReadOrigin,
     ) -> Result<Vec<Option<JsonValue>>> {
-        if rows.iter().any(|&row| row >= self.zero.rows.len()) {
+        if rows.iter().any(|&row| row >= self.zero.row_count) {
             return Err(Error::InvalidConfig("AMAX row ordinal outside leaf"));
         }
         let mut output = vec![None; rows.len()];
@@ -83,7 +83,7 @@ impl Leaf {
         if rows
             .iter()
             .zip(&output)
-            .any(|(&row, value)| self.zero.rows[row].live != value.is_some())
+            .any(|(&row, value)| self.zero.is_live(row) != value.is_some())
         {
             return Err(corrupt("AMAX document/live mask mismatch"));
         }
@@ -91,7 +91,7 @@ impl Leaf {
     }
 
     pub fn project(&self, path: &[PathStep]) -> Result<Projection> {
-        let mut output = vec![BTreeMap::new(); self.zero.rows.len()];
+        let mut output = vec![BTreeMap::new(); self.zero.row_count];
         let depth = path
             .iter()
             .filter(|step| matches!(step, PathStep::Each))
@@ -231,10 +231,8 @@ impl Leaf {
         {
             let columns = self.variant_columns(path, kind)?;
             let mut count = 0;
-            for (row, meta) in self.zero.rows.iter().enumerate() {
-                if meta.live {
-                    columns.visit_row(row, |_, _| count += 1)?;
-                }
+            for row in self.live_ordinals(None) {
+                columns.visit_row(row, |_, _| count += 1)?;
             }
             return Ok(count);
         }
@@ -252,7 +250,7 @@ impl Leaf {
         }
         let depth = path.iter().filter(|step| **step == PathStep::Each).count();
         let mut output = Column::new(depth as u8);
-        for row in 0..self.zero.rows.len() {
+        for row in 0..self.zero.row_count {
             columns.visit_row(row, |coords, cell| output.push(row, coords, cell.boxed()))?;
         }
         Ok(ScalarProjection(Some(Arc::new(output))))

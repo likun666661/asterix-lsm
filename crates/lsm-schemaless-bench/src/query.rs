@@ -36,7 +36,7 @@ pub fn paths() -> [Vec<PathStep>; QUERIES] {
     ]
 }
 
-type Answer = Vec<Vec<Value>>;
+pub(crate) type Answer = Vec<Vec<Value>>;
 
 #[derive(Default)]
 struct Aggregate {
@@ -90,12 +90,12 @@ impl Aggregate {
 }
 
 #[derive(Default)]
-struct LeafSkips {
-    zone_map: u64,
-    empty_selection: u64,
+pub(crate) struct LeafSkips {
+    pub(crate) zone_map: u64,
+    pub(crate) empty_selection: u64,
 }
 
-fn amax(table: &Table, query: usize, path: &[PathStep]) -> Result<(Answer, LeafSkips)> {
+pub(crate) fn amax(table: &Table, query: usize, path: &[PathStep]) -> Result<(Answer, LeafSkips)> {
     let mut result = Aggregate::default();
     let mut distinct = ExactStringSet::default();
     let time = [PathStep::field("time_us")];

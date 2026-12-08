@@ -7,7 +7,7 @@ use super::shared::{SharedBucket, Stream};
 use super::shred::{CandidateColumn, PathColumn, Shredded};
 use super::typed::TypedColumn;
 use super::{
-    Column, Document, Leaf, MAX_LEAF_ROWS, PathPolicy, PathStep, RowMeta, Table, TableWriter,
+    Column, Document, Leaf, PathPolicy, PathStep, RowMeta, Table, TableOptions, TableWriter,
 };
 use crate::{ReadOrigin, Result, bitmap::is_deleted};
 
@@ -27,7 +27,23 @@ pub fn compact_with_policy(
     max_dynamic_paths: usize,
     policy: PathPolicy,
 ) -> Result<()> {
-    merge(inputs, output.as_ref(), max_dynamic_paths, policy, false)
+    compact_with_options(
+        inputs,
+        output,
+        TableOptions {
+            max_dynamic_paths,
+            path_policy: policy,
+            ..TableOptions::default()
+        },
+    )
+}
+
+pub fn compact_with_options(
+    inputs: &[&Table],
+    output: impl AsRef<Path>,
+    options: TableOptions,
+) -> Result<()> {
+    merge(inputs, output.as_ref(), options, false)
 }
 
 /// Compaction ablation and correctness oracle. The same version selection,
@@ -40,8 +56,10 @@ pub fn compact_reassemble(
     merge(
         inputs,
         output.as_ref(),
-        max_dynamic_paths,
-        PathPolicy::default(),
+        TableOptions {
+            max_dynamic_paths,
+            ..TableOptions::default()
+        },
         true,
     )
 }
@@ -52,43 +70,69 @@ struct Pick {
     ordinal: usize,
 }
 
-fn merge(
-    inputs: &[&Table],
-    output: &Path,
-    limit: usize,
-    policy: PathPolicy,
-    reassemble: bool,
-) -> Result<()> {
-    let mut writer = TableWriter::create_with_policy(output, limit, policy)?;
+struct RunCursor<'a> {
+    leaves: &'a [Leaf],
+    leaf: usize,
+    rows: std::iter::Enumerate<std::vec::IntoIter<RowMeta>>,
+}
+
+impl RunCursor<'_> {
+    fn next(&mut self) -> Result<Option<(usize, usize, RowMeta)>> {
+        if let Some((ordinal, row)) = self.rows.next() {
+            return Ok(Some((self.leaf - 1, ordinal, row)));
+        }
+        let Some(leaf) = self.leaves.get(self.leaf) else {
+            return Ok(None);
+        };
+        self.rows = leaf.rows_with(ReadOrigin::Merge)?.into_iter().enumerate();
+        self.leaf += 1;
+        Ok(self
+            .rows
+            .next()
+            .map(|(ordinal, row)| (self.leaf - 1, ordinal, row)))
+    }
+}
+
+fn merge(inputs: &[&Table], output: &Path, options: TableOptions, reassemble: bool) -> Result<()> {
+    let mut writer = TableWriter::create_with_options(output, options)?;
+    let limit = options.max_dynamic_paths;
+    let max_rows = options.max_leaf_rows;
     let masks: Vec<_> = inputs
         .iter()
         .map(|table| table.bitmap().snapshot())
         .collect();
     let mut queue = BinaryHeap::new();
-    for (table, input) in inputs.iter().enumerate() {
-        if let Some(first) = input.leaves().first() {
-            queue.push(Reverse((first.zero.min_key(), table, 0, 0)));
+    let mut cursors: Vec<_> = inputs
+        .iter()
+        .map(|input| RunCursor {
+            leaves: input.leaves(),
+            leaf: 0,
+            rows: Vec::new().into_iter().enumerate(),
+        })
+        .collect();
+    let enqueue = |queue: &mut BinaryHeap<_>, table, cursor: &mut RunCursor<'_>| -> Result<()> {
+        if let Some((leaf, ordinal, row)) = cursor.next()? {
+            queue.push(Reverse((row.key, table, leaf, ordinal, row.seq, row.live)));
         }
+        Ok(())
+    };
+    for (table, cursor) in cursors.iter_mut().enumerate() {
+        enqueue(&mut queue, table, cursor)?;
     }
-    let mut rows: Vec<RowMeta> = Vec::with_capacity(MAX_LEAF_ROWS);
-    let mut picks: Vec<Option<Pick>> = Vec::with_capacity(MAX_LEAF_ROWS);
+    let mut rows: Vec<RowMeta> = Vec::with_capacity(max_rows);
+    let mut picks: Vec<Option<Pick>> = Vec::with_capacity(max_rows);
     let mut sources: Vec<&Leaf> = Vec::new();
     let mut source_ids = HashMap::new();
     let mut winner = (0, false, 0);
-    while let Some(Reverse((key, table, leaf, ordinal))) = queue.pop() {
+    while let Some(Reverse((key, table, leaf, ordinal, seq, immutable_live))) = queue.pop() {
         let input = inputs[table];
         let block = &input.leaves()[leaf];
-        let row = &block.zero.rows[ordinal];
         let position = block.zero.first_pos as u32 + ordinal as u32;
-        let live = row.live && !is_deleted(&masks[table], position);
-        let rank = (row.seq, !live, table);
-        if let Some(next) = block.zero.rows.get(ordinal + 1) {
-            queue.push(Reverse((&next.key, table, leaf, ordinal + 1)));
-        } else if let Some(next) = input.leaves().get(leaf + 1) {
-            queue.push(Reverse((next.zero.min_key(), table, leaf + 1, 0)));
-        }
+        let live = immutable_live && !is_deleted(&masks[table], position);
+        let rank = (seq, !live, table);
+        enqueue(&mut queue, table, &mut cursors[table])?;
         if rows.last().is_none_or(|row| row.key != key) {
-            if rows.len() == MAX_LEAF_ROWS {
+            if rows.len() == max_rows {
                 emit(&mut writer, &rows, &sources, &picks, limit, reassemble)?;
                 rows.clear();
                 picks.clear();
@@ -96,7 +140,7 @@ fn merge(
                 source_ids.clear();
             }
             rows.push(RowMeta {
-                key: key.to_vec(),
+                key,
                 seq: 0,
                 live: false,
             });
@@ -106,7 +150,7 @@ fn merge(
         }
         winner = rank;
         let destination = rows.last_mut().unwrap();
-        destination.seq = row.seq;
+        destination.seq = seq;
         destination.live = live;
         *picks.last_mut().unwrap() = live.then(|| Pick {
             source: *source_ids.entry((table, leaf)).or_insert_with(|| {
@@ -141,7 +185,7 @@ fn emit(
         }
         if leaf.zero.legacy_overflow().is_some() {
             // ASTRSC01 can contain opaque JSON patches. Decode only the legacy
-            // source's selected rows to migrate those patches into ASTRSC02.
+            // source's selected rows to migrate those patches into Shared Data.
             let ordinals: Vec<_> = selected[source].iter().map(|&(_, ord)| ord).collect();
             let docs: Vec<_> = leaf
                 .assemble_with(&ordinals, ReadOrigin::Merge)?
@@ -200,7 +244,7 @@ fn emit(
             // leaves. Native pages retain their original physical ordinals.
             for (source, input) in inputs {
                 let ordinals = input.is_legacy().then(|| {
-                    let mut dense = vec![0; sources[source].zero.rows.len()];
+                    let mut dense = vec![0; sources[source].zero.row_count];
                     for (i, &(_, ordinal)) in selected[source].iter().enumerate() {
                         dense[ordinal] = i;
                     }

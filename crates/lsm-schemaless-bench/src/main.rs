@@ -1,6 +1,7 @@
 mod poison;
 mod query;
 mod raw_path;
+mod stage67;
 mod stress;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -29,7 +30,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [phase, source, work] = args.as_slice() else {
         return Err(
-            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison} SOURCE WORK"
+            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67} SOURCE WORK"
                 .into(),
         );
     };
@@ -44,6 +45,7 @@ fn main() -> Result<()> {
         Some("query-amax") => query::measure(work, false),
         Some("stress") => stress::run(work),
         Some("poison") => poison::run(work),
+        Some("stage67") => stage67::run(source, work),
         _ => Err("unknown Stage 6 benchmark phase".into()),
     }
 }
@@ -151,7 +153,7 @@ fn compaction(source: &Path, work: &Path) -> Result<()> {
         for table in &inputs {
             for leaf in table.leaves() {
                 assert_eq!(leaf.zero.shared_bucket_count(), 0);
-                for (row, meta) in leaf.zero.rows.iter().enumerate() {
+                for (row, meta) in leaf.rows()?.iter().enumerate() {
                     if meta.live && deleted.contains(&meta.key) {
                         marked += usize::from(
                             table
@@ -200,13 +202,10 @@ fn verify(source: &Path, work: &Path) -> Result<()> {
     let mut model = rows(source, "live-model.csv")?;
     let mut count = 0;
     for (leaf, oracle) in table.leaves().iter().zip(oracle.leaves()) {
-        assert_eq!(leaf.zero.rows, oracle.zero.rows);
-        let ordinals: Vec<_> = leaf
-            .zero
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(ord, row)| row.live.then_some(ord))
+        let metadata = leaf.rows()?;
+        assert_eq!(metadata, oracle.rows()?);
+        let ordinals: Vec<_> = (0..leaf.zero.row_count)
+            .filter(|&ord| leaf.zero.is_live(ord))
             .collect();
         let values = leaf.assemble(&ordinals)?;
         let ablated = oracle.assemble(&ordinals)?;
@@ -215,7 +214,7 @@ fn verify(source: &Path, work: &Path) -> Result<()> {
                 .next()
                 .transpose()?
                 .ok_or("AMAX has extra live rows")?;
-            if leaf.zero.rows[ord].key != row.pk.as_bytes() {
+            if metadata[ord].key != row.pk.as_bytes() {
                 return Err(
                     format!("out-of-order or wrong key at live row {count}: {}", row.pk).into(),
                 );
@@ -322,8 +321,8 @@ fn verify(source: &Path, work: &Path) -> Result<()> {
         page_zero += zero.wire_size;
         schema_csv.write_record([
             i.to_string(),
-            zero.rows.len().to_string(),
-            zero.rows.iter().filter(|r| r.live).count().to_string(),
+            zero.row_count.to_string(),
+            zero.live_rows.to_string(),
             (n - markers).to_string(),
             markers.to_string(),
             union_paths.to_string(),
@@ -360,7 +359,7 @@ fn verify(source: &Path, work: &Path) -> Result<()> {
         &page_zero.to_string(),
         fs::read_to_string(work.join("flush-ms.txt"))?.trim(),
     ])?;
-    let physical_rows: usize = table.leaves().iter().map(|leaf| leaf.zero.rows.len()).sum();
+    let physical_rows: usize = table.leaves().iter().map(|leaf| leaf.zero.row_count).sum();
     let scalar_paths = logical
         .iter()
         .filter(|col| !matches!(col.kind, VariantTag::Object | VariantTag::Array))

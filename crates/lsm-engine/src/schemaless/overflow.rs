@@ -1,4 +1,4 @@
-//! Bloom filters shared by both formats and ASTRSC01 overflow decoding.
+//! Bloom filters shared by AMAX formats and ASTRSC01 overflow decoding.
 
 use super::typed::CellRef;
 use super::wire::Input;
@@ -40,6 +40,9 @@ impl OverflowIndex {
         self.0.is_none()
     }
 
+    pub(crate) fn heap_bytes(&self) -> usize {
+        usize::from(self.0.is_some()) * size_of::<[Bits; 2]>()
+    }
     pub fn may_contain_exact(&self, path: &[PathStep]) -> bool {
         self.0.as_ref().is_some_and(|bits| {
             has(

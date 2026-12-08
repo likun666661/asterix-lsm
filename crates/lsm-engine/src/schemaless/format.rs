@@ -8,27 +8,62 @@ use std::sync::{
 };
 
 use super::codec::{self, DecodePage, Encoding};
+use super::key_seq::KeySeqBlock;
 use super::overflow::OverflowIndex;
 use super::schema::StepRef;
 use super::shared::{self, MAX_BUCKET_RAW, SHARED_BUCKETS, SharedBucket};
 use super::shred::Shredded;
 use super::typed::TypedColumn;
-use super::wire::{Input, put_bytes, put_path, put_u32};
-use super::{Column, ColumnId, Document, PathPolicy, PathStep, SchemaTree, VariantTag};
+use super::wire::{FRAME_OVERHEAD, Input, check_crc, frame, put_bytes, put_path, put_u32, unframe};
+use super::{
+    Column, ColumnId, DEFAULT_MAX_DYNAMIC_PATHS, Document, JsonValue, PathPolicy, PathStep,
+    SchemaTree, VariantTag,
+};
 use crate::bitmap::DeleteBitmap;
 use crate::cache::{CacheTree, CachedBlock};
 use crate::{BlockCache, Error, ReadOrigin, Result, error::corrupt};
 
-const LEGACY_MAGIC: &[u8; 8] = b"ASTRSC01";
-const MAGIC: &[u8; 8] = b"ASTRSC02";
+const MAGIC: &[u8] = b"ASTRSC03";
 const HEADER: u64 = 16;
 const MAX_PAGE_ZERO: usize = 64 << 20;
 const MAX_WIRE_PAGE: usize = 512 << 20;
-pub const MAX_LEAF_ROWS: usize = 4096;
+pub const DEFAULT_MAX_LEAF_ROWS: usize = 4096;
+pub const MAX_LEAF_ROWS_LIMIT: usize = u16::MAX as usize;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    V1,
+    V2,
+    V3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TableOptions {
+    pub max_dynamic_paths: usize,
+    pub max_leaf_rows: usize,
+    pub path_policy: PathPolicy,
+}
+
+impl Default for TableOptions {
+    fn default() -> Self {
+        Self {
+            max_dynamic_paths: DEFAULT_MAX_DYNAMIC_PATHS,
+            max_leaf_rows: DEFAULT_MAX_LEAF_ROWS,
+            path_policy: PathPolicy::default(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowMeta {
     pub key: Vec<u8>,
+    pub seq: u64,
+    pub live: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookupHit {
+    pub ordinal: usize,
     pub seq: u64,
     pub live: bool,
 }
@@ -68,14 +103,30 @@ impl ColumnMeta {
 
 pub struct PageZero {
     pub first_pos: u64,
-    pub rows: Vec<RowMeta>,
+    pub row_count: usize,
     pub live_rows: usize,
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
+    live_bits: Vec<u64>,
+    keys: Keys,
     pub schema: SchemaTree,
     /// Typed column metadata, followed by the overflow column for ASTRSC01.
     pub columns: Vec<ColumnMeta>,
+    /// On-disk bytes for the complete Page Zero, including its length prefix.
     pub wire_size: usize,
     pub shared_buckets: Vec<SharedBucketMeta>,
     pub(crate) overflow_index: OverflowIndex,
+}
+
+enum Keys {
+    Inline(Vec<RowMeta>),
+    Block(KeySeqMeta),
+}
+
+struct KeySeqMeta {
+    offset: u64,
+    wire_size: usize,
+    raw_size: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -88,10 +139,44 @@ pub struct SharedBucketMeta {
 
 impl PageZero {
     pub fn min_key(&self) -> &[u8] {
-        &self.rows[0].key
+        &self.min_key
     }
     pub fn max_key(&self) -> &[u8] {
-        &self.rows[self.rows.len() - 1].key
+        &self.max_key
+    }
+    pub fn all_live(&self) -> bool {
+        self.live_rows == self.row_count
+    }
+    pub fn is_live(&self, ordinal: usize) -> bool {
+        ordinal < self.row_count
+            && (self.all_live() || self.live_bits[ordinal / 64] & (1 << (ordinal % 64)) != 0)
+    }
+    pub fn key_seq_block_bytes(&self) -> usize {
+        match &self.keys {
+            Keys::Inline(_) => 0,
+            Keys::Block(meta) => meta.wire_size,
+        }
+    }
+    pub fn meta_header_bytes(&self) -> usize {
+        self.wire_size - self.key_seq_block_bytes()
+    }
+
+    fn heap_bytes_estimate(&self) -> usize {
+        let key_bytes = match &self.keys {
+            Keys::Inline(rows) => {
+                rows.capacity() * size_of::<RowMeta>()
+                    + rows.iter().map(|row| row.key.capacity()).sum::<usize>()
+            }
+            Keys::Block(_) => 0,
+        };
+        key_bytes
+            + self.min_key.capacity()
+            + self.max_key.capacity()
+            + self.live_bits.capacity() * size_of::<u64>()
+            + self.schema.heap_bytes_estimate()
+            + self.columns.capacity() * size_of::<ColumnMeta>()
+            + self.shared_buckets.capacity() * size_of::<SharedBucketMeta>()
+            + self.overflow_index.heap_bytes()
     }
     pub fn shared_bucket_count(&self) -> usize {
         self.shared_buckets.len()
@@ -184,6 +269,7 @@ pub struct Leaf {
     file: Arc<TableFile>,
     bytes_read: Vec<AtomicU64>,
     shared_bytes_read: Vec<AtomicU64>,
+    key_seq_bytes_read: AtomicU64,
 }
 
 impl Leaf {
@@ -195,10 +281,73 @@ impl Leaf {
         self.shared_bytes_read[id].load(Relaxed)
     }
 
+    pub fn key_seq_bytes_read(&self) -> u64 {
+        self.key_seq_bytes_read.load(Relaxed)
+    }
+
     pub fn reset_read_stats(&self) {
         for counter in self.bytes_read.iter().chain(&self.shared_bytes_read) {
             counter.store(0, Relaxed);
         }
+        self.key_seq_bytes_read.store(0, Relaxed);
+    }
+
+    /// Find an exact physical key, including versioned tombstones.
+    pub fn lookup_key(&self, key: &[u8]) -> Result<Option<LookupHit>> {
+        if key < self.zero.min_key() || key > self.zero.max_key() {
+            return Ok(None);
+        }
+        let hit = match &self.zero.keys {
+            Keys::Inline(rows) => rows
+                .binary_search_by(|row| row.key.as_slice().cmp(key))
+                .ok()
+                .map(|ordinal| (ordinal, rows[ordinal].seq)),
+            Keys::Block(meta) => self
+                .read_key_seq(meta, ReadOrigin::Query)?
+                .lookup(key, self.zero.row_count)?,
+        };
+        Ok(hit.map(|(ordinal, seq)| LookupHit {
+            ordinal,
+            seq,
+            live: self.zero.is_live(ordinal),
+        }))
+    }
+
+    /// Materialize the leaf's keys, sequences and liveness in physical order.
+    pub fn rows(&self) -> Result<Vec<RowMeta>> {
+        self.rows_with(ReadOrigin::Query)
+    }
+
+    pub(crate) fn rows_with(&self, origin: ReadOrigin) -> Result<Vec<RowMeta>> {
+        match &self.zero.keys {
+            Keys::Inline(rows) => Ok(rows.clone()),
+            Keys::Block(meta) => self.read_key_seq(meta, origin)?.rows(&self.zero),
+        }
+    }
+
+    fn read_key_seq(&self, meta: &KeySeqMeta, origin: ReadOrigin) -> Result<Arc<KeySeqBlock>> {
+        let key = (self.file.cache.id, 0, meta.offset);
+        let cache = self.file.cache.shared.as_deref();
+        if let Some(CachedBlock::KeySeq(block)) = cache.and_then(|cache| cache.get(key, origin)) {
+            return Ok(block);
+        }
+        let mut bytes = vec![0; meta.wire_size];
+        self.file.file.read_exact_at(&mut bytes, meta.offset)?;
+        self.key_seq_bytes_read
+            .fetch_add(meta.wire_size as u64, Relaxed);
+        let block = Arc::new(KeySeqBlock::decode(
+            unframe(&bytes, meta.raw_size)?,
+            &self.zero,
+        )?);
+        if let Some(cache) = cache {
+            cache.record_read(Some(key), origin, meta.wire_size as u64);
+            cache.insert(
+                key,
+                CachedBlock::KeySeq(Arc::clone(&block)),
+                meta.wire_size as u64,
+            );
+        }
+        Ok(block)
     }
 
     /// Materialize a column as cells for callers of the boxed projection API.
@@ -214,7 +363,7 @@ impl Leaf {
             .ok_or(Error::InvalidConfig("unknown AMAX column"))?;
         if meta.present_count == 0 {
             return Ok(Arc::new(TypedColumn::empty(
-                self.zero.rows.len(),
+                self.zero.row_count,
                 meta.max_rep,
                 meta.kind,
             )));
@@ -232,7 +381,7 @@ impl Leaf {
         let decoded = Arc::new(codec::decode(
             &bytes,
             DecodePage {
-                rows: self.zero.rows.len(),
+                rows: self.zero.row_count,
                 max_def: meta.max_def,
                 max_rep: meta.max_rep,
                 kind: meta.kind,
@@ -279,7 +428,7 @@ impl Leaf {
             &bytes,
             meta.raw_size,
             meta.distinct_paths,
-            self.zero.rows.len(),
+            self.zero.row_count,
             id,
         )?);
         if let Some(cache) = cache {
@@ -294,8 +443,8 @@ impl Leaf {
     }
 }
 
-/// One sorted, immutable run. Page Zero is read on open, while column pages
-/// are read and validated on first use and cached as typed columns.
+/// One sorted, immutable run. ASTRSC03 opens only the Page Zero meta headers.
+/// Key/sequence blocks and column pages are read and cached on demand.
 pub struct Table {
     file: Arc<TableFile>,
     leaves: Vec<Leaf>,
@@ -309,11 +458,14 @@ impl Table {
         let bytes = file.metadata()?.len();
         let mut header = [0; HEADER as usize];
         file.read_exact_at(&mut header, 0)?;
-        let legacy = &header[..8] == LEGACY_MAGIC;
-        if (!legacy && &header[..8] != MAGIC)
-            || u64::from_le_bytes(header[8..].try_into().unwrap()) != bytes
-        {
-            return Err(corrupt("AMAX header or file length"));
+        let version = match &header[..8] {
+            b"ASTRSC01" => Version::V1,
+            b"ASTRSC02" => Version::V2,
+            MAGIC => Version::V3,
+            _ => return Err(corrupt("AMAX file magic")),
+        };
+        if u64::from_le_bytes(header[8..].try_into().unwrap()) != bytes {
+            return Err(corrupt("AMAX file length"));
         }
         let file = Arc::new(TableFile {
             file,
@@ -323,23 +475,14 @@ impl Table {
         let mut first_pos = 0;
         let mut leaves: Vec<Leaf> = Vec::new();
         while offset < bytes {
-            let mut len = [0; 4];
-            file.file.read_exact_at(&mut len, offset)?;
-            let len = u32::from_le_bytes(len) as usize;
-            let start = offset + 4;
-            if !(4..=MAX_PAGE_ZERO).contains(&len) || len as u64 > bytes - start {
-                return Err(corrupt("AMAX Page Zero length"));
-            }
-            let mut page = vec![0; len];
-            file.file.read_exact_at(&mut page, start)?;
-            let (zero, next) = decode_zero(&page, start + len as u64, bytes, first_pos, legacy)?;
+            let (zero, next) = read_zero(&file.file, offset, bytes, first_pos, version)?;
             if leaves
                 .last()
                 .is_some_and(|prev| prev.zero.max_key() >= zero.min_key())
             {
                 return Err(corrupt("unordered AMAX leaf keys"));
             }
-            first_pos += zero.rows.len() as u64;
+            first_pos += zero.row_count as u64;
             offset = next;
             let bytes_read = (0..zero.columns.len()).map(|_| AtomicU64::new(0)).collect();
             let shared_bytes_read = (0..zero.shared_bucket_count())
@@ -350,6 +493,7 @@ impl Table {
                 file: Arc::clone(&file),
                 bytes_read,
                 shared_bytes_read,
+                key_seq_bytes_read: AtomicU64::new(0),
             });
         }
         Ok(Self {
@@ -366,11 +510,47 @@ impl Table {
     pub fn leaves(&self) -> &[Leaf] {
         &self.leaves
     }
+
+    /// Find the candidate leaf by its key range, then look up the exact key.
+    pub fn lookup_key(&self, key: &[u8]) -> Result<Option<(usize, LookupHit)>> {
+        let index = self
+            .leaves
+            .partition_point(|leaf| leaf.zero.max_key() < key);
+        let Some(leaf) = self.leaves.get(index) else {
+            return Ok(None);
+        };
+        Ok(leaf.lookup_key(key)?.map(|hit| (index, hit)))
+    }
+
+    pub fn get_document(&self, key: &[u8]) -> Result<Option<JsonValue>> {
+        let Some((index, hit)) = self.lookup_key(key)?.filter(|(_, hit)| hit.live) else {
+            return Ok(None);
+        };
+        Ok(self.leaves[index].assemble(&[hit.ordinal])?.pop().unwrap())
+    }
     pub fn bitmap(&self) -> &MutableBitmap {
         &self.bitmap
     }
     pub fn file_bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Approximate resident table metadata, excluding decoded blocks and
+    /// filesystem caching, allocator overhead and unused B-tree node storage.
+    pub fn metadata_bytes_estimate(&self) -> usize {
+        size_of::<Self>()
+            + size_of::<TableFile>()
+            + self.leaves.capacity() * size_of::<Leaf>()
+            + self.bitmap.len.div_ceil(64) * size_of::<AtomicU64>()
+            + self
+                .leaves
+                .iter()
+                .map(|leaf| {
+                    leaf.zero.heap_bytes_estimate()
+                        + (leaf.bytes_read.capacity() + leaf.shared_bytes_read.capacity())
+                            * size_of::<AtomicU64>()
+                })
+                .sum::<usize>()
     }
     pub fn clear_cache(&self) {
         if let Some(cache) = &self.file.cache.shared {
@@ -386,8 +566,7 @@ pub struct TableWriter {
     last_key: Option<Vec<u8>>,
     rows: u64,
     bytes: u64,
-    limit: usize,
-    policy: PathPolicy,
+    options: TableOptions,
     failed: bool,
 }
 
@@ -401,6 +580,22 @@ impl TableWriter {
         max_dynamic_paths: usize,
         policy: PathPolicy,
     ) -> Result<Self> {
+        Self::create_with_options(
+            path,
+            TableOptions {
+                max_dynamic_paths,
+                path_policy: policy,
+                ..TableOptions::default()
+            },
+        )
+    }
+
+    pub fn create_with_options(path: impl AsRef<Path>, options: TableOptions) -> Result<Self> {
+        if !(1..=MAX_LEAF_ROWS_LIMIT).contains(&options.max_leaf_rows) {
+            return Err(Error::InvalidConfig(
+                "AMAX max_leaf_rows must be in 1..=65535",
+            ));
+        }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = path.as_ref();
         let parent = parent(path);
@@ -423,8 +618,7 @@ impl TableWriter {
             last_key: None,
             rows: 0,
             bytes: HEADER,
-            limit: max_dynamic_paths,
-            policy,
+            options,
             failed: false,
         };
         writer.file().write_all(MAGIC)?;
@@ -433,7 +627,7 @@ impl TableWriter {
     }
 
     pub(crate) fn policy(&self) -> PathPolicy {
-        self.policy
+        self.options.path_policy
     }
 
     fn file(&mut self) -> &mut BufWriter<File> {
@@ -452,7 +646,7 @@ impl TableWriter {
     }
 
     fn append_documents(&mut self, documents: &[Document]) -> Result<()> {
-        for docs in documents.chunks(MAX_LEAF_ROWS) {
+        for docs in documents.chunks(self.options.max_leaf_rows) {
             let rows = docs
                 .iter()
                 .map(|doc| RowMeta {
@@ -461,14 +655,21 @@ impl TableWriter {
                     live: doc.value.is_some(),
                 })
                 .collect::<Vec<_>>();
-            self.append_columns(&rows, Shredded::from_docs(docs, self.limit, self.policy)?)?;
+            self.append_columns(
+                &rows,
+                Shredded::from_docs(
+                    docs,
+                    self.options.max_dynamic_paths,
+                    self.options.path_policy,
+                )?,
+            )?;
         }
         Ok(())
     }
 
     pub(crate) fn append_columns(&mut self, rows: &[RowMeta], shredded: Shredded) -> Result<()> {
         if rows.is_empty()
-            || rows.len() > MAX_LEAF_ROWS
+            || rows.len() > self.options.max_leaf_rows
             || self
                 .last_key
                 .as_ref()
@@ -482,28 +683,18 @@ impl TableWriter {
         let mut zero = Vec::new();
         zero.extend_from_slice(&self.rows.to_le_bytes());
         put_u32(&mut zero, rows.len())?;
+        let live_rows = rows.iter().filter(|row| row.live).count();
+        put_u32(&mut zero, live_rows)?;
         put_bytes(&mut zero, &rows[0].key);
         put_bytes(&mut zero, &rows[rows.len() - 1].key);
-        // Prefix coding reduces Page Zero PK bytes without reading any column.
-        let mut previous: &[u8] = &[];
-        for row in rows {
-            let shared = previous
-                .iter()
-                .zip(&row.key)
-                .take_while(|(a, b)| a == b)
-                .count();
-            super::wire::put_var(&mut zero, shared as u64);
-            put_bytes(&mut zero, &row.key[shared..]);
-            zero.extend_from_slice(&row.seq.to_le_bytes());
-            previous = &row.key;
-        }
-        for chunk in rows.chunks(8) {
-            zero.push(
-                chunk
+        if live_rows != rows.len() {
+            for chunk in rows.chunks(64) {
+                let bits = chunk
                     .iter()
                     .enumerate()
-                    .fold(0, |bits, (i, row)| bits | (u8::from(row.live) << i)),
-            );
+                    .fold(0, |bits, (i, row)| bits | (u64::from(row.live) << i));
+                zero.extend_from_slice(&bits.to_le_bytes());
+            }
         }
         put_u32(&mut zero, shredded.columns.len())?;
         for col in &shredded.schema.columns {
@@ -570,17 +761,31 @@ impl TableWriter {
                 zero.extend_from_slice(&[0; 12]);
             }
         }
-        zero.extend_from_slice(&crc32fast::hash(&zero).to_le_bytes());
-        if zero.len() > MAX_PAGE_ZERO {
+        let key_raw = KeySeqBlock::encode(rows)?;
+        if key_raw.len() > MAX_PAGE_ZERO {
             return Err(Error::RecordTooLarge(MAX_PAGE_ZERO));
         }
+        let key_wire = frame(&key_raw);
+        // KeySeqBlock is the first block after the meta header. Column and
+        // bucket offsets remain relative to the start of column data.
+        zero.extend_from_slice(&0u64.to_le_bytes());
+        put_u32(&mut zero, key_wire.len())?;
+        put_u32(&mut zero, key_raw.len())?;
+        let zero_raw_size = zero.len();
+        if zero_raw_size > MAX_PAGE_ZERO {
+            return Err(Error::RecordTooLarge(MAX_PAGE_ZERO));
+        }
+        let zero = frame(&zero);
         self.file().write_all(&(zero.len() as u32).to_le_bytes())?;
+        self.file()
+            .write_all(&(zero_raw_size as u32).to_le_bytes())?;
         self.file().write_all(&zero)?;
+        self.file().write_all(&key_wire)?;
         for bytes in pages {
             self.file().write_all(&bytes)?;
         }
         self.rows += rows.len() as u64;
-        self.bytes += 4 + zero.len() as u64 + offset;
+        self.bytes += 8 + zero.len() as u64 + key_wire.len() as u64 + offset;
         self.last_key = rows.last().map(|r| r.key.clone());
         Ok(())
     }
@@ -616,52 +821,111 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+fn read_zero(
+    file: &File,
+    offset: u64,
+    end: u64,
+    pos: u64,
+    version: Version,
+) -> Result<(PageZero, u64)> {
+    let prefix_len = if version == Version::V3 { 8 } else { 4 };
+    if end - offset < prefix_len as u64 {
+        return Err(corrupt("truncated AMAX Page Zero length"));
+    }
+    let mut prefix = [0; 8];
+    file.read_exact_at(&mut prefix[..prefix_len], offset)?;
+    let start = offset + prefix_len as u64;
+    let mut sizes = Input(&prefix[..prefix_len]);
+    let wire_size = sizes.u32()?;
+    let max_wire = MAX_PAGE_ZERO
+        + if version == Version::V3 {
+            FRAME_OVERHEAD
+        } else {
+            0
+        };
+    if !(4..=max_wire).contains(&wire_size) || wire_size as u64 > end - start {
+        return Err(corrupt("AMAX Page Zero length"));
+    }
+    let mut wire = vec![0; wire_size];
+    file.read_exact_at(&mut wire, start)?;
+    let data = start + wire_size as u64;
+    let header_bytes = prefix_len + wire_size;
+    if version == Version::V3 {
+        let raw_size = sizes.u32()?;
+        if raw_size > MAX_PAGE_ZERO {
+            return Err(corrupt("AMAX meta header raw size"));
+        }
+        let raw = unframe(&wire, raw_size)?;
+        decode_zero(&raw, data, end, pos, version, header_bytes)
+    } else {
+        decode_zero(check_crc(&wire)?, data, end, pos, version, header_bytes)
+    }
+}
+
 fn decode_zero(
-    page: &[u8],
+    body: &[u8],
     data: u64,
     end: u64,
     pos: u64,
-    legacy: bool,
+    version: Version,
+    header_bytes: usize,
 ) -> Result<(PageZero, u64)> {
-    let (body, crc) = page
-        .split_last_chunk::<4>()
-        .ok_or_else(|| corrupt("short AMAX Page Zero"))?;
-    if crc32fast::hash(body).to_le_bytes() != *crc {
-        return Err(corrupt("AMAX Page Zero CRC"));
-    }
+    let legacy = version == Version::V1;
+    let (body, key_block, data) = if version == Version::V3 {
+        let (body, directory) = body
+            .split_last_chunk::<16>()
+            .ok_or_else(|| corrupt("missing AMAX key block directory"))?;
+        let mut directory = Input(directory);
+        let relative = directory.u64()?;
+        let wire_size = directory.u32()?;
+        let raw_size = directory.u32()?;
+        if relative != 0
+            || !(FRAME_OVERHEAD..=MAX_PAGE_ZERO + FRAME_OVERHEAD).contains(&wire_size)
+            || !(1..=MAX_PAGE_ZERO).contains(&raw_size)
+            || wire_size as u64 > end - data
+        {
+            return Err(corrupt("AMAX key block metadata"));
+        }
+        let block = KeySeqMeta {
+            offset: data,
+            wire_size,
+            raw_size,
+        };
+        (body, Some(block), data + wire_size as u64)
+    } else {
+        (body, None, data)
+    };
     let mut input = Input(body);
     let first_pos = input.u64()?;
     let count = input.u32()?;
-    if !(1..=MAX_LEAF_ROWS).contains(&count) || first_pos != pos {
+    let max_rows = if version == Version::V3 {
+        MAX_LEAF_ROWS_LIMIT
+    } else {
+        DEFAULT_MAX_LEAF_ROWS
+    };
+    if !(1..=max_rows).contains(&count) || first_pos != pos {
         return Err(corrupt("AMAX leaf ordinals"));
     }
+    let declared_live = if version == Version::V3 {
+        Some(input.u32()?)
+    } else {
+        None
+    };
     let min = input.bytes()?;
     let max = input.bytes()?;
-    let mut rows: Vec<RowMeta> = Vec::with_capacity(count);
-    for _ in 0..count {
-        let shared = input.len()?;
-        let previous = rows.last().map_or(&[][..], |row| row.key.as_slice());
-        let mut key = previous
-            .get(..shared)
-            .ok_or_else(|| corrupt("AMAX key prefix"))?
-            .to_vec();
-        key.extend_from_slice(input.bytes()?);
-        if !rows.is_empty() && previous >= key.as_slice() {
-            return Err(corrupt("unordered AMAX keys"));
-        }
-        rows.push(RowMeta {
-            key,
-            seq: input.u64()?,
-            live: false,
-        });
-    }
-    if rows[0].key != min || rows[count - 1].key != max {
+    if (count == 1 && min != max) || (count > 1 && min >= max) {
         return Err(corrupt("AMAX key range"));
     }
-    let bits = input.take(count.div_ceil(8))?;
-    for (i, row) in rows.iter_mut().enumerate() {
-        row.live = bits[i / 8] & (1 << (i % 8)) != 0;
-    }
+    let (keys, live_rows, live_bits) = if let Some(block) = key_block {
+        let live_rows = declared_live.unwrap();
+        (
+            Keys::Block(block),
+            live_rows,
+            read_live_bits(&mut input, count, live_rows)?,
+        )
+    } else {
+        read_inline_keys(&mut input, count, min, max)?
+    };
     let mut schema = SchemaTree::default();
     let columns = input.u32()?;
     const DIRECTORY_ENTRY: usize = 40;
@@ -779,17 +1043,90 @@ fn decode_zero(
         }
     }
     input.finish()?;
+    let wire_size = header_bytes
+        + match &keys {
+            Keys::Inline(_) => 0,
+            Keys::Block(meta) => meta.wire_size,
+        };
     Ok((
         PageZero {
             first_pos,
-            live_rows: rows.iter().filter(|row| row.live).count(),
-            rows,
+            row_count: count,
+            live_rows,
+            min_key: min.to_vec(),
+            max_key: max.to_vec(),
+            live_bits,
+            keys,
             schema,
             columns: directory,
-            wire_size: page.len() + 4,
+            wire_size,
             shared_buckets,
             overflow_index,
         },
         next,
     ))
+}
+
+fn read_live_bits(input: &mut Input<'_>, count: usize, live_rows: usize) -> Result<Vec<u64>> {
+    if live_rows > count {
+        return Err(corrupt("AMAX live row count"));
+    }
+    if live_rows == count {
+        return Ok(Vec::new());
+    }
+    let words: Vec<_> = (0..count.div_ceil(64))
+        .map(|_| input.u64())
+        .collect::<Result<_>>()?;
+    let tail = count % 64;
+    if (tail != 0 && words.last().unwrap() >> tail != 0)
+        || words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum::<usize>()
+            != live_rows
+    {
+        return Err(corrupt("AMAX live bit mask"));
+    }
+    Ok(words)
+}
+
+fn read_inline_keys(
+    input: &mut Input<'_>,
+    count: usize,
+    min: &[u8],
+    max: &[u8],
+) -> Result<(Keys, usize, Vec<u64>)> {
+    let mut rows: Vec<RowMeta> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let shared = input.len()?;
+        let previous = rows.last().map_or(&[][..], |row| row.key.as_slice());
+        let mut key = previous
+            .get(..shared)
+            .ok_or_else(|| corrupt("AMAX key prefix"))?
+            .to_vec();
+        key.extend_from_slice(input.bytes()?);
+        if !rows.is_empty() && previous >= key.as_slice() {
+            return Err(corrupt("unordered AMAX keys"));
+        }
+        rows.push(RowMeta {
+            key,
+            seq: input.u64()?,
+            live: false,
+        });
+    }
+    if rows[0].key != min || rows[count - 1].key != max {
+        return Err(corrupt("AMAX key range"));
+    }
+    let bits = input.take(count.div_ceil(8))?;
+    let mut live_rows = 0;
+    let mut live_bits = vec![0; count.div_ceil(64)];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.live = bits[i / 8] & (1 << (i % 8)) != 0;
+        live_rows += usize::from(row.live);
+        live_bits[i / 64] |= u64::from(row.live) << (i % 64);
+    }
+    if live_rows == count {
+        live_bits = Vec::new();
+    }
+    Ok((Keys::Inline(rows), live_rows, live_bits))
 }
