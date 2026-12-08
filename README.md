@@ -120,10 +120,33 @@ We implemented Chen Luo's complete Chapter 6 memory management architecture dire
 
 ---
 
+### Stage 4 — Hybrid FST + 2-Bit Inline / FOR-Delta / Roaring Inverted Index (`crates/lsm-engine/src/inverted`, `crates/lsm-jsonbench`)
+👉 Full 6-way ablation, 3 publication figures (`fig19`–`fig21`), and `EXPLAIN ANALYZE` plans: **[docs/stage4-inverted-deep-dive-report.md](docs/stage4-inverted-deep-dive-report.md)**
+
+Adding only lean pure-Rust `fst` and `roaring` to `lsm-engine` (still zero Arrow/DataFusion dependencies), we integrated a **3-tier hybrid inverted index** as CRC32-verified `.inv` sidecars built during LSM flush & compaction, filtered live via **`AND NOT MutableBitmap`** (zero stale results across 50k updates/deletes), and pushed down into DataFusion SQL (`has_token`, `AND`, `OR`, `time_us`):
+
+- **2-Bit Tagged `u64` 3-Tier Posting Encoding**: `0b00` (inline single `doc_id` in 62 bits, **0 B `.pst` I/O**), `0b01` (inline pair `31+31` bits, **0 B `.pst` I/O**), `0b10` (custom 128-doc block-seekable **FOR-Delta + Bitpacking** for `3 <= df <= 2048`), `0b11` (**Roaring Bitmap** for `df > 2048`).
+- **6-Way Codec & FST Layout Ablation on Real Bluesky 1M (`141,099` unique terms, `1,190,782` postings across 84 SSTables)**:
+  - **`86.2%`** of all local SSTable terms (`375,671 / 435,956`) fit in the 62-bit inline tiers (**0 `.pst` disk reads**), cutting `.pst` size by **-77%** (`12.82 -> 2.95 MB`). Adding FOR-Delta on the medium tier (`60.6%` of postings) saves another **-30.7%** (`2.88 -> 1.99 MB`).
+  - **FST Suffix-Minimization Trade-Off Proven**: Non-monotonic inline `doc_id`s inflate `DirectFst` by **+35.9%** (`3.26 -> 4.43 MB`), whereas **`BlockFst + Hybrid3Tier`** shrinks total `.inv` size to **`5.77 MB` (`2.91×` smaller than Pure Roaring's `16.83 MB`)** with only **`42.3 KB` resident FST RAM (`104×` less RAM than `DirectFst`)**! Meanwhile `DirectFst + Hybrid3Tier` delivers **`90 ns`** warm inline lookups (**`4.6×` faster than Pure Roaring**).
+- **End-to-End Full-Text SQL Showdown vs. DuckDB 2.0.1 (Single-Threaded, 943,687 Live Rows, 100% Exact Match)**:
+
+| Query | Description | `DirectFst` Hybrid | `BlockFst` Hybrid | `PAX` (No `.inv`) | `DuckDB 2.0.1` | Speedup vs. DuckDB |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`FTQ1`** | Rare token `00056` (`df=2`, **`0 B` `.pst`**) | **`0.145 ms`** | `0.187 ms` | `393.2 ms` | `525.2 ms` | **`2,807× – 3,624×`** |
+| **`FTQ2`** | Medium token `000` (FOR-Delta, 164 rows) | **`0.545 ms`** | `0.599 ms` | `387.3 ms` | `522.9 ms` | **`873× – 959×`** |
+| **`FTQ3`** | Dense token `edit` (Roaring count, **`0 B` json**) | **`0.437 ms`** | `0.599 ms` | `380.6 ms` | `520.7 ms` | **`869× – 1,192×`** |
+| **`FTQ4`** | Hybrid `AND` (Roaring & FOR-Delta, 134 rows) | **`0.598 ms`** | `0.763 ms` | `422.9 ms` | `605.4 ms` | **`793× – 1,012×`** |
+| **`FTQ5`** | `OR` + Recent 30s (`47/84` SSTs pruned, 209 rows) | **`0.885 ms`** | `0.978 ms` | `91.0 ms` | `220.5 ms` | **`226× – 249×`** |
+
+![Stage 4: Hybrid 3-Tier Inverted Index Codec Ablation](docs/figures/fig19_inverted_codec_ablation.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (39 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner & pool)
+# Run full workspace tests (44 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted)
 cargo test --workspace
 
 # Strict lint check
@@ -147,12 +170,17 @@ python3 -B scripts/report_jsonbench_htap.py bench-data/jsonbench-run
 # Run Stage 3 benchmark suite (Ch. 6 multi-LSM memory pool + white-box Memory Tuner)
 cargo run --release -p lsm-ch6-bench
 
-# Regenerate all 18 publication figures (300 DPI)
+# Run Stage 4 hybrid inverted index ablation & full-text SQL showdown
+target/release/lsm-jsonbench run-inverted bench-data/jsonbench-run
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_inverted.py bench-data/jsonbench-run
+
+# Regenerate all 21 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
 uv run --with matplotlib --with numpy scripts/plot_htap_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage3_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage4_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -166,6 +194,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 2.5 (Bluesky 1M Row LSM vs. DuckDB 2.0)**: [SPEC-JSONBENCH.md](SPEC-JSONBENCH.md) · [Deep-Dive Report (CN)](docs/jsonbench-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-raw-report.md)
 - **Stage 2.6 (Bluesky 1M HTAP PAX Columnar Revenge)**: [SPEC-HTAP-REVENGE.md](SPEC-HTAP-REVENGE.md) · [Deep-Dive Report (CN)](docs/jsonbench-htap-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-htap-raw-report.md) · [Three-Way Comparison CSV](docs/jsonbench-htap-comparison.csv)
 - **Stage 3 (Ch. 6 Adaptive Multi-LSM Memory Management)**: [SPEC-STAGE3.md](SPEC-STAGE3.md) · [Deep-Dive Report (CN)](docs/stage3-deep-dive-report.md) · [Raw Report](docs/stage3-ch6-raw-report.md)
+- **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 
 ## Roadmap
 
@@ -174,4 +203,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 2.5**: Concurrency lock fixes (`scan_filtered` snapshot release + 256-way striped `Dataset` locks) & real-world **ClickHouse JSONBench (Bluesky 1M)** head-to-head vs. **DuckDB 2.0.1**
 - [x] **Stage 2.6**: **HTAP Columnar PAX LSM** — PAX stripes, filter-ordered sub-pages (Lethe key-weaving), merge-free `MutableBitmap` columnar scan (Doris MoW), streaming RFC 8259 JSON path extractor, authoritative single-WAL + 1k Group Commit
 - [x] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool (`Static`/`MaxMemory`/`MinLsn`/`Optimal`), shared resizable `BlockCache` + Simulated `GhostCache`, and white-box online `MemoryTuner`
-- [ ] **Stage 4**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & Arrow Dictionary zero-copy pushdown
+- [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
+- [ ] **Stage 5**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & Arrow Dictionary zero-copy pushdown
