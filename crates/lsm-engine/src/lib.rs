@@ -19,6 +19,7 @@ mod manifest;
 mod memory_pool;
 mod memtable;
 mod metrics;
+pub mod schemaless;
 mod sstable;
 mod tuner;
 mod wal;

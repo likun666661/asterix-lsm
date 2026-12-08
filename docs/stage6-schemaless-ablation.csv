@@ -1,0 +1,11 @@
+experiment,method,max_dynamic_paths,rows,fields_per_doc,projected_key,cache,wall_ms,engine_page_bytes_read,page_zero_bytes,file_bytes,overflow_rows,build_ms,input_bytes,bitmap_invalidations,input_runs,verified_rows,result_sum
+compaction,columnar,512,943687,,,cold,2236.413958,189581227,,195850843,,,233062369,12503,17,943687,
+compaction,reassemble_reshred,512,943687,,,cold,3311.219125,188752600,,193903481,,,233062369,12503,17,943687,
+schema_explosion,project_variant,256,50000,2000,first_key,cold,1.272416,8816,5380986,1355999968,50000,14535.787416,,,,50000,6374952
+schema_explosion,project_variant,256,50000,2000,first_key,warm,0.092333,0,5380986,1355999968,50000,14535.787416,,,,50000,6374952
+schema_explosion,project_variant,256,50000,2000,last_key,cold,5261.582708,1347994740,5380986,1355999968,50000,14535.787416,,,,50000,6375448
+schema_explosion,project_variant,256,50000,2000,last_key,warm,5177.862042,1345837545,5380986,1355999968,50000,14535.787416,,,,50000,6375448
+schema_explosion,project_variant,4096,50000,2000,first_key,cold,0.971542,8816,31939770,52509791,0,8830.803709,,,,50000,6374952
+schema_explosion,project_variant,4096,50000,2000,first_key,warm,0.080333,0,31939770,52509791,0,8830.803709,,,,50000,6374952
+schema_explosion,project_variant,4096,50000,2000,last_key,cold,0.937083,8229,31939770,52509791,0,8830.803709,,,,50000,6375448
+schema_explosion,project_variant,4096,50000,2000,last_key,warm,0.086250,0,31939770,52509791,0,8830.803709,,,,50000,6375448

@@ -334,7 +334,7 @@ impl BlueskyDataset {
         self.primary.scan(b"", END)
     }
 
-    pub(crate) fn columnar_scan(&self, options: ColumnarScanOptions<'_>) -> Result<ColumnarScan> {
+    pub fn columnar_scan(&self, options: ColumnarScanOptions<'_>) -> Result<ColumnarScan> {
         self.check()?;
         self.primary.scan_columnar(options)
     }

@@ -1,0 +1,12 @@
+[package]
+name = "lsm-schemaless-bench"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.95"
+
+[dependencies]
+csv = "1"
+lsm-engine = { path = "../lsm-engine" }
+lsm-jsonbench = { path = "../lsm-jsonbench" }
+serde = "1"
+serde_json = "1"

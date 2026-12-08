@@ -46,6 +46,7 @@ pub enum ReadOrigin {
 pub(crate) enum CachedBlock {
     Row(Arc<DataBlock>),
     Column(Arc<Vec<u8>>),
+    Schemaless(Arc<crate::schemaless::Column>),
 }
 
 impl CachedBlock {
@@ -53,6 +54,7 @@ impl CachedBlock {
         match self {
             Self::Row(block) => block.memory_size(),
             Self::Column(bytes) => bytes.capacity() + size_of::<Vec<u8>>(),
+            Self::Schemaless(column) => column.memory_size(),
         }
     }
 }
