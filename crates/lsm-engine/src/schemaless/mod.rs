@@ -14,10 +14,12 @@ mod json;
 pub(crate) mod key_seq;
 mod merge;
 mod overflow;
+mod parallel;
 mod reconcile;
 mod schema;
 pub(crate) mod shared;
 mod shred;
+mod snapshot;
 mod typed;
 mod wire;
 
@@ -40,6 +42,14 @@ pub use schema::{
 };
 pub use shared::SHARED_BUCKETS;
 pub use shred::{Cell, Column, Document};
+pub use snapshot::{ComponentSnapshot, LiveComponentStack};
 
 #[cfg(test)]
 mod tests;
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Table>();
+    assert_send_sync::<Leaf>();
+    assert_send_sync::<ComponentStack<'static>>();
+};

@@ -10,3 +10,4 @@ lsm-engine = { path = "../lsm-engine" }
 lsm-jsonbench = { path = "../lsm-jsonbench" }
 serde = "1"
 serde_json = "1"
+tantivy = "0.27.0"

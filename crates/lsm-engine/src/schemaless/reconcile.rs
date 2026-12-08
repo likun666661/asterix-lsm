@@ -213,6 +213,16 @@ impl<'a> ComponentStack<'a> {
         }
     }
 
+    /// Count live winning versions without reading document columns.
+    pub fn live_row_count(&self) -> Result<usize> {
+        let masks = self.snapshot_bitmaps();
+        let mut count = 0;
+        self.merge_keys(&masks, None, None, |_, winner| {
+            count += usize::from(winner.live);
+        })?;
+        Ok(count)
+    }
+
     /// Assemble winners in primary-key order, retaining versioned tombstones
     /// so the result can be written as a run and merged with older runs.
     pub fn assemble_all(&self) -> Result<Vec<Document>> {

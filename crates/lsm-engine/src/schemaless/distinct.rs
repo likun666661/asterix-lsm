@@ -43,6 +43,18 @@ impl ExactStringSet {
         true
     }
 
+    /// Union a partial set without rehashing the strings it contains.
+    pub fn union_with(&mut self, other: &Self) {
+        for (&hash, &head) in &other.heads {
+            let mut next = Some(head);
+            while let Some(index) = next {
+                let (range, previous) = &other.entries[index];
+                self.insert_hashed(&other.arena[range.clone()], hash);
+                next = *previous;
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -66,5 +78,11 @@ mod tests {
         assert!(!seen.insert_hashed(b"a", 0));
         assert!(!seen.insert_hashed(b"a\0", 0));
         assert_eq!(seen.len(), 3);
+        let mut partial = ExactStringSet::default();
+        assert!(partial.insert_hashed(b"a", 0));
+        assert!(partial.insert_hashed(b"b", 0));
+        seen.union_with(&partial);
+        assert_eq!(seen.len(), 4);
+        assert!(!seen.insert_hashed(b"b", 0));
     }
 }

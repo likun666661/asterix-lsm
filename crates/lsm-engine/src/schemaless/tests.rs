@@ -2790,3 +2790,187 @@ fn pki_upserts_match_antimatter_and_persist_exact_secondary_postings() {
         assert_eq!(pki.contains(&fresh).unwrap(), with_pki);
     }
 }
+
+#[test]
+fn parallel_leaf_execution_matches_single_threaded_across_1_2_4_8_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs: Vec<_> = (0..177)
+        .map(|i| {
+            let value = format!(r#"{{"n":{i},"items":["a","{}","a"]}}"#, i % 7);
+            document(i, i.into(), (i % 9 != 0).then_some(value.as_str()))
+        })
+        .collect();
+    let options = TableOptions {
+        max_leaf_rows: 11,
+        ..TableOptions::default()
+    };
+    let path = dir.path().join("serial");
+    let mut serial = TableWriter::create_with_options(&path, options.clone()).unwrap();
+    serial.append(&docs).unwrap();
+    serial.finish().unwrap();
+    let expected_bytes = std::fs::read(&path).unwrap();
+    let table = Table::open(path, None).unwrap();
+    let path = [field("items"), PathStep::Each];
+    let kernel = |leaf: &Leaf| {
+        let mut groups = std::collections::BTreeMap::new();
+        leaf.aggregate_str_counts(&path, true, None, &mut |value, count| {
+            *groups.entry(value.map(str::to_owned)).or_insert(0) += count;
+        })?;
+        Ok(groups)
+    };
+    let expected: Vec<_> = table
+        .leaves()
+        .iter()
+        .map(kernel)
+        .collect::<crate::Result<_>>()
+        .unwrap();
+    for threads in [0, 1, 2, 4, 8] {
+        let path = dir.path().join(format!("parallel-{threads}"));
+        let mut parallel = TableWriter::create_with_options(&path, options.clone()).unwrap();
+        parallel.append_parallel(&docs, threads).unwrap();
+        parallel.finish().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), expected_bytes);
+        assert_eq!(table.par_for_each_leaf(threads, kernel).unwrap(), expected);
+    }
+
+    let calling_thread = std::thread::current().id();
+    let inline = |_: &Leaf| {
+        assert_eq!(std::thread::current().id(), calling_thread);
+        Ok(())
+    };
+    table.par_for_each_leaf(1, inline).unwrap();
+    for len in [0, 1] {
+        let path = dir.path().join(format!("small-{len}"));
+        write(&path, &docs[..len], 10);
+        let small = Table::open(path, None).unwrap();
+        assert_eq!(small.par_for_each_leaf(8, inline).unwrap().len(), len);
+    }
+    assert!(
+        table
+            .par_for_each_leaf::<()>(8, |_| Err(crate::Error::Closed))
+            .is_err()
+    );
+}
+
+#[test]
+fn concurrent_readers_and_live_writer_preserve_exact_semantics_with_zero_cache_leak() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base");
+    let original = r#"{"tag":"base","s":"ref","n":4}"#;
+    let updated = r#"{"tag":"updated","s":{"uri":"ref"},"n":9}"#;
+    let inserted = r#"{"tag":"fresh","s":"ref","n":1}"#;
+    let docs: Vec<_> = (0..32).map(|i| document(i, 0, Some(original))).collect();
+    write(&path, &docs, 32);
+    let cache = Arc::new(BlockCache::new(1 << 20, 16));
+    let base = Arc::new(Table::open(&path, Some(Arc::clone(&cache))).unwrap());
+    let live = LiveComponentStack::new(Arc::new(ComponentSnapshot {
+        generation: 0,
+        mem: None,
+        tables: vec![Arc::clone(&base)],
+    }));
+    let held = live.snapshot();
+    let committed = Barrier::new(5);
+    let flushed = Barrier::new(5);
+    let pending = vec![
+        document(10, 1, Some(updated)),
+        document(11, 1, None),
+        document(32, 1, Some(inserted)),
+    ];
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for gate in [&committed, &flushed] {
+                    gate.wait();
+                    for _ in 0..32 {
+                        let snapshot = live.snapshot();
+                        assert_eq!(snapshot.generation, 1);
+                        snapshot.with_stack(|stack| {
+                            let (groups, _) = stack
+                                .aggregate_str_counts(
+                                    &[field("tag")],
+                                    true,
+                                    ReconcileMode::LazyBatched,
+                                )
+                                .unwrap();
+                            assert_eq!(
+                                groups,
+                                [
+                                    (Some("base".to_string()), 30),
+                                    (Some("fresh".to_string()), 1),
+                                    (Some("updated".to_string()), 1),
+                                ]
+                                .into()
+                            );
+                            let (types, _) = stack
+                                .count_union_variants(
+                                    &[field("s")],
+                                    &[VariantTag::Object, VariantTag::Str],
+                                    ReconcileMode::LazyBatched,
+                                )
+                                .unwrap();
+                            assert_eq!(types, [1, 31]);
+                            assert_eq!(stack.live_row_count().unwrap(), 32);
+                            assert!(
+                                stack
+                                    .get_document(&10u32.to_be_bytes())
+                                    .unwrap()
+                                    .unwrap()
+                                    .semantic_eq(&json(updated))
+                            );
+                            assert!(stack.get_document(&11u32.to_be_bytes()).unwrap().is_none());
+                            assert!(
+                                stack
+                                    .get_document(&32u32.to_be_bytes())
+                                    .unwrap()
+                                    .unwrap()
+                                    .semantic_eq(&json(inserted))
+                            );
+                        });
+                    }
+                }
+            });
+        }
+        live.publish(Arc::new(ComponentSnapshot {
+            generation: 1,
+            mem: Some(Arc::new(MemComponent::from(pending.as_slice()))),
+            tables: vec![Arc::clone(&base)],
+        }));
+        committed.wait();
+        let path = dir.path().join("flush");
+        let mut writer = TableWriter::create_with_options(
+            &path,
+            TableOptions {
+                write_cache: Some(Arc::clone(&cache)),
+                scratch_threshold_bytes: 0,
+                ..TableOptions::default()
+            },
+        )
+        .unwrap();
+        writer.append(&pending).unwrap();
+        writer.finish().unwrap();
+        let run = Arc::new(Table::open(&path, Some(Arc::clone(&cache))).unwrap());
+        live.publish(Arc::new(ComponentSnapshot {
+            generation: 1,
+            mem: None,
+            tables: vec![Arc::clone(&base), run],
+        }));
+        flushed.wait();
+    });
+    held.with_stack(|stack| {
+        assert!(
+            stack
+                .get_document(&10u32.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .semantic_eq(&json(original))
+        );
+        assert!(stack.get_document(&32u32.to_be_bytes()).unwrap().is_none());
+    });
+    let (used, confiscated, capacity) = cache.budget_usage();
+    assert!(used <= capacity);
+    assert_eq!(confiscated, 0);
+    assert!(cache.peak_confiscated_bytes() > 0);
+}

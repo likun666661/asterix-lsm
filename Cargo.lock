@@ -2210,6 +2210,7 @@ dependencies = [
  "lsm-jsonbench",
  "serde",
  "serde_json",
+ "tantivy",
 ]
 
 [[package]]

@@ -988,6 +988,14 @@ pub struct TableWriter {
     failed: bool,
 }
 
+struct EncodedLeaf {
+    zero: Vec<u8>,
+    pages: Vec<StagedPage>,
+    typed_pages: usize,
+    wire_bytes: u64,
+    key_page: StagedPage,
+}
+
 struct StagedPage {
     pointer: usize,
     padding: usize,
@@ -1084,27 +1092,75 @@ impl TableWriter {
 
     fn append_documents(&mut self, documents: &[Document]) -> Result<()> {
         for docs in documents.chunks(self.options.max_leaf_rows) {
-            let rows = docs
-                .iter()
-                .map(|doc| RowMeta {
-                    key: doc.key.clone(),
-                    seq: doc.seq,
-                    live: doc.value.is_some(),
-                })
-                .collect::<Vec<_>>();
-            self.append_columns(
-                &rows,
-                Shredded::from_docs(
-                    docs,
-                    self.options.max_dynamic_paths,
-                    self.options.path_policy,
-                )?,
-            )?;
+            let (rows, shredded) = Self::shred(docs, &self.options)?;
+            self.append_columns(&rows, shredded)?;
         }
         Ok(())
     }
 
+    /// Shred and encode bounded groups of leaves in parallel, then write in
+    /// key order. Writers with a shared cache retain the sequential staging
+    /// path so each leaf can release its reservation before the next begins.
+    pub fn append_parallel(&mut self, documents: &[Document], threads: usize) -> Result<()> {
+        let leaf_rows = self.options.max_leaf_rows;
+        if threads <= 1 || documents.len() <= leaf_rows || self.options.write_cache.is_some() {
+            return self.append(documents);
+        }
+        if self.failed {
+            return Err(Error::InvalidConfig(
+                "cannot append after an AMAX writer error",
+            ));
+        }
+        let result = self.append_parallel_documents(documents, threads);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn append_parallel_documents(&mut self, documents: &[Document], threads: usize) -> Result<()> {
+        let leaf_rows = self.options.max_leaf_rows;
+        let batch_rows = leaf_rows.saturating_mul(threads);
+        for batch in documents.chunks(batch_rows) {
+            let chunks: Vec<_> = batch.chunks(leaf_rows).collect();
+            let options = &self.options;
+            let version = self.version;
+            let encoded = super::parallel::parallel_map(&chunks, threads, |docs| {
+                let (rows, shredded) = Self::shred(docs, options)?;
+                let leaf = Self::encode_leaf(&rows, shredded, options, version, None)?;
+                Ok((rows, leaf))
+            })?;
+            for (rows, leaf) in encoded {
+                self.check_rows(&rows)?;
+                self.write_leaf(&rows, leaf, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn shred(docs: &[Document], options: &TableOptions) -> Result<(Vec<RowMeta>, Shredded)> {
+        let rows = docs
+            .iter()
+            .map(|doc| RowMeta {
+                key: doc.key.clone(),
+                seq: doc.seq,
+                live: doc.value.is_some(),
+            })
+            .collect();
+        let shredded = Shredded::from_docs(docs, options.max_dynamic_paths, options.path_policy)?;
+        Ok((rows, shredded))
+    }
+
     pub(crate) fn append_columns(&mut self, rows: &[RowMeta], shredded: Shredded) -> Result<()> {
+        self.check_rows(rows)?;
+        let cache = self.options.write_cache.clone();
+        let mut lease = cache
+            .as_ref()
+            .map(|cache| cache.confiscate(0))
+            .transpose()?;
+        let leaf = Self::encode_leaf(rows, shredded, &self.options, self.version, lease.as_mut())?;
+        self.write_leaf(rows, leaf, lease.is_some())
+    }
+
+    fn check_rows(&self, rows: &[RowMeta]) -> Result<()> {
         if rows.is_empty()
             || rows.len() > self.options.max_leaf_rows
             || self
@@ -1117,18 +1173,22 @@ impl TableWriter {
                 "AMAX rows must be strictly sorted within and across leaves",
             ));
         }
-        let v5 = self.version == Version::V5;
-        let mut zero = if v5 {
+        Ok(())
+    }
+
+    fn encode_leaf(
+        rows: &[RowMeta],
+        shredded: Shredded,
+        options: &TableOptions,
+        version: Version,
+        mut lease: Option<&mut ConfiscatedLease<'_>>,
+    ) -> Result<EncodedLeaf> {
+        let mut zero = if version == Version::V5 {
             vec![0; PACKING_HEADER]
         } else {
             Vec::new()
         };
-        let cache = self.options.write_cache.clone();
-        let mut lease = cache
-            .as_ref()
-            .map(|cache| cache.confiscate(0))
-            .transpose()?;
-        zero.extend_from_slice(&self.rows.to_le_bytes());
+        zero.extend_from_slice(&0u64.to_le_bytes());
         put_u32(&mut zero, rows.len())?;
         let live_rows = rows.iter().filter(|row| row.live).count();
         put_u32(&mut zero, live_rows)?;
@@ -1161,18 +1221,18 @@ impl TableWriter {
             let (wire, raw, tag) = if column.values.is_empty() {
                 (0, 0, 255)
             } else {
-                let encoded = codec::encode(
-                    column,
-                    rows.len(),
-                    max_def,
-                    kind,
-                    self.options.level_encoding,
-                )?;
+                let encoded =
+                    codec::encode(column, rows.len(), max_def, kind, options.level_encoding)?;
                 let wire_size = encoded.bytes.len();
                 if wire_size > MAX_WIRE_PAGE {
                     return Err(Error::RecordTooLarge(MAX_WIRE_PAGE));
                 }
-                pages.push(self.stage_page(zero.len(), encoded.bytes, lease.as_mut())?);
+                pages.push(Self::stage_page(
+                    options,
+                    zero.len(),
+                    encoded.bytes,
+                    lease.as_deref_mut(),
+                )?);
                 (wire_size, encoded.raw_size, encoded.encoding as u8)
             };
             let mut min = [0xff; 8];
@@ -1211,7 +1271,12 @@ impl TableWriter {
                 put_u32(&mut zero, bucket.raw_size)?;
                 put_u32(&mut zero, bucket.distinct_paths)?;
                 offset += bucket.bytes.len() as u64;
-                pages.push(self.stage_page(pointer, bucket.bytes, lease.as_mut())?);
+                pages.push(Self::stage_page(
+                    options,
+                    pointer,
+                    bucket.bytes,
+                    lease.as_deref_mut(),
+                )?);
             } else {
                 zero.extend_from_slice(&[0; 12]);
             }
@@ -1229,7 +1294,28 @@ impl TableWriter {
         if zero_raw_size > MAX_PAGE_ZERO {
             return Err(Error::RecordTooLarge(MAX_PAGE_ZERO));
         }
-        let key_page = self.stage_page(key_pointer, key_wire, lease.as_mut())?;
+        let key_page = Self::stage_page(options, key_pointer, key_wire, lease)?;
+        Ok(EncodedLeaf {
+            zero,
+            pages,
+            typed_pages,
+            wire_bytes: offset,
+            key_page,
+        })
+    }
+
+    fn write_leaf(&mut self, rows: &[RowMeta], leaf: EncodedLeaf, flush: bool) -> Result<()> {
+        let EncodedLeaf {
+            mut zero,
+            mut pages,
+            typed_pages,
+            wire_bytes,
+            key_page,
+        } = leaf;
+        let v5 = self.version == Version::V5;
+        let position = if v5 { PACKING_HEADER } else { 0 };
+        zero[position..position + 8].copy_from_slice(&self.rows.to_le_bytes());
+        let zero_raw_size = zero.len();
         let (zero, payload_bytes, leading_key) = if v5 {
             // The fixed-length CRC frame makes absolute file alignment
             // independent of the directory offsets we are about to fill in.
@@ -1259,7 +1345,7 @@ impl TableWriter {
             (frame_uncompressed(&zero), payload_bytes, None)
         } else {
             // V3/V4 store keys first and use offsets relative to column data.
-            let payload_bytes = offset + key_page.bytes.len() as u64;
+            let payload_bytes = wire_bytes + key_page.bytes.len() as u64;
             (frame(&zero), payload_bytes, Some(key_page))
         };
         self.file().write_all(&(zero.len() as u32).to_le_bytes())?;
@@ -1279,10 +1365,9 @@ impl TableWriter {
             }
             self.file().write_all(&page.bytes)?;
         }
-        if lease.is_some() {
+        if flush {
             self.file().flush()?;
         }
-        drop(lease);
         self.rows += rows.len() as u64;
         self.bytes += 8 + zero.len() as u64 + payload_bytes;
         self.last_key = rows.last().map(|r| r.key.clone());
@@ -1290,15 +1375,15 @@ impl TableWriter {
     }
 
     fn stage_page(
-        &self,
+        options: &TableOptions,
         pointer: usize,
         bytes: Vec<u8>,
         lease: Option<&mut ConfiscatedLease<'_>>,
     ) -> Result<StagedPage> {
         if let Some(lease) = lease
-            && bytes.len() > self.options.scratch_threshold_bytes
+            && bytes.len() > options.scratch_threshold_bytes
         {
-            let page = match self.options.packing.physical_page_size {
+            let page = match options.packing.physical_page_size {
                 0 => 4096,
                 size => size,
             };

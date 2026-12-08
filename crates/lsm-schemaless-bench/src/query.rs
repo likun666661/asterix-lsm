@@ -98,7 +98,11 @@ pub(crate) struct LeafSkips {
     pub(crate) empty_selection: u64,
 }
 
-pub(crate) fn amax(table: &Table, query: usize, path: &[PathStep]) -> Result<(Answer, LeafSkips)> {
+pub(crate) fn amax(
+    table: &Table,
+    query: usize,
+    path: &[PathStep],
+) -> lsm_engine::Result<(Answer, LeafSkips)> {
     amax_leaves(table.leaves(), query, path)
 }
 
@@ -106,7 +110,47 @@ pub(crate) fn amax_leaves<'a>(
     leaves: impl IntoIterator<Item = &'a Leaf>,
     query: usize,
     path: &[PathStep],
-) -> Result<(Answer, LeafSkips)> {
+) -> lsm_engine::Result<(Answer, LeafSkips)> {
+    let (aggregate, distinct, skipped) = scan_leaves(leaves, query, path)?;
+    Ok((leaf_answer(aggregate, distinct, query), skipped))
+}
+
+pub(crate) fn amax_parallel(
+    table: &Table,
+    threads: usize,
+    query: usize,
+    path: &[PathStep],
+) -> lsm_engine::Result<Answer> {
+    if threads <= 1 || table.leaves().len() <= 1 {
+        return Ok(amax(table, query, path)?.0);
+    }
+    let partials = table.par_for_each_leaf(threads, |leaf| scan_leaves([leaf], query, path))?;
+    let mut result = Aggregate::default();
+    let mut distinct = ExactStringSet::default();
+    for (part, seen, _) in partials {
+        for (key, count) in part.groups {
+            result.add_group(&key, count);
+        }
+        result.null_group += part.null_group;
+        result.count += part.count;
+        distinct.union_with(&seen);
+    }
+    Ok(leaf_answer(result, distinct, query))
+}
+
+fn leaf_answer(aggregate: Aggregate, distinct: ExactStringSet, query: usize) -> Answer {
+    if query == 1 {
+        vec![vec![json!(distinct.len())]]
+    } else {
+        aggregate.answer(query)
+    }
+}
+
+fn scan_leaves<'a>(
+    leaves: impl IntoIterator<Item = &'a Leaf>,
+    query: usize,
+    path: &[PathStep],
+) -> lsm_engine::Result<(Aggregate, ExactStringSet, LeafSkips)> {
     let mut result = Aggregate::default();
     let mut distinct = ExactStringSet::default();
     let time = [PathStep::field("time_us")];
@@ -153,12 +197,7 @@ pub(crate) fn amax_leaves<'a>(
             _ => unreachable!(),
         }
     }
-    let answer = if query == 1 {
-        vec![vec![json!(distinct.len())]]
-    } else {
-        result.answer(query)
-    };
-    Ok((answer, skipped))
+    Ok((result, distinct, skipped))
 }
 
 pub(crate) fn stack(
