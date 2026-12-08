@@ -337,12 +337,154 @@ def fig30_mixed_htap_tradeoff() -> None:
     plt.close(fig)
 
 
+def fig31_membatch_htap_revenge() -> None:
+    before_rows = load_rows("stage5-concurrency-mixed-htap.csv")
+    after_rows = load_rows("stage5-membatch-mixed-htap.csv")
+
+    b_map = {(r["engine"], r["phase"]): r for r in before_rows}
+    a_map = {(r["engine"], r["phase"]): r for r in after_rows}
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(14.0, 5.1), gridspec_kw={"width_ratios": [1.0, 1.18]}
+    )
+
+    lsm_b = b_map[("asterix-lsm-BlockFst", "mixed-htap")]
+    lsm_a = a_map[("asterix-lsm-BlockFst", "mixed-htap")]
+    tant_a = a_map[("Tantivy-MultiSeg", "mixed-htap")]
+
+    # Panel (a): Mixed HTAP Throughput Revenge (log scale: Durable Write rows/s & Mixed Read QPS)
+    cats = ["Durable Streaming Write\n(rows/s, 1k/commit)", "Concurrent Mixed Read\n(QPS, 4 Readers + 1 Writer)"]
+    v_before = [float(lsm_b["write_rows_per_s"]), float(lsm_b["read_qps"])]
+    v_after = [float(lsm_a["write_rows_per_s"]), float(lsm_a["read_qps"])]
+    v_tant = [float(tant_a["write_rows_per_s"]), float(tant_a["read_qps"])]
+
+    x1 = np.arange(len(cats))
+    w1 = 0.25
+    bars_b = ax1.bar(x1 - w1, v_before, w1 * 0.92, color="#9ca3af", alpha=0.92, label="Stage 5.5 Before (Mutex + Unindexed 64M MemTable)")
+    bars_a = ax1.bar(x1, v_after, w1 * 0.92, color=C_BLOCK, alpha=0.95, label="Stage 5.6 After (Lock-Free Indexed Arc<MemBatch>)")
+    bars_t = ax1.bar(x1 + w1, v_tant, w1 * 0.92, color=C_TANT, alpha=0.93, label="Tantivy-MultiSeg (commit + reader.reload)")
+
+    for bars, col in [(bars_b, "#4b5563"), (bars_a, "#14532d"), (bars_t, "#92400e")]:
+        for rect in bars:
+            v = rect.get_height()
+            txt = f"{v/1000:.1f}k" if v >= 1000 else f"{v:.1f}"
+            ax1.text(rect.get_x() + rect.get_width() / 2, v * 1.18, txt, ha="center", va="bottom", fontsize=7.6, fontweight="bold", color=col)
+
+    ax1.annotate(
+        "5.92x write boost!\n148.1k vs 15.7k rows/s\n(9.43x faster than Tantivy!)",
+        xy=(0.0, 2.5e5),
+        xytext=(0.18, 1.5e6),
+        ha="center",
+        fontsize=7.0,
+        fontweight="bold",
+        color="#14532d",
+        bbox=dict(boxstyle="round,pad=0.22", fc="#dcfce7", ec="#4ade80", lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=C_BLOCK, lw=1.0),
+    )
+    ax1.annotate(
+        "10.29x mixed read QPS jump!\n512.6 vs 92.0 QPS\n(5.57x faster than Tantivy\nwith 10x more live BGL6 rows!)",
+        xy=(1.0, 950.0),
+        xytext=(1.02, 5.5e4),
+        ha="center",
+        fontsize=6.9,
+        fontweight="bold",
+        color="#123a5c",
+        bbox=dict(boxstyle="round,pad=0.22", fc="#eff6ff", ec="#60a5fa", lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=C_DIRECT, lw=1.0),
+    )
+
+    ax1.set_yscale("log")
+    ax1.set_ylim(20, 1.2e7)
+    ax1.set_xticks(x1)
+    ax1.set_xticklabels(cats, fontsize=8.0, fontweight="bold")
+    ax1.set_ylabel("Throughput (rows/s or QPS, log scale)")
+    ax1.set_title("(a) Mixed HTAP Throughput Revenge (10 s, 4R + 1W)")
+    ax1.legend(loc="lower left", fontsize=6.7)
+
+    # Panel (b): Mixed HTAP Tail Latency Collapse (ms, log scale: Write P50/P99, BGL3 P50/P99, BGL6 P50/P99)
+    l_cols = [
+        ("Write\nP50", "write_p50_ms"),
+        ("Write\nP99", "write_p99_ms"),
+        ("BGL3\nP50", "bgl3_p50_ms"),
+        ("BGL3\nP99", "bgl3_p99_ms"),
+        ("BGL6\nP50", "bgl6_p50_ms"),
+        ("BGL6\nP99", "bgl6_p99_ms"),
+    ]
+    x2 = np.arange(len(l_cols))
+    w2 = 0.25
+    lb = [float(lsm_b[c]) for _, c in l_cols]
+    la = [float(lsm_a[c]) for _, c in l_cols]
+    lt = [float(tant_a[c]) for _, c in l_cols]
+
+    bb = ax2.bar(x2 - w2, lb, w2 * 0.90, color="#9ca3af", alpha=0.92, label="Stage 5.5 Before")
+    ba = ax2.bar(x2, la, w2 * 0.90, color=C_BLOCK, alpha=0.95, label="Stage 5.6 After (Arc<MemBatch>)")
+    bt = ax2.bar(x2 + w2, lt, w2 * 0.90, color=C_TANT, alpha=0.93, label="Tantivy-MultiSeg")
+
+    for bars, col in [(bb, "#4b5563"), (ba, "#14532d"), (bt, "#92400e")]:
+        for rect in bars:
+            v = rect.get_height()
+            txt = f"{v:.1f}" if v < 100 else f"{v:.0f}"
+            ax2.text(
+                rect.get_x() + rect.get_width() / 2,
+                v * 1.15,
+                txt,
+                ha="center",
+                va="bottom",
+                fontsize=6.5,
+                fontweight="bold",
+                color=col,
+                rotation=90,
+            )
+
+    ax2.annotate(
+        "Write P50: 42.9 -> 4.9 ms (-8.7x)\n11.0x lower than Tantivy (54.2 ms)!",
+        xy=(0.0, 10.5),
+        xytext=(0.55, 640.0),
+        ha="center",
+        fontsize=6.8,
+        fontweight="bold",
+        color="#14532d",
+        bbox=dict(boxstyle="round,pad=0.20", fc="#dcfce7", ec="#4ade80", lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=C_BLOCK, lw=1.0, connectionstyle="arc3,rad=0.08"),
+    )
+    ax2.annotate(
+        "BGL3 P50: 84.0 -> 2.77 ms (-30.3x)!\n14.8x lower than Tantivy (40.9 ms)!\nBGL6 P99 (1.33M live rows): 32.5 vs 143.3 ms!",
+        xy=(2.0, 6.4),
+        xytext=(3.20, 620.0),
+        ha="center",
+        fontsize=6.8,
+        fontweight="bold",
+        color="#123a5c",
+        bbox=dict(boxstyle="round,pad=0.20", fc="#eff6ff", ec="#60a5fa", lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=C_DIRECT, lw=1.0, connectionstyle="arc3,rad=0.10"),
+    )
+
+    ax2.set_yscale("log")
+    ax2.set_ylim(0.75, 2400.0)
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels([c[0] for c in l_cols], fontsize=7.9, fontweight="bold")
+    ax2.set_ylabel("Latency (ms, log scale, Lower is Better)")
+    ax2.set_title("(b) Mixed HTAP P50 & P99 Latency Collapse (Total Sweep)")
+    ax2.legend(loc="lower left", fontsize=6.9, ncol=3)
+
+    fig.suptitle(
+        "Figure 31: Stage 5.6 Lock-Free Indexed Arc<MemBatch> Revenge — Total Sweep in Mixed HTAP (4 Readers + 1 Durable Writer)",
+        y=1.02,
+        fontsize=10.5,
+        fontweight="bold",
+    )
+    fig.tight_layout()
+    fig.savefig(FIG_DIR / "fig31_membatch_htap_revenge.png")
+    plt.close(fig)
+
+
 def main() -> None:
     configure_style()
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     fig29_read_scaling_and_intra_query()
     fig30_mixed_htap_tradeoff()
-    print(f"Generated 2 Stage 5.5 concurrency figures in {FIG_DIR}")
+    fig31_membatch_htap_revenge()
+    print(f"Generated 3 Stage 5.5/5.6 concurrency & MemBatch figures in {FIG_DIR}")
 
 
 if __name__ == "__main__":

@@ -206,12 +206,25 @@ Adding snapshot-consistent `DB::scan_columnar_partitions` / `DB::query_inverted_
 
 ![Stage 5.5: Multi-Core Read Scalability and Intra-Query Parallelism](docs/figures/fig29_concurrency_read_scaling_and_intra_query.png)
 
+#### Stage 5.6 — Lock-Free Indexed `Arc<MemBatch>` Revenge: Total Sweep in Mixed HTAP!
+Replacing the monolithic active MemTable clone with **off-lock immutable indexed `Arc<MemBatch>` micro-batches** (carrying atomic superseded bitmaps, Zone Maps, prebuilt `MemInverted`, and pre-split `Arc`-backed PAX `MemColumns`, plus decoupled WAL `write_lock` — zero new dependencies!) turned Stage 5.5 Suite C into a **total, every-metric sweep over `Tantivy-MultiSeg`** ([Section 6.4 of Stage 5 Report](docs/stage5-logbench-deep-dive-report.md#64-stage-56-复仇实证无锁索引化-arcmembatch-彻底打穿混合-htapfig-31) · [Raw Report](docs/stage5-membatch-raw-report.md)):
+
+| Suite C Metric (10 s Mixed HTAP: 4 Readers + 1 Durable Writer) | Stage 5.5 Before | **Stage 5.6 After (`Arc<MemBatch>`)** | `Tantivy-MultiSeg` | After vs. Before | **After vs. Tantivy** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Durable Streaming Write Rate** (`1k/commit`) | `25,000 rows/s` | **`148,100 rows/s`** (`1,481` commits) | `15,700 rows/s` | **`5.92×`** | **`9.43×` faster!** |
+| **Write Commit P50 / P99** | `42.9 / 67.6 ms` | **`4.91 / 24.66 ms`** | `54.2 / 122.0 ms` | **`8.74×` lower P50** | **`11.0×` P50 / `4.95×` P99!** |
+| **Concurrent Mixed Read QPS** (`4R + 1W`) | `49.8 QPS` | **`512.6 QPS`** | `92.0 QPS` | **`10.29×`** | **`5.57×` faster!** |
+| **`BGL3` Mixed Read P50 / P99** | `84.0 / 124.9 ms` | **`2.77 / 15.06 ms`** | `40.9 / 47.5 ms` | **`30.3×` lower P50!** | **`14.8×` P50 / `3.16×` P99!** |
+| **`BGL6` Mixed Read P50 / P99** (Live Growth) | `88.3 / 128.9 ms` | **`10.35 / 32.49 ms`** (`1.33M` live rows!) | `37.2 / 143.3 ms` (`137k` rows) | **`8.53×` lower P50** | **`4.41×` lower P99 (at `9.7×` more live rows)!** |
+
+![Stage 5.6: Lock-Free Indexed MemBatch Revenge in Mixed HTAP](docs/figures/fig31_membatch_htap_revenge.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (58 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench & Stage 5.5 concurrency parity)
+# Run full workspace tests (62 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench & Stage 5.6 MemBatch)
 cargo test --workspace
 
 # Strict lint check
@@ -254,7 +267,7 @@ uv run --with 'duckdb==2.0.1' scripts/run_duckdb_logbench.py
 target/release/lsm-logbench concurrency bench-data/stage5-logbench-run
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_concurrency.py
 
-# Regenerate all 30 publication figures (300 DPI)
+# Regenerate all 31 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -279,7 +292,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 3 (Ch. 6 Adaptive Multi-LSM Memory Management)**: [SPEC-STAGE3.md](SPEC-STAGE3.md) · [Deep-Dive Report (CN)](docs/stage3-deep-dive-report.md) · [Raw Report](docs/stage3-ch6-raw-report.md)
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
-- **Stage 5 & 5.5 (Full-Scale 7.46M Real Logs & Multi-Core Concurrency)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw Report](docs/stage5-logbench-raw-report.md) · [Concurrency Raw Report](docs/stage5-concurrency-raw-report.md)
+- **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
 
 ## Roadmap
 
@@ -290,5 +303,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool (`Static`/`MaxMemory`/`MinLsn`/`Optimal`), shared resizable `BlockCache` + Simulated `GhostCache`, and white-box online `MemoryTuner`
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
-- [x] **Stage 5 & 5.5**: **Full-Scale 7.46M Real-World Log & Multi-Core Concurrency Showdown** — LogHub BGL (4.75M) + Elastic Rally `http_logs` (2.71M) single-threaded, 1–8T concurrent read QPS (`5.46×` scaling, `61.6×` over Tantivy at 8T), 1–8T intra-query parallelism, and 10 s mixed HTAP stress
-- [ ] **Stage 6**: Lock-free MemTable snapshots + in-memory MemTable inverted index, cloud-native storage (`object_store` / S3 + NVMe cache), and Delta/FOR compression for monotonic `(pk, seq, ts)`
+- [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
+- [ ] **Stage 6**: Cloud-native storage (`object_store` / S3 + local NVMe cache), Delta/FOR compression for monotonic `(pk, seq, ts)`, and numeric column inverted indexes

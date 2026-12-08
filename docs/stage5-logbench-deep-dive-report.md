@@ -204,6 +204,27 @@
    - 当写入线程不断往 **`64 MiB` 活跃 `MemTable`** 灌入 25 万行新日志时，（a）活跃 `MemTable` **尚未建内存倒排索引**，导致 4 个读线程每次查 `BGL3` / `BGL6` 都必须**全表线性扫并重新分词 20–30 万行活跃 MemTable**（同时 `BGL6` 自身命中行数也从 0 涨到 `264,865` 行）；（b）更致命的是，读线程在 `inner.state.lock()` 互斥锁内拷贝待扫描的 MemTable 条目，导致 **4 个读线程和 1 个写线程全部串行挤在同一把 `state` `Mutex` 上**（顺带把写 P50 也从无读时的 `4.0 ms` 拖到 `42.9 ms`）！
    - 反观 Tantivy：读线程**永远只读不可变已刷盘段（`reader.reload()` 原子切指针）**，绝不碰 `IndexWriter` 写缓冲，因此虽然写吞吐更低，但实现了极佳的 **读写隔离（`BGL3` P99 零膨胀）**。
 3. **精准工业级修复路线（直指生产 HTAP 引擎核心）**：
-   - 把 `MemTable` 换成**无锁并发 SkipList / `Arc` 不可变微段**，让 `state.lock()` 退化为纳秒级 `Arc::clone`；
-   - 给活跃 `MemTable` 配一个**轻量内存倒排表**（或把流式日志 MemTable 阈值设为 `4–8 MiB` 快速刷出带 `.inv` 的微型 L0 SSTable），就能在不牺牲任何 `25k+ rows/s` 写吞吐的前提下，把混合 HTAP 读延迟从 `84 ms` 彻底打回 `2–3 ms`！
+   - 把 `MemTable` 换成**无锁不可变索引化微批次队列（`Arc<MemBatch>`）**，在锁外预建内存倒排与 PAX 列切片，同时用独立 `write_lock` 剥离 WAL `sync_data()`，让 `state.lock()` 退化为微秒级 `Arc::clone` + 原子位图快照——**已在下方第 6.4 节 Stage 5.6 完整落地并实证全线横扫！**
+
+### 6.4 Stage 5.6 复仇实证：无锁索引化 `Arc<MemBatch>` 彻底打穿混合 HTAP！（Fig 31）
+
+遵循 [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](../SPEC-STAGE5-LOCKFREE-MEMBATCH.md)，我们在 `crates/lsm-engine` 内**零新增外部依赖**地落地了无锁索引化 `Arc<MemBatch>`（[memtable/batch.rs](../crates/lsm-engine/src/memtable/batch.rs) + [membatch_tests.rs](../crates/lsm-engine/src/db/columnar_scan/membatch_tests.rs)）：
+1. **锁外预建不可变微段**：`DB::write_batch` 在独立 `write_lock` 下完成分词建 `MemInverted`、预切分 `Arc`-backed `MemColumns`、计算 `Zone` 并执行 WAL `sync_data()`；进 `inner.state.lock()` 仅做微秒级 `Arc<MemBatch>` 发布与旧槽位原子覆盖位图（`deleted: Box<[AtomicU64]>`）置位；
+2. **读路径 0 深拷贝、0 重分词、0 阻塞**：`columnar_scan.rs` 彻底删掉 `active.cloned()` 与 `state.pending.clone()`，锁内仅克隆 `Arc<MemBatch>` 指针和几十字节的位图快照，锁外 4 读线程完全并行查内存倒排并零拷贝返回 `ColumnarBatch`；
+3. **全工作区 62 项测试**（含 256 轮崩溃恢复 `proptest`、跨活跃/不可变批次 OLTP 覆盖与快照隔离、4 读 + 1 写并发压力测试）与 Clippy `-D warnings` 全部零警告通过。
+
+![Figure 31: Stage 5.6 Lock-Free Indexed MemBatch Revenge in Mixed HTAP](figures/fig31_membatch_htap_revenge.png)
+
+重跑同一组 **10 秒 4 读 + 1 持久化写混合 HTAP（4.70M BGL）**（完整数据见 [stage5-membatch-raw-report.md](stage5-membatch-raw-report.md) · [mixed-htap CSV](stage5-membatch-mixed-htap.csv) · [Suite A CSV](stage5-membatch-read-qps.csv)）：
+
+| 关键指标（10 s 混合 HTAP：4 读 + 1 持久化写） | Stage 5.5 改前 (`BlockFst`) | **Stage 5.6 改后 (`Arc<MemBatch>`)** | `Tantivy-MultiSeg` (同轮重测) | 改后 vs 改前 | **改后 vs Tantivy** |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **持久化流式写吞吐（1k/批）** | `25,000 rows/s` (`250` 批) | **`148,100 rows/s`** (`1,481` 批) | `15,700 rows/s` (`157` 批) | **`5.92×`** | **暴打 Tantivy `9.43×`！** |
+| **写提交 P50 / P95 / P99 (ms)** | `42.9 / 58.9 / 67.6` | **`4.91 / 7.97 / 24.66`** | `54.2 / 116.0 / 122.0` | **P50 降 `8.74×`** | **P50 低 `11.0×` / P99 低 `4.95×`！** |
+| **混合并发读 QPS（4R + 1W）** | `49.8 QPS` | **`512.6 QPS`** | `92.0 QPS` | **`10.29×`** | **暴打 Tantivy `5.57×`！** |
+| **`BGL3` 混合读 P50 / P99 (ms)** | `83.98 / 124.91` | **`2.77 / 15.06`** | `40.85 / 47.51` | **P50 降 `30.3×`！** | **P50 低 `14.8×` / P99 低 `3.16×`！** |
+| **`BGL6` 混合读 P50 / P99 (ms)** | `88.30 / 128.94` | **`10.35 / 32.49`** | `37.19 / 143.31` | **P50 降 `8.53×`** | **P99 低 `4.41×`（且实时汇总 `133.4 万` 命中行，是 Tantivy `13.7 万` 行的 `9.7×`！）** |
+
+**一战封神**：在 **148,100 rows/s** 的狂暴持久化流式写入风暴下（10 秒+预热共实时灌入 **`163.8 万` 条新日志**，总库从 `470 万` 暴涨到 **`633.6 万` 行**），`asterix-lsm` 的 4 个并发读线程依然把 `BGL3` P50 稳在 **`2.77 ms`**（几乎贴近纯读基线的 `2.20 ms`！），实现了**写吞吐 `9.43×`、写 P50 `11.0×`、混合读 QPS `5.57×`、`BGL3` P50 `14.8×`、`BGL6` P99 `4.41×`** 对 `Tantivy-MultiSeg` 的**全维度零死角横扫**（且 Suite A 8 线程纯读基线同样稳居 `33,014 QPS` `BGL6` / `2,693 QPS` `BGL3` 无回归）！
+
 
