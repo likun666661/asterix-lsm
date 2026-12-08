@@ -1,14 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::assemble::overflow_bytes;
-use super::overflow::{OverflowIndex, spill_cell};
-use super::schema::StepRef;
-use super::shred::Shredded;
+use super::shared::{SharedBucket, Stream};
+use super::shred::{CandidateColumn, PathColumn, Shredded};
 use super::{
-    Cell, Column, Document, Leaf, MAX_LEAF_ROWS, RowMeta, Table, TableWriter, merge_schemas,
+    Column, Document, Leaf, MAX_LEAF_ROWS, PathPolicy, PathStep, RowMeta, Table, TableWriter,
 };
 use crate::{ReadOrigin, Result, bitmap::is_deleted};
 
@@ -19,7 +17,16 @@ pub fn compact(
     output: impl AsRef<Path>,
     max_dynamic_paths: usize,
 ) -> Result<()> {
-    merge(inputs, output.as_ref(), max_dynamic_paths, false)
+    compact_with_policy(inputs, output, max_dynamic_paths, PathPolicy::default())
+}
+
+pub fn compact_with_policy(
+    inputs: &[&Table],
+    output: impl AsRef<Path>,
+    max_dynamic_paths: usize,
+    policy: PathPolicy,
+) -> Result<()> {
+    merge(inputs, output.as_ref(), max_dynamic_paths, policy, false)
 }
 
 /// Compaction ablation and correctness oracle. The same version selection,
@@ -29,7 +36,13 @@ pub fn compact_reassemble(
     output: impl AsRef<Path>,
     max_dynamic_paths: usize,
 ) -> Result<()> {
-    merge(inputs, output.as_ref(), max_dynamic_paths, true)
+    merge(
+        inputs,
+        output.as_ref(),
+        max_dynamic_paths,
+        PathPolicy::default(),
+        true,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -38,8 +51,14 @@ struct Pick {
     ordinal: usize,
 }
 
-fn merge(inputs: &[&Table], output: &Path, limit: usize, reassemble: bool) -> Result<()> {
-    let mut writer = TableWriter::create(output, limit)?;
+fn merge(
+    inputs: &[&Table],
+    output: &Path,
+    limit: usize,
+    policy: PathPolicy,
+    reassemble: bool,
+) -> Result<()> {
+    let mut writer = TableWriter::create_with_policy(output, limit, policy)?;
     let masks: Vec<_> = inputs
         .iter()
         .map(|table| table.bitmap().snapshot())
@@ -113,83 +132,140 @@ fn emit(
     if reassemble {
         return assemble_then_write(writer, rows, sources, picks);
     }
-    let schemas: Vec<_> = sources.iter().map(|leaf| &leaf.zero.schema).collect();
-    let (schema, mappings) = merge_schemas(&schemas, limit);
-    let mut reverse = vec![Vec::new(); schema.columns.len()];
-    let mut overflow_index = OverflowIndex::default();
-    let mut spilled: Vec<Vec<u8>> = (0..rows.len()).map(|_| Vec::new()).collect();
-    let mut selected = vec![Vec::new(); sources.len()];
+    let selected = selections(sources.len(), picks);
+    let mut paths = BTreeMap::new();
+    for (source, leaf) in sources.iter().enumerate() {
+        if selected[source].is_empty() {
+            continue;
+        }
+        if leaf.zero.legacy_overflow().is_some() {
+            // ASTRSC01 can contain opaque JSON patches. Decode only the legacy
+            // source's selected rows to migrate those patches into ASTRSC02.
+            let ordinals: Vec<_> = selected[source].iter().map(|&(_, ord)| ord).collect();
+            let docs: Vec<_> = leaf
+                .assemble_with(&ordinals, ReadOrigin::Merge)?
+                .into_iter()
+                .map(|value| Document {
+                    key: Vec::new(),
+                    seq: 0,
+                    value,
+                })
+                .collect();
+            let shredded = Shredded::from_docs(&docs, 0, PathPolicy::ArrivalOrder)?;
+            for PathColumn { path, kind, column } in shredded.shared {
+                // The migration column uses dense indices into the selection.
+                paths
+                    .entry((path, kind))
+                    .or_insert_with(Vec::new)
+                    .push((source, SourceColumn::Legacy(Arc::new(column.into_dense()))));
+            }
+            continue;
+        }
+        for (id, descriptor) in leaf.zero.schema.columns().iter().enumerate() {
+            if leaf.zero.columns[id].present_count != 0 {
+                paths
+                    .entry((descriptor.path.clone(), Some(descriptor.kind)))
+                    .or_insert_with(Vec::new)
+                    .push((source, SourceColumn::Typed(id)));
+            }
+        }
+        for id in 0..leaf.zero.shared_bucket_count() {
+            if let Some(bucket) = leaf.read_bucket(id, ReadOrigin::Merge)? {
+                for stream in bucket.streams() {
+                    let stream = stream?;
+                    let path = bucket.path(&stream)?;
+                    paths
+                        .entry((path, stream.kind))
+                        .or_insert_with(Vec::new)
+                        .push((source, SourceColumn::Shared(Arc::clone(&bucket), stream)));
+                }
+            }
+        }
+    }
+    // Materialize one output path at a time using the surviving version map.
+    // The same typed stream can become a column or a bucket stream.
+    let mut candidates = Vec::with_capacity(paths.len());
+    let mut pins = vec![None; sources.len()];
+    for ((path, kind), inputs) in paths {
+        let mut output = PathColumn::new(path, kind);
+        if let [(source, input)] = inputs.as_slice() {
+            let page = input.read(sources[*source], &output.path)?;
+            for (dense, &(row, ordinal)) in selected[*source].iter().enumerate() {
+                let ordinal = if input.is_legacy() { dense } else { ordinal };
+                copy_row(&mut output.column, row, &page, ordinal);
+            }
+        } else {
+            // Legacy sources store an ordinal translation only for migrated
+            // leaves. Native pages retain their original physical ordinals.
+            for (source, input) in inputs {
+                let ordinals = input.is_legacy().then(|| {
+                    let mut dense = vec![0; sources[source].zero.rows.len()];
+                    for (i, &(_, ordinal)) in selected[source].iter().enumerate() {
+                        dense[ordinal] = i;
+                    }
+                    dense
+                });
+                pins[source] = Some((input.read(sources[source], &output.path)?, ordinals));
+            }
+            for (row, pick) in picks.iter().enumerate() {
+                if let Some(pick) = pick
+                    && let Some((page, dense)) = &pins[pick.source]
+                {
+                    let ordinal = dense
+                        .as_ref()
+                        .map_or(pick.ordinal, |dense| dense[pick.ordinal]);
+                    copy_row(&mut output.column, row, page, ordinal);
+                }
+            }
+            pins.fill(None);
+        }
+        if !output.column.rows.is_empty() {
+            candidates.push(output);
+        }
+    }
+    let policy = writer.policy();
+    if policy == PathPolicy::ArrivalOrder {
+        // Output order determines the first surviving row. Fields in the same
+        // row use a deterministic parent-first order across independent streams.
+        candidates.sort_by_key(|column| (column.column.rows[0].0, column.path.len()));
+    }
+    writer.append_columns(rows, Shredded::admit(candidates, limit, policy))
+}
+
+enum SourceColumn {
+    Typed(usize),
+    Shared(Arc<SharedBucket>, Stream),
+    Legacy(Arc<Column>),
+}
+
+impl SourceColumn {
+    fn read(&self, leaf: &Leaf, path: &[PathStep]) -> Result<Arc<Column>> {
+        match self {
+            Self::Typed(id) => leaf.read(*id, ReadOrigin::Merge),
+            Self::Shared(bucket, stream) => Ok(Arc::new(bucket.column(stream, path)?)),
+            Self::Legacy(column) => Ok(Arc::clone(column)),
+        }
+    }
+
+    fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy(_))
+    }
+}
+
+fn copy_row(output: &mut CandidateColumn, row: usize, input: &Column, ordinal: usize) {
+    for (coords, cell) in input.row(ordinal) {
+        output.push(row, coords, cell.clone());
+    }
+}
+
+fn selections(source_count: usize, picks: &[Option<Pick>]) -> Vec<Vec<(usize, usize)>> {
+    let mut selected = vec![Vec::new(); source_count];
     for (row, pick) in picks.iter().enumerate() {
         if let Some(pick) = pick {
             selected[pick.source].push((row, pick.ordinal));
         }
     }
-    for (source, (leaf, mapping)) in sources.iter().zip(&mappings).enumerate() {
-        if selected[source].is_empty() {
-            continue;
-        }
-        overflow_index.union(&leaf.zero.overflow_index);
-        for (col, destination) in mapping.destinations.iter().enumerate() {
-            if leaf.zero.columns[col].present_count == 0 {
-                continue;
-            }
-            if let Some(dst) = destination {
-                reverse[*dst].push((source, col));
-                continue;
-            }
-            let descriptor = &leaf.zero.schema.columns()[col];
-            let path: Vec<_> = descriptor.path.iter().map(StepRef::from).collect();
-            overflow_index.insert(&path);
-            let column = leaf.read(col, ReadOrigin::Merge)?;
-            for &(row, ordinal) in &selected[source] {
-                for (coords, cell) in column.row(ordinal) {
-                    spill_cell(&mut spilled[row], &path, coords, descriptor.kind, cell);
-                }
-            }
-        }
-        let column = leaf.read(leaf.zero.overflow_column(), ReadOrigin::Merge)?;
-        for &(row, ordinal) in &selected[source] {
-            for (_, cell) in column.row(ordinal) {
-                spilled[row].extend_from_slice(overflow_bytes(cell)?);
-            }
-        }
-    }
-    // Pin only this output column's source pages. Absent inputs contribute
-    // implicit missing runs, with no page or row-value materialization.
-    let mut columns = Vec::with_capacity(schema.columns.len());
-    let mut pins: Vec<Option<Arc<Column>>> = vec![None; sources.len()];
-    for (descriptor, inputs) in schema.columns.iter().zip(reverse) {
-        let mut output = Column::new(descriptor.max_rep);
-        for (source, col) in inputs {
-            pins[source] = Some(sources[source].read(col, ReadOrigin::Merge)?);
-        }
-        for (row, pick) in picks.iter().enumerate() {
-            if let Some(pick) = pick
-                && let Some(page) = &pins[pick.source]
-            {
-                for (coords, cell) in page.row(pick.ordinal) {
-                    output.push(row, coords, cell.clone());
-                }
-            }
-        }
-        pins.fill(None);
-        columns.push(output);
-    }
-    let mut overflow = Column::new(0);
-    for (row, bytes) in spilled.into_iter().enumerate() {
-        if !bytes.is_empty() {
-            overflow.push(row, &[], Cell::Overflow(bytes.into()));
-        }
-    }
-    writer.append_columns(
-        rows,
-        Shredded {
-            schema,
-            columns,
-            overflow,
-            overflow_index,
-        },
-    )
+    selected
 }
 
 fn assemble_then_write(
@@ -198,12 +274,7 @@ fn assemble_then_write(
     sources: &[&Leaf],
     picks: &[Option<Pick>],
 ) -> Result<()> {
-    let mut selected = vec![Vec::new(); sources.len()];
-    for (row, pick) in picks.iter().enumerate() {
-        if let Some(pick) = pick {
-            selected[pick.source].push((row, pick.ordinal));
-        }
-    }
+    let selected = selections(sources.len(), picks);
     let mut docs: Vec<_> = rows
         .iter()
         .map(|row| Document {

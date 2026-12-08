@@ -10,14 +10,16 @@ use std::sync::{
 use super::codec::{self, DecodePage, Encoding};
 use super::overflow::OverflowIndex;
 use super::schema::StepRef;
+use super::shared::{self, MAX_BUCKET_RAW, SHARED_BUCKETS, SharedBucket};
 use super::shred::Shredded;
 use super::wire::{Input, put_bytes, put_path, put_u32};
-use super::{Column, ColumnId, Document, PathStep, SchemaTree, VariantTag};
+use super::{Column, ColumnId, Document, PathPolicy, PathStep, SchemaTree, VariantTag};
 use crate::bitmap::DeleteBitmap;
 use crate::cache::{CacheTree, CachedBlock};
 use crate::{BlockCache, Error, ReadOrigin, Result, error::corrupt};
 
-const MAGIC: &[u8; 8] = b"ASTRSC01";
+const LEGACY_MAGIC: &[u8; 8] = b"ASTRSC01";
+const MAGIC: &[u8; 8] = b"ASTRSC02";
 const HEADER: u64 = 16;
 const MAX_PAGE_ZERO: usize = 64 << 20;
 const MAX_WIRE_PAGE: usize = 512 << 20;
@@ -68,10 +70,19 @@ pub struct PageZero {
     pub rows: Vec<RowMeta>,
     pub live_rows: usize,
     pub schema: SchemaTree,
-    /// The final directory entry is always the reserved _overflow column.
+    /// Typed column metadata, followed by the overflow column for ASTRSC01.
     pub columns: Vec<ColumnMeta>,
     pub wire_size: usize,
+    pub shared_buckets: Vec<SharedBucketMeta>,
     pub(crate) overflow_index: OverflowIndex,
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedBucketMeta {
+    pub offset: u64,
+    pub wire_size: usize,
+    pub raw_size: usize,
+    pub distinct_paths: usize,
 }
 
 impl PageZero {
@@ -81,21 +92,39 @@ impl PageZero {
     pub fn max_key(&self) -> &[u8] {
         &self.rows[self.rows.len() - 1].key
     }
-    pub fn overflow_column(&self) -> ColumnId {
-        self.schema.columns.len()
+    pub fn shared_bucket_count(&self) -> usize {
+        self.shared_buckets.len()
+    }
+
+    pub(crate) fn legacy_overflow(&self) -> Option<ColumnId> {
+        let id = self.schema.columns.len();
+        self.columns
+            .get(id)
+            .filter(|meta| meta.present_count != 0)
+            .map(|_| id)
+    }
+
+    pub(crate) fn typed_variant(&self, path: &[PathStep], kind: VariantTag) -> Option<ColumnId> {
+        self.schema.column(self.schema.node_id(path)?, kind)
     }
 
     pub(crate) fn overflow_may_affect_value(&self, path: &[PathStep]) -> bool {
+        if self.overflow_index.is_empty() {
+            return false;
+        }
         // Without an array step, all variants combined define at most one
         // tuple per live row. Full typed coverage rules out a spilled value.
-        self.overflow_index.may_affect(path, false)
-            && (path.contains(&PathStep::Each)
-                || self
-                    .schema
-                    .variants(path)
-                    .map(|(_, col)| self.columns[col].present_count)
-                    .sum::<usize>()
-                    != self.live_rows)
+        (if self.legacy_overflow().is_some() {
+            self.overflow_index.may_affect(path, false)
+        } else {
+            self.overflow_index.may_contain_exact(path)
+        }) && (path.contains(&PathStep::Each)
+            || self
+                .schema
+                .variants(path)
+                .map(|(_, col)| self.columns[col].present_count)
+                .sum::<usize>()
+                != self.live_rows)
     }
 
     pub fn may_contain_int(&self, path: &[PathStep], lo: Option<i64>, hi: Option<i64>) -> bool {
@@ -153,6 +182,7 @@ pub struct Leaf {
     pub zero: PageZero,
     file: Arc<TableFile>,
     bytes_read: Vec<AtomicU64>,
+    shared_bytes_read: Vec<AtomicU64>,
 }
 
 impl Leaf {
@@ -160,8 +190,12 @@ impl Leaf {
         self.bytes_read[col].load(Relaxed)
     }
 
+    pub fn shared_bucket_bytes_read(&self, id: usize) -> u64 {
+        self.shared_bytes_read[id].load(Relaxed)
+    }
+
     pub fn reset_read_stats(&self) {
-        for counter in &self.bytes_read {
+        for counter in self.bytes_read.iter().chain(&self.shared_bytes_read) {
             counter.store(0, Relaxed);
         }
     }
@@ -211,6 +245,47 @@ impl Leaf {
         }
         Ok(decoded)
     }
+
+    pub(crate) fn read_bucket(
+        &self,
+        id: usize,
+        origin: ReadOrigin,
+    ) -> Result<Option<Arc<SharedBucket>>> {
+        let Some(meta) = self
+            .zero
+            .shared_buckets
+            .get(id)
+            .filter(|meta| meta.wire_size != 0)
+        else {
+            return Ok(None);
+        };
+        let key = (self.file.cache.id, 0, meta.offset);
+        let cache = self.file.cache.shared.as_deref();
+        if let Some(CachedBlock::SharedData(bucket)) =
+            cache.and_then(|cache| cache.get(key, origin))
+        {
+            return Ok(Some(bucket));
+        }
+        let mut bytes = vec![0; meta.wire_size];
+        self.file.file.read_exact_at(&mut bytes, meta.offset)?;
+        self.shared_bytes_read[id].fetch_add(meta.wire_size as u64, Relaxed);
+        let bucket = Arc::new(SharedBucket::decode(
+            &bytes,
+            meta.raw_size,
+            meta.distinct_paths,
+            self.zero.rows.len(),
+            id,
+        )?);
+        if let Some(cache) = cache {
+            cache.record_read(Some(key), origin, meta.wire_size as u64);
+            cache.insert(
+                key,
+                CachedBlock::SharedData(Arc::clone(&bucket)),
+                meta.wire_size as u64,
+            );
+        }
+        Ok(Some(bucket))
+    }
 }
 
 /// One sorted, immutable run. Page Zero is read on open, while column pages
@@ -228,7 +303,10 @@ impl Table {
         let bytes = file.metadata()?.len();
         let mut header = [0; HEADER as usize];
         file.read_exact_at(&mut header, 0)?;
-        if &header[..8] != MAGIC || u64::from_le_bytes(header[8..].try_into().unwrap()) != bytes {
+        let legacy = &header[..8] == LEGACY_MAGIC;
+        if (!legacy && &header[..8] != MAGIC)
+            || u64::from_le_bytes(header[8..].try_into().unwrap()) != bytes
+        {
             return Err(corrupt("AMAX header or file length"));
         }
         let file = Arc::new(TableFile {
@@ -248,7 +326,7 @@ impl Table {
             }
             let mut page = vec![0; len];
             file.file.read_exact_at(&mut page, start)?;
-            let (zero, next) = decode_zero(&page, start + len as u64, bytes, first_pos)?;
+            let (zero, next) = decode_zero(&page, start + len as u64, bytes, first_pos, legacy)?;
             if leaves
                 .last()
                 .is_some_and(|prev| prev.zero.max_key() >= zero.min_key())
@@ -258,10 +336,14 @@ impl Table {
             first_pos += zero.rows.len() as u64;
             offset = next;
             let bytes_read = (0..zero.columns.len()).map(|_| AtomicU64::new(0)).collect();
+            let shared_bytes_read = (0..zero.shared_bucket_count())
+                .map(|_| AtomicU64::new(0))
+                .collect();
             leaves.push(Leaf {
                 zero,
                 file: Arc::clone(&file),
                 bytes_read,
+                shared_bytes_read,
             });
         }
         Ok(Self {
@@ -299,11 +381,20 @@ pub struct TableWriter {
     rows: u64,
     bytes: u64,
     limit: usize,
+    policy: PathPolicy,
     failed: bool,
 }
 
 impl TableWriter {
     pub fn create(path: impl AsRef<Path>, max_dynamic_paths: usize) -> Result<Self> {
+        Self::create_with_policy(path, max_dynamic_paths, PathPolicy::default())
+    }
+
+    pub fn create_with_policy(
+        path: impl AsRef<Path>,
+        max_dynamic_paths: usize,
+        policy: PathPolicy,
+    ) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = path.as_ref();
         let parent = parent(path);
@@ -327,11 +418,16 @@ impl TableWriter {
             rows: 0,
             bytes: HEADER,
             limit: max_dynamic_paths,
+            policy,
             failed: false,
         };
         writer.file().write_all(MAGIC)?;
         writer.file().write_all(&0u64.to_le_bytes())?;
         Ok(writer)
+    }
+
+    pub(crate) fn policy(&self) -> PathPolicy {
+        self.policy
     }
 
     fn file(&mut self) -> &mut BufWriter<File> {
@@ -359,7 +455,7 @@ impl TableWriter {
                     live: doc.value.is_some(),
                 })
                 .collect::<Vec<_>>();
-            self.append_columns(&rows, Shredded::from_docs(docs, self.limit)?)?;
+            self.append_columns(&rows, Shredded::from_docs(docs, self.limit, self.policy)?)?;
         }
         Ok(())
     }
@@ -412,19 +508,12 @@ impl TableWriter {
             );
             zero.push(col.kind as u8);
         }
-        shredded.overflow_index.encode(&mut zero);
         let mut pages = Vec::new();
         let mut offset = 0u64;
-        for (id, column) in shredded
-            .columns
-            .iter()
-            .chain(std::iter::once(&shredded.overflow))
-            .enumerate()
-        {
-            let schema = shredded.schema.columns.get(id);
-            let kind = schema.map(|c| c.kind);
-            let max_def = schema.map_or(1, |c| c.max_def);
-            let max_rep = schema.map_or(0, |c| c.max_rep);
+        for (column, descriptor) in shredded.columns.iter().zip(&shredded.schema.columns) {
+            let kind = Some(descriptor.kind);
+            let max_def = descriptor.max_def;
+            let max_rep = descriptor.max_rep;
             let (wire, raw, tag) = if column.values.is_empty() {
                 (0, 0, 255)
             } else {
@@ -450,6 +539,30 @@ impl TableWriter {
             zero.extend_from_slice(&min);
             zero.extend_from_slice(&max);
             offset += wire as u64;
+        }
+        let mut overflow_index = OverflowIndex::default();
+        for descriptor in &shredded.shared {
+            overflow_index.insert(descriptor.path.iter().map(StepRef::from));
+        }
+        let buckets = shared::encode(shredded.shared)?;
+        zero.push(buckets.len() as u8);
+        if !buckets.is_empty() {
+            overflow_index.encode(&mut zero);
+        }
+        for bucket in buckets {
+            zero.extend_from_slice(&offset.to_le_bytes());
+            if let Some(bucket) = bucket {
+                if bucket.bytes.len() > MAX_WIRE_PAGE {
+                    return Err(Error::RecordTooLarge(MAX_WIRE_PAGE));
+                }
+                put_u32(&mut zero, bucket.bytes.len())?;
+                put_u32(&mut zero, bucket.raw_size)?;
+                put_u32(&mut zero, bucket.distinct_paths)?;
+                offset += bucket.bytes.len() as u64;
+                pages.push(bucket.bytes);
+            } else {
+                zero.extend_from_slice(&[0; 12]);
+            }
         }
         zero.extend_from_slice(&crc32fast::hash(&zero).to_le_bytes());
         if zero.len() > MAX_PAGE_ZERO {
@@ -497,7 +610,13 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn decode_zero(page: &[u8], data: u64, end: u64, pos: u64) -> Result<(PageZero, u64)> {
+fn decode_zero(
+    page: &[u8],
+    data: u64,
+    end: u64,
+    pos: u64,
+    legacy: bool,
+) -> Result<(PageZero, u64)> {
     let (body, crc) = page
         .split_last_chunk::<4>()
         .ok_or_else(|| corrupt("short AMAX Page Zero"))?;
@@ -540,7 +659,8 @@ fn decode_zero(page: &[u8], data: u64, end: u64, pos: u64) -> Result<(PageZero, 
     let mut schema = SchemaTree::default();
     let columns = input.u32()?;
     const DIRECTORY_ENTRY: usize = 40;
-    if columns + 1 > input.0.len() / DIRECTORY_ENTRY {
+    let directory_len = columns + usize::from(legacy);
+    if directory_len > input.0.len() / DIRECTORY_ENTRY {
         return Err(corrupt("AMAX column count"));
     }
     for id in 0..columns {
@@ -551,10 +671,14 @@ fn decode_zero(page: &[u8], data: u64, end: u64, pos: u64) -> Result<(PageZero, 
             return Err(corrupt("invalid or duplicate AMAX schema path"));
         }
     }
-    let overflow_index = OverflowIndex::decode(&mut input)?;
-    let mut directory = Vec::with_capacity(columns + 1);
+    let mut overflow_index = if legacy {
+        OverflowIndex::decode(&mut input)?
+    } else {
+        OverflowIndex::default()
+    };
+    let mut directory = Vec::with_capacity(directory_len);
     let mut next = data;
-    for id in 0..=columns {
+    for id in 0..directory_len {
         let relative = input.u64()?;
         let wire_size = input.u32()?;
         let raw_size = input.u32()?;
@@ -608,6 +732,46 @@ fn decode_zero(page: &[u8], data: u64, end: u64, pos: u64) -> Result<(PageZero, 
         });
         next += wire_size as u64;
     }
+    let mut shared_buckets = Vec::new();
+    if !legacy {
+        match usize::from(input.byte()?) {
+            0 => {}
+            SHARED_BUCKETS => {
+                overflow_index = OverflowIndex::decode(&mut input)?;
+                if overflow_index.is_empty() {
+                    return Err(corrupt("missing AMAX Shared Data index"));
+                }
+                shared_buckets.reserve(SHARED_BUCKETS);
+                for _ in 0..SHARED_BUCKETS {
+                    let relative = input.u64()?;
+                    let wire_size = input.u32()?;
+                    let raw_size = input.u32()?;
+                    let distinct_paths = input.u32()?;
+                    let valid = if wire_size == 0 {
+                        raw_size == 0 && distinct_paths == 0
+                    } else {
+                        (5..=MAX_WIRE_PAGE).contains(&wire_size)
+                            && raw_size <= MAX_BUCKET_RAW
+                            && (1..=raw_size / 4).contains(&distinct_paths)
+                    };
+                    if !valid || relative != next - data || wire_size as u64 > end - next {
+                        return Err(corrupt("AMAX Shared Data bucket metadata"));
+                    }
+                    shared_buckets.push(SharedBucketMeta {
+                        offset: next,
+                        wire_size,
+                        raw_size,
+                        distinct_paths,
+                    });
+                    next += wire_size as u64;
+                }
+                if shared_buckets.iter().all(|bucket| bucket.wire_size == 0) {
+                    return Err(corrupt("empty AMAX Shared Data directory"));
+                }
+            }
+            _ => return Err(corrupt("AMAX Shared Data bucket count")),
+        }
+    }
     input.finish()?;
     Ok((
         PageZero {
@@ -617,6 +781,7 @@ fn decode_zero(page: &[u8], data: u64, end: u64, pos: u64) -> Result<(PageZero, 
             schema,
             columns: directory,
             wire_size: page.len() + 4,
+            shared_buckets,
             overflow_index,
         },
         next,

@@ -1,3 +1,4 @@
+mod poison;
 mod query;
 mod raw_path;
 mod stress;
@@ -12,7 +13,7 @@ use std::time::Instant;
 use lsm_engine::BlockCache;
 use lsm_engine::schemaless::{
     DEFAULT_MAX_DYNAMIC_PATHS, Document, Encoding, JsonValue, SchemaNode, Table, TableWriter,
-    VariantTag, compact, compact_reassemble,
+    VariantTag, compact, compact_reassemble, json_text_operations,
 };
 use lsm_jsonbench::{BlueskyDataset, BlueskyRow};
 use serde_json::Value;
@@ -28,7 +29,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [phase, source, work] = args.as_slice() else {
         return Err(
-            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|stress} SOURCE WORK"
+            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison} SOURCE WORK"
                 .into(),
         );
     };
@@ -39,8 +40,10 @@ fn main() -> Result<()> {
         Some("compact") => compaction(source, work),
         Some("verify") => verify(source, work),
         Some("pax") => build_pax(source, work),
-        Some("query") => query::measure(work),
+        Some("query") => query::measure(work, true),
+        Some("query-amax") => query::measure(work, false),
         Some("stress") => stress::run(work),
+        Some("poison") => poison::run(work),
         _ => Err("unknown Stage 6 benchmark phase".into()),
     }
 }
@@ -147,6 +150,7 @@ fn compaction(source: &Path, work: &Path) -> Result<()> {
         let mut marked = 0;
         for table in &inputs {
             for leaf in table.leaves() {
+                assert_eq!(leaf.zero.shared_bucket_count(), 0);
                 for (row, meta) in leaf.zero.rows.iter().enumerate() {
                     if meta.live && deleted.contains(&meta.key) {
                         marked += usize::from(
@@ -161,9 +165,11 @@ fn compaction(source: &Path, work: &Path) -> Result<()> {
         assert!(marked >= DELETES);
         let tables: Vec<_> = inputs.iter().collect();
         let output = work.join(file);
+        let text = json_text_operations();
         let start = Instant::now();
         if method == "columnar" {
             compact(&tables, &output, DEFAULT_MAX_DYNAMIC_PATHS)?;
+            assert_eq!(json_text_operations(), text);
         } else {
             compact_reassemble(&tables, &output, DEFAULT_MAX_DYNAMIC_PATHS)?;
         }
@@ -245,7 +251,7 @@ fn verify(source: &Path, work: &Path) -> Result<()> {
         "union_paths",
         "dictionary_columns",
         "sparse_columns",
-        "overflow_rows",
+        "shared_bucket_count",
         "subject_variants",
         "page_zero_bytes",
     ])?;
@@ -256,6 +262,7 @@ fn verify(source: &Path, work: &Path) -> Result<()> {
     let mut page_zero = 0;
     for (i, leaf) in table.leaves().iter().enumerate() {
         let zero = &leaf.zero;
+        assert_eq!(zero.shared_bucket_count(), 0);
         let columns = &zero.columns;
         let n = zero.schema.columns().len();
         let markers = zero
@@ -322,7 +329,7 @@ fn verify(source: &Path, work: &Path) -> Result<()> {
             union_paths.to_string(),
             dictionary.to_string(),
             sparse.to_string(),
-            columns[zero.overflow_column()].present_count.to_string(),
+            zero.shared_bucket_count().to_string(),
             variants
                 .iter()
                 .map(|tag| format!("{tag:?}"))
@@ -359,7 +366,7 @@ fn verify(source: &Path, work: &Path) -> Result<()> {
         .filter(|col| !matches!(col.kind, VariantTag::Object | VariantTag::Array))
         .count();
     let summary = serde_json::json!({
-        "verified": count, "physical_rows": physical_rows, "verify_ms": ms,
+        "verified": count, "physical_rows": physical_rows, "verify_ms": ms, "shared_bucket_count": 0,
         "subject_union_leaves": subject_unions, "leaf_count": table.leaves().len(),
         "distinct_scalar_columns": scalar_paths, "distinct_structural_columns": logical.len() - scalar_paths,
         "unions": unions,

@@ -201,15 +201,18 @@ fn pax(db: &BlueskyDataset, query: usize, path: &[PathStep]) -> Result<(Answer, 
     Ok((result.answer(query), bytes, stats.stripes_pruned))
 }
 
-pub fn measure(work: &Path) -> Result<()> {
+pub fn measure(work: &Path, with_pax: bool) -> Result<()> {
     let mut samples = csv::Writer::from_path(work.join("rust-queries.csv"))?;
     let am_cache = cache();
     let table = Table::open(work.join("live.amax"), Some(am_cache.clone()))?;
-    let db = BlueskyDataset::open(work.join("pax"), false)?;
+    let db = with_pax
+        .then(|| BlueskyDataset::open(work.join("pax"), false))
+        .transpose()?;
     let paths = paths();
     let mut answers: [Vec<Answer>; 2] = Default::default();
     for (engine, name) in ["asterix-lsm-Schemaless", "asterix-lsm-FixedPAX"]
         .into_iter()
+        .take(1 + usize::from(with_pax))
         .enumerate()
     {
         for (query, path) in paths.iter().enumerate() {
@@ -217,7 +220,9 @@ pub fn measure(work: &Path) -> Result<()> {
             let mut baseline = None;
             for pair in 1..=3 {
                 table.clear_cache();
-                db.clear_block_caches();
+                if let Some(db) = &db {
+                    db.clear_block_caches();
+                }
                 for state in ["cold", "warm"] {
                     am_cache.take_tuner_read_window();
                     let start = Instant::now();
@@ -226,7 +231,7 @@ pub fn measure(work: &Path) -> Result<()> {
                         let bytes = am_cache.take_tuner_read_window().query.disk_bytes;
                         (answer, bytes, pruned as u64)
                     } else {
-                        pax(&db, query, path)?
+                        pax(db.as_ref().unwrap(), query, path)?
                     };
                     let ms = elapsed(start);
                     let total: u64 = answer
@@ -258,7 +263,9 @@ pub fn measure(work: &Path) -> Result<()> {
             answers[engine].push(result);
         }
     }
-    db.close()?;
+    if let Some(db) = db {
+        db.close()?;
+    }
     let summary = serde_json::json!({
         "asterix-lsm-Schemaless": answers[0],
         "asterix-lsm-FixedPAX": answers[1],

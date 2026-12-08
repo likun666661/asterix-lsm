@@ -47,6 +47,7 @@ pub(crate) enum CachedBlock {
     Row(Arc<DataBlock>),
     Column(Arc<Vec<u8>>),
     Schemaless(Arc<crate::schemaless::Column>),
+    SharedData(Arc<crate::schemaless::shared::SharedBucket>),
 }
 
 impl CachedBlock {
@@ -55,6 +56,7 @@ impl CachedBlock {
             Self::Row(block) => block.memory_size(),
             Self::Column(bytes) => bytes.capacity() + size_of::<Vec<u8>>(),
             Self::Schemaless(column) => column.memory_size(),
+            Self::SharedData(bucket) => bucket.memory_size(),
         }
     }
 }

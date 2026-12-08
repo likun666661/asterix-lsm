@@ -11,20 +11,23 @@ mod json;
 mod merge;
 mod overflow;
 mod schema;
+pub(crate) mod shared;
 mod shred;
 mod wire;
 
 pub use assemble::{Projection, ScalarProjection};
 pub use codec::Encoding;
 pub use format::{
-    ColumnMeta, Leaf, MAX_LEAF_ROWS, MutableBitmap, PageZero, RowMeta, Table, TableWriter,
+    ColumnMeta, Leaf, MAX_LEAF_ROWS, MutableBitmap, PageZero, RowMeta, SharedBucketMeta, Table,
+    TableWriter,
 };
-pub use json::JsonValue;
-pub use merge::{compact, compact_reassemble};
+pub use json::{JsonTextOperations, JsonValue, json_text_operations};
+pub use merge::{compact, compact_reassemble, compact_with_policy};
 pub use schema::{
-    ColumnId, ColumnMapping, ColumnPath, DEFAULT_MAX_DYNAMIC_PATHS, NodeId, PathStep, SchemaNode,
-    SchemaTree, VariantTag, merge_schemas,
+    ColumnId, ColumnMapping, ColumnPath, DEFAULT_MAX_DYNAMIC_PATHS, NodeId, PathPolicy, PathStep,
+    SchemaNode, SchemaTree, VariantTag, merge_schemas,
 };
+pub use shared::SHARED_BUCKETS;
 pub use shred::{Cell, Column, Document};
 
 #[cfg(test)]

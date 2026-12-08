@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::overflow::{Patch, for_each_patch};
+use super::shared::{SharedBucket, Stream, bucket_for, decode_duplicates};
 use super::{Cell, Column, JsonValue, Leaf, PathStep, VariantTag};
 use crate::{Error, ReadOrigin, Result, error::corrupt};
 
@@ -51,8 +52,7 @@ impl Leaf {
                 }
             }
         }
-        let overflow = self.zero.overflow_column();
-        if self.zero.columns[overflow].present_count != 0 && !rows.is_empty() {
+        if let Some(overflow) = self.zero.legacy_overflow().filter(|_| !rows.is_empty()) {
             let column = self.read(overflow, origin)?;
             for (value, &row) in output.iter_mut().zip(rows) {
                 for (_, cell) in column.row(row) {
@@ -61,6 +61,23 @@ impl Leaf {
                     })?;
                 }
             }
+        }
+        if !rows.is_empty() {
+            self.visit_shared(&[], origin, |path, kind, column| {
+                for (value, &row) in output.iter_mut().zip(rows) {
+                    for (coords, cell) in column.row(row) {
+                        if kind.is_some() {
+                            place(value, path, coords, cell.to_json()?)?;
+                        } else {
+                            let root = value
+                                .as_mut()
+                                .ok_or_else(|| corrupt("AMAX missing document root"))?;
+                            append_duplicates(root, path, coords, cell, path.len())?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         }
         if rows
             .iter()
@@ -105,8 +122,8 @@ impl Leaf {
         } else {
             self.zero.overflow_may_affect_value(path)
         };
-        if affected {
-            let column = self.read_column(self.zero.overflow_column())?;
+        if let Some(overflow) = self.zero.legacy_overflow().filter(|_| affected) {
+            let column = self.read_column(overflow)?;
             for (row, output) in output.iter_mut().enumerate() {
                 for (_, cell) in column.row(row) {
                     for_each_patch(overflow_bytes(cell)?, |spilled, coords, patch| {
@@ -130,40 +147,114 @@ impl Leaf {
                 }
             }
         }
+        if self.zero.overflow_index.may_affect(path, true) {
+            self.visit_shared(path, ReadOrigin::Query, |spilled, kind, column| {
+                let relative = &spilled[path.len()..];
+                for (row, output) in output.iter_mut().enumerate() {
+                    for (coords, cell) in column.row(row) {
+                        if kind.is_some() {
+                            place_projected(output, relative, coords, depth, cell.to_json()?)?;
+                        } else {
+                            let root = output
+                                .get_mut(&coords[..depth])
+                                .ok_or_else(|| corrupt("AMAX missing projected object"))?;
+                            append_duplicates(
+                                root,
+                                relative,
+                                &coords[depth..],
+                                cell,
+                                spilled.len(),
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
         Ok(Projection(output))
+    }
+
+    fn visit_shared(
+        &self,
+        prefix: &[PathStep],
+        origin: ReadOrigin,
+        mut visit: impl FnMut(&[PathStep], Option<VariantTag>, &Column) -> Result<()>,
+    ) -> Result<()> {
+        struct PathStream {
+            path: Vec<PathStep>,
+            stream: Stream,
+            bucket: Arc<SharedBucket>,
+        }
+        let mut streams = Vec::new();
+        for id in 0..self.zero.shared_bucket_count() {
+            if let Some(bucket) = self.read_bucket(id, origin)? {
+                for stream in bucket.streams() {
+                    let stream = stream?;
+                    let path = bucket.path(&stream)?;
+                    if path.starts_with(prefix) {
+                        streams.push(PathStream {
+                            path,
+                            stream,
+                            bucket: Arc::clone(&bucket),
+                        });
+                    }
+                }
+            }
+        }
+        // Place ancestor markers before descendants, then append subsequent
+        // duplicate members after all first members have been reconstructed.
+        streams.sort_unstable_by(|a, b| {
+            a.stream
+                .kind
+                .is_none()
+                .cmp(&b.stream.kind.is_none())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        for PathStream {
+            path,
+            stream,
+            bucket,
+        } in streams
+        {
+            visit(&path, stream.kind, &bucket.column(&stream, &path)?)?;
+        }
+        Ok(())
     }
 
     /// Count defined tuples of an immutable leaf's path variant. The directory
     /// answers this without reading any pages unless overflow can affect the path.
     pub fn count_variant(&self, path: &[PathStep], kind: VariantTag) -> Result<usize> {
-        if self.zero.overflow_may_affect_value(path) {
+        let col = self.zero.typed_variant(path, kind);
+        if (col.is_none() || self.zero.legacy_overflow().is_some())
+            && self.zero.overflow_may_affect_value(path)
+        {
             let projection = self.project_variant(path, kind)?;
             return Ok((0..self.zero.rows.len())
                 .map(|row| projection.row(row).count())
                 .sum());
         }
-        Ok(self
-            .zero
-            .schema
-            .variants(path)
-            .find_map(|(variant, col)| {
-                (variant == kind).then_some(self.zero.columns[col].present_count)
-            })
-            .unwrap_or_default())
+        Ok(col.map_or(0, |col| self.zero.columns[col].present_count))
     }
 
     /// Project a single variant without reading sibling or descendant columns.
     /// Containers yield presence markers, and arrays carry their lengths.
     pub fn project_variant(&self, path: &[PathStep], kind: VariantTag) -> Result<ScalarProjection> {
-        let col = self
-            .zero
-            .schema
-            .variants(path)
-            .find_map(|(variant, col)| (variant == kind).then_some(col));
+        let col = self.zero.typed_variant(path, kind);
         let stored = col
             .filter(|&col| self.zero.columns[col].present_count != 0)
             .map(|col| self.read_column(col))
             .transpose()?;
+        if self.zero.legacy_overflow().is_none() {
+            if col.is_some() || !self.zero.overflow_may_affect_value(path) {
+                return Ok(ScalarProjection(stored));
+            }
+            let column = self
+                .read_bucket(bucket_for(path), ReadOrigin::Query)?
+                .map(|bucket| bucket.lookup(path, kind))
+                .transpose()?
+                .flatten();
+            return Ok(ScalarProjection(column.map(Arc::new)));
+        }
         if !self.zero.overflow_may_affect_value(path) {
             return Ok(ScalarProjection(stored));
         }
@@ -171,7 +262,7 @@ impl Leaf {
             .iter()
             .filter(|step| matches!(step, PathStep::Each))
             .count();
-        let overflow = self.read_column(self.zero.overflow_column())?;
+        let overflow = self.read_column(self.zero.legacy_overflow().unwrap())?;
         let mut output = Column::new(depth as u8);
         for row in 0..self.zero.rows.len() {
             let mut values: BTreeMap<Vec<u32>, Cell> = stored
@@ -255,24 +346,47 @@ fn place(
     place_under(root, path, coords, value)
 }
 
-fn place_under(
-    mut root: &mut JsonValue,
+fn append_duplicates(
+    root: &mut JsonValue,
     path: &[PathStep],
     mut coords: &[u32],
-    value: JsonValue,
+    cell: &Cell,
+    depth: usize,
 ) -> Result<()> {
-    let (last, rest) = path.split_last().unwrap();
-    for step in rest {
+    let JsonValue::Object(fields) = descend(root, path, &mut coords)? else {
+        return Err(corrupt("AMAX missing duplicate member object"));
+    };
+    fields.extend(decode_duplicates(cell, depth)?);
+    Ok(())
+}
+
+fn descend<'a>(
+    mut root: &'a mut JsonValue,
+    path: &[PathStep],
+    coords: &mut &[u32],
+) -> Result<&'a mut JsonValue> {
+    for step in path {
         root = match (step, root) {
             (PathStep::Field(name), JsonValue::Object(fields)) => fields
                 .iter_mut()
                 .find(|(key, _)| key.as_str() == name.as_ref())
                 .map(|(_, value)| value)
                 .ok_or_else(|| corrupt("AMAX missing object ancestor"))?,
-            (PathStep::Each, JsonValue::Array(items)) => array_slot(items, &mut coords)?,
+            (PathStep::Each, JsonValue::Array(items)) => array_slot(items, coords)?,
             _ => return Err(corrupt("AMAX ancestor type")),
         };
     }
+    Ok(root)
+}
+
+fn place_under(
+    root: &mut JsonValue,
+    path: &[PathStep],
+    mut coords: &[u32],
+    value: JsonValue,
+) -> Result<()> {
+    let (last, rest) = path.split_last().unwrap();
+    let root = descend(root, rest, &mut coords)?;
     match (last, root) {
         (PathStep::Field(name), JsonValue::Object(fields)) => {
             fields.push((name.to_string(), value))

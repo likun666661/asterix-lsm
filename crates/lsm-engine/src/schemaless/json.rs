@@ -6,9 +6,21 @@ use crate::{Result, error::corrupt};
 
 pub(crate) const MAX_DEPTH: usize = 128;
 
-#[cfg(test)]
 thread_local! {
-    pub(crate) static TEXT_OPERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEXT_OPERATIONS: std::cell::Cell<JsonTextOperations> =
+        const { std::cell::Cell::new(JsonTextOperations { parses: 0, serializes: 0 }) };
+}
+
+/// Counts JSON text operations on the calling thread. Take snapshots around
+/// synchronous compaction to measure text conversion independently of I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonTextOperations {
+    pub parses: u64,
+    pub serializes: u64,
+}
+
+pub fn json_text_operations() -> JsonTextOperations {
+    TEXT_OPERATIONS.get()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,8 +38,9 @@ pub enum JsonValue {
 
 impl JsonValue {
     pub fn parse(input: &str) -> Result<Self> {
-        #[cfg(test)]
-        TEXT_OPERATIONS.set(TEXT_OPERATIONS.get() + 1);
+        let mut stats = TEXT_OPERATIONS.get();
+        stats.parses += 1;
+        TEXT_OPERATIONS.set(stats);
         let mut parser = Parser { input, pos: 0 };
         let value = parser.value(0)?;
         parser.space();
@@ -38,8 +51,9 @@ impl JsonValue {
     }
 
     pub fn to_json(&self) -> Result<String> {
-        #[cfg(test)]
-        TEXT_OPERATIONS.set(TEXT_OPERATIONS.get() + 1);
+        let mut stats = TEXT_OPERATIONS.get();
+        stats.serializes += 1;
+        TEXT_OPERATIONS.set(stats);
         let mut out = String::new();
         self.write(&mut out, 0)?;
         Ok(out)

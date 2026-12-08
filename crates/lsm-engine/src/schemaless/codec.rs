@@ -6,7 +6,7 @@ use super::{Cell, Column, VariantTag};
 use crate::{Error, Result, error::corrupt};
 
 const MAX_STREAM_BYTES: usize = 256 << 20;
-const MAX_ENTRIES: usize = 8 << 20;
+pub(crate) const MAX_ENTRIES: usize = 8 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -153,7 +153,11 @@ pub(crate) fn encode(
     })
 }
 
-fn encode_values(out: &mut Vec<u8>, values: &[Cell], kind: Option<VariantTag>) -> Encoding {
+pub(crate) fn encode_values(
+    out: &mut Vec<u8>,
+    values: &[Cell],
+    kind: Option<VariantTag>,
+) -> Encoding {
     match kind {
         Some(VariantTag::Null | VariantTag::Object) => Encoding::LevelsOnly,
         Some(VariantTag::Bool) => {
@@ -448,11 +452,11 @@ pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<Column> {
         rep.finish()?;
     }
     coords.finish()?;
-    value.input.finish()?;
+    value.finish()?;
     Ok(column)
 }
 
-struct Values<'a> {
+pub(crate) struct Values<'a> {
     input: Input<'a>,
     encoding: Encoding,
     kind: Option<VariantTag>,
@@ -464,7 +468,7 @@ struct Values<'a> {
 }
 
 impl<'a> Values<'a> {
-    fn new(
+    pub(crate) fn new(
         bytes: &'a [u8],
         encoding: Encoding,
         kind: Option<VariantTag>,
@@ -499,7 +503,11 @@ impl<'a> Values<'a> {
         })
     }
 
-    fn next(&mut self) -> Result<Cell> {
+    pub(crate) fn finish(self) -> Result<()> {
+        self.input.finish()
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Cell> {
         let i = self.index;
         if i >= self.limit {
             return Err(corrupt("AMAX value count"));

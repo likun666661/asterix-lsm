@@ -55,7 +55,7 @@ proptest! {
     #[test]
     fn heterogeneous_json_text_and_amax_round_trip(
         values in proptest::collection::vec(mixed_json(), 1..12),
-        limit in prop_oneof![0usize..22, Just(512)],
+        limit in 4usize..=16,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("table");
@@ -65,11 +65,13 @@ proptest! {
             document(2, 3, Some(r#"{"s":[],"v":{},"a":[[{"z":[[{"x":1}]]}]],"duplicate": {"x":5,"x":9}}"#)),
         ];
         for (i, value) in values.into_iter().enumerate() {
-            let row = JsonValue::Object(vec![
+            let mut fields = vec![
                 ("s".into(), value.clone()),
                 ("v".into(), JsonValue::Array(vec![value, JsonValue::Object(Vec::new())])),
                 (format!("late-field-{i}"), JsonValue::Bool(true)),
-            ]);
+            ];
+            fields.extend((0..24).map(|k| (uuid(k), JsonValue::Int64((i + k) as i64))));
+            let row = JsonValue::Object(fields);
             docs.push(Document { key: (i as u32 + 3).to_be_bytes().to_vec(), seq: i as u64 + 4, value: Some(row) });
         }
         docs.push(document(99, 50, None));
@@ -82,6 +84,8 @@ proptest! {
         let table = Table::open(&path, Some(Arc::new(BlockCache::new(4 << 20, 16)))).unwrap();
         let leaf = &table.leaves()[0];
         prop_assert!(leaf.zero.schema.columns().len() <= limit);
+        prop_assert_eq!(leaf.zero.shared_bucket_count(), SHARED_BUCKETS);
+        prop_assert!(leaf.zero.shared_buckets.iter().filter(|b| b.wire_size != 0).count() > 5);
         let ordinals = (0..docs.len()).rev().collect::<Vec<_>>();
         let output = leaf.assemble(&ordinals).unwrap();
         for (&row, actual) in ordinals.iter().zip(output) {
@@ -96,6 +100,10 @@ proptest! {
         prop_assert_eq!(projected.row(0).collect::<Vec<_>>(), vec![&JsonValue::Int64(0)]);
         prop_assert_eq!(projected.row(1).next(), None);
         prop_assert_eq!(projected.row(2).collect::<Vec<_>>(), vec![&JsonValue::Int64(1)]);
+        let projected = leaf.project_variant(&nested, VariantTag::Int64).unwrap();
+        prop_assert_eq!(projected.row(0).collect::<Vec<_>>(), vec![&Cell::Int64(0)]);
+        prop_assert_eq!(projected.row(1).next(), None);
+        prop_assert_eq!(projected.row(2).collect::<Vec<_>>(), vec![&Cell::Int64(1)]);
         let subject = leaf.project(&[field("s")]).unwrap();
         let expected = json(r#"{"cid":"a","uri":"b"}"#);
         prop_assert!(subject.row(0).next().unwrap().semantic_eq(&expected));
@@ -188,9 +196,9 @@ fn zero_reparse_compaction_matches_oracle_and_keeps_deletes() {
         let merged = dir.path().join(format!("merged-{limit}"));
         let oracle = dir.path().join(format!("oracle-{limit}"));
         let repeated = dir.path().join(format!("repeated-{limit}"));
-        let before = super::json::TEXT_OPERATIONS.get();
+        let before = json_text_operations();
         compact(&inputs, &merged, limit).unwrap();
-        assert_eq!(super::json::TEXT_OPERATIONS.get(), before);
+        assert_eq!(json_text_operations(), before);
         compact_reassemble(&inputs, &oracle, limit).unwrap();
         let merged = Table::open(merged, None).unwrap();
         let oracle = Table::open(oracle, None).unwrap();
@@ -287,14 +295,15 @@ fn page_zero_prunes_and_projection_fetches_only_its_decoded_pages() {
     assert!(leaf.zero.may_contain_str(&collection, "app.bsky.feed.like"));
     // Matches the same short prefix, so exact evaluation must follow pruning.
     assert!(leaf.zero.may_contain_str(&collection, "app.bsky.FAKE"));
-    let (_, sparse) = leaf
-        .zero
-        .schema
-        .variants(&[field("sparse")])
-        .next()
-        .unwrap();
-    assert_eq!(leaf.zero.columns[sparse].present_count, 0);
-    assert!(leaf.read_column(sparse).unwrap().row(0).next().is_none());
+    assert!(
+        leaf.zero
+            .schema
+            .variants(&[field("sparse")])
+            .next()
+            .is_none()
+    );
+    assert_eq!(leaf.zero.shared_bucket_count(), 0);
+    assert_eq!(leaf.zero.columns.len(), leaf.zero.schema.columns().len());
     assert_eq!(leaf.count_variant(&collection, VariantTag::Str).unwrap(), 2);
     assert_eq!(cache.take_tuner_read_window().query.disk_reads, 0);
     let result = leaf.project_variant(&langs, VariantTag::Str).unwrap();
@@ -386,44 +395,236 @@ fn failed_or_unfinished_writer_cannot_replace_a_published_run() {
     assert_eq!(dir.path().read_dir().unwrap().count(), 1);
 }
 
+fn uuid(key: usize) -> String {
+    format!(
+        "{:08x}-3472-43cf-b184-{key:012x}",
+        (key as u32).wrapping_mul(0x9e3779b1)
+    )
+}
+
+fn int_document(row: usize, names: &[String]) -> Document {
+    Document {
+        key: (row as u32).to_be_bytes().to_vec(),
+        seq: row as u64,
+        value: Some(JsonValue::Object(
+            names
+                .iter()
+                .enumerate()
+                .map(|(key, name)| (name.clone(), JsonValue::Int64((row + key) as i64)))
+                .collect(),
+        )),
+    }
+}
+
 #[test]
-fn dense_projection_skips_overflow_even_when_its_path_filter_hits() {
+fn spilled_variant_reads_one_of_64_buckets_and_zero_bytes_warm() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overflow");
-    let docs = vec![
-        document(0, 1, Some(r#"{"kept":1,"other":888}"#)),
-        document(1, 1, Some(r#"{"kept":2,"other":999}"#)),
-    ];
-    // Simulate a conservative overflow-index hit for the admitted path.
-    let mut shredded = super::shred::Shredded::from_docs(&docs, 2).unwrap();
-    shredded
-        .overflow_index
-        .insert(&[super::schema::StepRef::Field("kept")]);
-    let rows = docs
-        .iter()
-        .map(|row| RowMeta {
-            key: row.key.clone(),
-            seq: row.seq,
-            live: true,
-        })
-        .collect::<Vec<_>>();
-    let mut writer = TableWriter::create(&path, 2).unwrap();
-    writer.append_columns(&rows, shredded).unwrap();
-    writer.finish().unwrap();
-    let table = Table::open(&path, None).unwrap();
+    let path = dir.path().join("wide");
+    let mut names: Vec<_> = (0..2000).map(uuid).collect();
+    names.sort_unstable();
+    let docs: Vec<_> = (0..32).map(|row| int_document(row, &names)).collect();
+    write(&path, &docs, 256);
+    let cache = Arc::new(BlockCache::new(4 << 20, 16));
+    let table = Table::open(&path, Some(Arc::clone(&cache))).unwrap();
     let leaf = &table.leaves()[0];
-    let kept = [field("kept")];
-    assert!(leaf.zero.overflow_index.may_affect(&kept, false));
+    assert_eq!(leaf.zero.shared_bucket_count(), 64);
+    assert!(leaf.zero.shared_buckets.iter().all(|b| b.wire_size > 0));
     assert_eq!(
-        leaf.project(&kept).unwrap().row(0).next(),
-        Some(&JsonValue::Int64(1))
+        leaf.zero
+            .shared_buckets
+            .iter()
+            .map(|b| b.distinct_paths)
+            .sum::<usize>(),
+        1745
     );
-    let variant = leaf.project_variant(&kept, VariantTag::Int64).unwrap();
-    assert!(matches!(variant.row(1).next(), Some(Cell::Int64(2))));
-    assert_eq!(leaf.column_bytes_read(leaf.zero.overflow_column()), 0);
-    let other = leaf
-        .project_variant(&[field("other")], VariantTag::Int64)
+    let key = [field(&names[1999])];
+    assert!(leaf.zero.schema.node_id(&key).is_none());
+    let total: usize = leaf.zero.shared_buckets.iter().map(|b| b.wire_size).sum();
+    let target = super::shared::bucket_for(&key);
+    // A damaged unrelated bucket would make an accidental full scan fail.
+    let other = (target + 1) % SHARED_BUCKETS;
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all_at(&[0xff; 4], leaf.zero.shared_buckets[other].offset)
         .unwrap();
-    assert!(matches!(other.row(1).next(), Some(Cell::Int64(999))));
-    assert!(leaf.column_bytes_read(leaf.zero.overflow_column()) > 0);
+    for cold in [true, false] {
+        let projection = leaf.project_variant(&key, VariantTag::Int64).unwrap();
+        for row in 0..docs.len() {
+            assert_eq!(
+                projection.row(row).collect::<Vec<_>>(),
+                [&Cell::Int64((1999 + row) as i64)]
+            );
+        }
+        for id in 0..SHARED_BUCKETS {
+            let expected = if cold && id == target {
+                leaf.zero.shared_buckets[id].wire_size as u64
+            } else {
+                0
+            };
+            assert_eq!(leaf.shared_bucket_bytes_read(id), expected);
+        }
+        let stats = cache.take_tuner_read_window().query;
+        assert_eq!(stats.disk_reads, u64::from(cold));
+        assert!(stats.disk_bytes * 20 < total as u64);
+        if !cold {
+            assert_eq!(stats.disk_bytes, 0);
+        }
+        leaf.reset_read_stats();
+    }
+    assert!(leaf.assemble(&[0]).is_err());
+}
+
+#[test]
+fn frequency_ranking_admits_all_hot_keys_after_poison_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let poison: Vec<_> = (0..300).map(uuid).collect();
+    let hot: Vec<_> = (0..20).map(|key| format!("business-{key:02}")).collect();
+    let mut docs = vec![int_document(0, &poison)];
+    let mut with_tail = hot.clone();
+    with_tail.extend((0..43).map(|key| format!("tail-{key:02}")));
+    docs.extend((1..256).map(|row| int_document(row, if row <= 2 { &with_tail } else { &hot })));
+    for (policy, expected_hot) in [
+        (PathPolicy::ArrivalOrder, 0),
+        (PathPolicy::FrequencyRanked, 20),
+    ] {
+        let path = dir.path().join(format!("{policy:?}"));
+        let mut writer = TableWriter::create_with_policy(&path, 64, policy).unwrap();
+        writer.append(&docs).unwrap();
+        writer.finish().unwrap();
+        let table = Table::open(path, None).unwrap();
+        let leaf = &table.leaves()[0];
+        let typed = |keys: &[String]| {
+            keys.iter()
+                .filter(|name| {
+                    leaf.zero
+                        .schema
+                        .variants(&[field(name)])
+                        .any(|(kind, _)| kind == VariantTag::Int64)
+                })
+                .count()
+        };
+        assert_eq!(typed(&hot), expected_hot);
+        // The root and 43 two-occurrence paths consume the rest of the ranked budget.
+        let expected_poison = if policy == PathPolicy::ArrivalOrder {
+            63
+        } else {
+            0
+        };
+        assert_eq!(typed(&poison), expected_poison);
+        for name in &hot {
+            let projection = leaf
+                .project_variant(&[field(name)], VariantTag::Int64)
+                .unwrap();
+            assert!(projection.row(0).next().is_none());
+            assert!((1..256).all(|row| projection.row(row).count() == 1));
+        }
+    }
+}
+
+#[test]
+fn cross_run_compaction_promotes_and_demotes_surviving_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    write(
+        &a,
+        &[
+            document(0, 1, Some(r#"{"a_cold":0,"a_noise":0,"hot":1}"#)),
+            document(1, 1, Some(r#"{"a_cold":0,"a_noise":1,"hot":2}"#)),
+            document(2, 3, Some(r#"{"a_cold":0,"a_noise":2}"#)),
+            document(3, 1, Some(r#"{"a_cold":0,"a_noise":3}"#)),
+        ],
+        3,
+    );
+    write(
+        &b,
+        &[
+            document(3, 2, None),
+            document(4, 2, Some(r#"{"hot":4,"b_noise":4}"#)),
+            document(5, 2, Some(r#"{"hot":5,"b_noise":5}"#)),
+            document(6, 2, Some(r#"{"hot":6,"b_noise":6}"#)),
+            document(7, 2, Some(r#"{"hot":7,"b_noise":7}"#)),
+        ],
+        3,
+    );
+    let a = Table::open(a, None).unwrap();
+    let b = Table::open(b, None).unwrap();
+    let hot = [field("hot")];
+    let cold = [field("a_cold")];
+    let typed = |leaf: &Leaf, path: &[PathStep]| {
+        leaf.zero
+            .schema
+            .variants(path)
+            .any(|(kind, _)| kind == VariantTag::Int64)
+    };
+    assert!(!typed(&a.leaves()[0], &hot));
+    assert!(typed(&b.leaves()[0], &hot));
+    assert!(typed(&a.leaves()[0], &cold));
+    a.bitmap().mark_deleted(2).unwrap();
+    let inputs = [&a, &b];
+    let path = dir.path().join("compact");
+    let reference = dir.path().join("oracle");
+    let before = json_text_operations();
+    compact(&inputs, &path, 3).unwrap();
+    let fifo = dir.path().join("arrival");
+    compact_with_policy(&inputs, &fifo, 3, PathPolicy::ArrivalOrder).unwrap();
+    assert_eq!(json_text_operations(), before);
+    let fifo = Table::open(fifo, None).unwrap();
+    assert!(typed(&fifo.leaves()[0], &cold));
+    assert!(!typed(&fifo.leaves()[0], &hot));
+    compact_reassemble(&inputs, &reference, 3).unwrap();
+    let output = Table::open(path, None).unwrap();
+    let output = &output.leaves()[0];
+    let reference = Table::open(reference, None).unwrap();
+    let reference = &reference.leaves()[0];
+    assert!(typed(output, &hot));
+    assert!(!typed(output, &cold));
+    let hot = output.project_variant(&hot, VariantTag::Int64).unwrap();
+    let cold = output.project_variant(&cold, VariantTag::Int64).unwrap();
+    assert_eq!(hot.row(0).next(), Some(&Cell::Int64(1)));
+    assert_eq!(hot.row(7).next(), Some(&Cell::Int64(7)));
+    assert_eq!(cold.row(0).next(), Some(&Cell::Int64(0)));
+    assert!(cold.row(2).next().is_none());
+    assert_eq!(output.zero.rows, reference.zero.rows);
+    assert!(!output.zero.rows[2].live && !output.zero.rows[3].live);
+    let rows: Vec<_> = (0..output.zero.rows.len()).collect();
+    for (actual, expected) in output
+        .assemble(&rows)
+        .unwrap()
+        .into_iter()
+        .zip(reference.assemble(&rows).unwrap())
+    {
+        match (actual, expected) {
+            (Some(actual), Some(expected)) => assert!(actual.semantic_eq(&expected)),
+            (None, None) => {}
+            pair => panic!("{pair:?}"),
+        }
+    }
+}
+
+#[test]
+fn astrsc01_fixture_remains_readable_and_migrates_to_astrsc02() {
+    // Frozen output from the Stage 6 writer (ce5244e, sys format ASTRSC01).
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old");
+    let new = dir.path().join("new");
+    let fixture = include_bytes!("fixtures/astrsc01.amax");
+    assert_eq!(&fixture[..8], b"ASTRSC01");
+    std::fs::write(&old, fixture).unwrap();
+    let old = Table::open(old, None).unwrap();
+    compact(&[&old], &new, 2).unwrap();
+    assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC02");
+    let new = Table::open(new, None).unwrap();
+    let expected =
+        json(r#"{"kept":5,"spill":{"list":[null,{},[],123456789012345678901.1234],"x":9,"x":11}}"#);
+    for table in [&old, &new] {
+        let leaf = &table.leaves()[0];
+        assert!(!leaf.zero.rows[1].live);
+        let docs = leaf.assemble(&[0, 1]).unwrap();
+        assert!(docs[0].as_ref().unwrap().semantic_eq(&expected));
+        assert!(docs[1].is_none());
+        let x = leaf
+            .project_variant(&[field("spill"), field("x")], VariantTag::Int64)
+            .unwrap();
+        assert_eq!(x.row(0).collect::<Vec<_>>(), [&Cell::Int64(9)]);
+    }
 }

@@ -5,6 +5,14 @@ use super::JsonValue;
 use crate::{Result, error::corrupt};
 
 pub const DEFAULT_MAX_DYNAMIC_PATHS: usize = 512;
+
+/// Admission policy applied independently to each output leaf.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathPolicy {
+    #[default]
+    FrequencyRanked,
+    ArrivalOrder,
+}
 pub type ColumnId = usize;
 pub type NodeId = usize;
 
@@ -20,7 +28,7 @@ impl PathStep {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum StepRef<'a> {
     Field(&'a str),
     Each,
