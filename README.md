@@ -4,6 +4,8 @@ A modern **Rust** LSM-Tree storage engine, SQL query integration (**Apache DataF
 
 Instead of treating academic LSM theorems or industrial heuristics on faith, `asterix-lsm` implements clean, crash-safe storage primitives from scratch and puts them under rigorous, reproducible benchmarks.
 
+> 📄 **Unified VLDB-Format Paper (Synthesizing Stages 1–5.6, 8.46M Real Events, 31 Figures)**: **[docs/paper/asterix-lsm-vldb-paper.md](docs/paper/asterix-lsm-vldb-paper.md)**
+
 ---
 
 ## Architecture & Highlights
@@ -285,6 +287,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 
 ## Documentation & Artifacts
 
+- **Unified VLDB-Format Paper (Stages 1–5.6 Synthesis, CN)**: **[docs/paper/asterix-lsm-vldb-paper.md](docs/paper/asterix-lsm-vldb-paper.md)**
 - **Stage 1 (Ch. 5 Write Stability)**: [SPEC.md](SPEC.md) · [Deep-Dive Report (CN)](docs/stage1-deep-dive-report.md) · [Exp 1 Raw Report](docs/stage1-benchmark-report.md) · [Exp 2 Cache-Miss Report](docs/stage1-cache-miss-mixed-report.md)
 - **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
 - **Stage 2.5 (Bluesky 1M Row LSM vs. DuckDB 2.0)**: [SPEC-JSONBENCH.md](SPEC-JSONBENCH.md) · [Deep-Dive Report (CN)](docs/jsonbench-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-raw-report.md)
