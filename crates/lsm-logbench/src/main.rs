@@ -44,13 +44,26 @@ fn main() -> Result<()> {
                 .block_on(async { tokio::spawn(async move { measure::run(&work).await }).await? })
         }
         [mode, work] if mode == "concurrency" => {
-            concurrency::run(Path::new(work), Path::new("docs"))
+            concurrency::run(Path::new(work), Path::new("docs"), [true; 3])
         }
         [mode, work, output] if mode == "concurrency" => {
-            concurrency::run(Path::new(work), Path::new(output))
+            concurrency::run(Path::new(work), Path::new(output), [true; 3])
+        }
+        [mode, work, output, flag, suites] if mode == "concurrency" && flag == "--suites" => {
+            let mut selected = [false; 3];
+            for suite in suites.to_string_lossy().split(',') {
+                let index = match suite {
+                    "a" => 0,
+                    "b" => 1,
+                    "c" => 2,
+                    _ => bail!("unknown concurrency suite {suite:?}; expected a, b, or c"),
+                };
+                selected[index] = true;
+            }
+            concurrency::run(Path::new(work), Path::new(output), selected)
         }
         _ => bail!(
-            "usage: lsm-logbench prepare INPUT WORK | lsm-logbench run WORK | lsm-logbench concurrency WORK [OUTPUT]"
+            "usage: lsm-logbench prepare INPUT WORK | lsm-logbench run WORK | lsm-logbench concurrency WORK [OUTPUT [--suites a,b,c]]"
         ),
     }
 }

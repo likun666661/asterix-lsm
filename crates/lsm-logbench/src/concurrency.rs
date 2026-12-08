@@ -25,11 +25,10 @@ const READ_SECONDS: Duration = Duration::from_secs(5);
 const SUITES: [&str; 3] = ["read-qps", "intra-query", "mixed-htap"];
 const BGL: Dataset = Dataset::Bgl;
 
-pub fn run(work: &Path, output: &Path) -> Result<()> {
+pub fn run(work: &Path, output: &Path, [read, intra, htap]: [bool; 3]) -> Result<()> {
     let scratch = work.join("concurrency");
     fs::create_dir(&scratch)?;
     let (_, bgl_truth) = load_truth(work, BGL)?;
-    let (_, http_truth) = load_truth(work, Dataset::HttpLogs)?;
     let mut bgl = load_rows(work, BGL)?;
     let tail = bgl.split_off(BGL.bulk_rows());
     let oracle = mixed::Oracle::new(&bgl_truth, &tail)?;
@@ -40,55 +39,59 @@ pub fn run(work: &Path, output: &Path) -> Result<()> {
     prepare_bgl(&bgl_dir, &bulk_lsm, &bulk_tantivy, &bgl, &tail)?;
     drop(bgl);
 
+    let mut snapshots = vec![snapshot_components(&bgl_dir, BGL)?];
     let http_dir = scratch.join(Dataset::HttpLogs.name());
-    fs::create_dir(&http_dir)?;
-    let http = load_rows(work, Dataset::HttpLogs)?;
-    ingest_lsm(
-        &http_dir.join(DIRECT),
-        Dataset::HttpLogs,
-        DictLayout::DirectFst,
-        &http,
-        &[],
-    )?;
-    ingest_tantivy(&http_dir.join(MULTI), Dataset::HttpLogs, &http, &[])?;
-    drop(http);
-
-    let snapshots = [(&bgl_dir, BGL), (&http_dir, Dataset::HttpLogs)]
-        .into_iter()
-        .map(|(dir, dataset)| snapshot_components(dir, dataset))
-        .collect::<Result<Vec<_>>>()?;
-    eprintln!("Settled snapshots verified. Allowing CPU to settle before Suite A.");
+    let http_truth = if intra {
+        let (_, truth) = load_truth(work, Dataset::HttpLogs)?;
+        fs::create_dir(&http_dir)?;
+        let http = load_rows(work, Dataset::HttpLogs)?;
+        ingest_lsm(
+            &http_dir.join(DIRECT),
+            Dataset::HttpLogs,
+            DictLayout::DirectFst,
+            &http,
+            &[],
+        )?;
+        ingest_tantivy(&http_dir.join(MULTI), Dataset::HttpLogs, &http, &[])?;
+        snapshots.push(snapshot_components(&http_dir, Dataset::HttpLogs)?);
+        Some(truth)
+    } else {
+        None
+    };
+    eprintln!("Settled snapshots verified. Allowing CPU to settle before measurement.");
     std::thread::sleep(Duration::from_secs(5));
     fs::write(scratch.join("host-before-a.log"), host_sample()?)?;
 
     let files = SUITES.map(|name| scratch.join(format!("stage5-concurrency-{name}.csv")));
-    let mut read = csv::Writer::from_path(&files[0])?;
-    suite_a(&bgl_dir, &bgl_truth, &mut read)?;
-    read.flush()?;
-
-    let mut intra = csv::Writer::from_path(&files[1])?;
-    suite_b(&bgl_dir, BGL, &bgl_truth, &mut intra)?;
-    suite_b(&http_dir, Dataset::HttpLogs, &http_truth, &mut intra)?;
-    intra.flush()?;
-
-    let mut htap = csv::Writer::from_path(&files[2])?;
-    let mixed = mixed::run(
-        &scratch,
-        &bulk_lsm,
-        &bulk_tantivy,
-        &tail,
-        &oracle,
-        &mut htap,
-    )?;
-    htap.flush()?;
+    if read {
+        let mut csv = csv::Writer::from_path(&files[0])?;
+        suite_a(&bgl_dir, &bgl_truth, &mut csv)?;
+        csv.flush()?;
+    }
+    if let Some(http_truth) = http_truth {
+        let mut csv = csv::Writer::from_path(&files[1])?;
+        suite_b(&bgl_dir, BGL, &bgl_truth, &mut csv)?;
+        suite_b(&http_dir, Dataset::HttpLogs, &http_truth, &mut csv)?;
+        csv.flush()?;
+    }
+    let mixed = if htap {
+        let mut csv = csv::Writer::from_path(&files[2])?;
+        let metrics = mixed::run(&scratch, &bulk_lsm, &bulk_tantivy, &tail, &oracle, &mut csv)?;
+        csv.flush()?;
+        metrics
+    } else {
+        Vec::new()
+    };
     serde_json::to_writer_pretty(
         File::create(scratch.join("run.json"))?,
         &RunMetadata { snapshots, mixed },
     )?;
 
     fs::create_dir_all(output)?;
-    for file in files {
-        fs::copy(&file, output.join(file.file_name().unwrap()))?;
+    for (file, selected) in files.iter().zip([read, intra, htap]) {
+        if selected {
+            fs::copy(file, output.join(file.file_name().unwrap()))?;
+        }
     }
     Ok(())
 }

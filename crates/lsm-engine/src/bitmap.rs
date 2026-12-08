@@ -117,6 +117,10 @@ impl DeleteBitmap {
     }
 }
 
+pub(crate) fn is_deleted(words: &[u64], pos: u32) -> bool {
+    words[pos as usize / 64] & (1 << (pos % 64)) != 0
+}
+
 pub(crate) fn sidecar(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:020}.bmap"))
 }

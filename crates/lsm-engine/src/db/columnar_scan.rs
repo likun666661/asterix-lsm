@@ -1,7 +1,8 @@
 use super::*;
 use roaring::RoaringBitmap;
 
-use crate::columnar::{ColumnChunk, ColumnType, pack_bytes};
+use crate::bitmap::is_deleted;
+use crate::columnar::{ColumnChunk, ColumnType, pack_bytes, row_schema};
 use crate::inverted::{self, IndexBuilder, IndexReader, IndexStats};
 use crate::sstable::pax::PaxSelection;
 use crate::{
@@ -14,6 +15,11 @@ struct Component {
     deleted: Vec<u64>,
 }
 
+struct MemoryComponent {
+    batch: Arc<MemBatch>,
+    deleted: Vec<u64>,
+}
+
 /// An unordered, consistent snapshot. Each live key occurs once. Dropping the
 /// iterator stops I/O immediately and releases its version and bitmap snapshot.
 pub struct ColumnarScan {
@@ -22,7 +28,8 @@ pub struct ColumnarScan {
     bounds: (Option<i64>, Option<i64>),
     equality: Vec<(usize, Vec<u8>)>,
     cache: Option<Arc<BlockCache>>,
-    memory: VecDeque<ColumnarBatch>,
+    memory: VecDeque<MemoryComponent>,
+    staging: Vec<Entry>,
     components: VecDeque<Component>,
     stripe: usize,
     stats: ColumnarScanStats,
@@ -39,8 +46,13 @@ struct TextScan {
 
 impl TextScan {
     fn matches(&self, value: &[u8]) -> bool {
-        self.query
-            .matches(|visit| (self.config.tokenizer)(value, visit))
+        self.query.matches(|visit| {
+            (self.config.tokenizer)(value, &mut |term| {
+                if !term.is_empty() {
+                    visit(term);
+                }
+            });
+        })
     }
 }
 
@@ -49,9 +61,9 @@ impl DB {
         Ok(self.scan_columnar_partitions(options, 1)?.pop().unwrap())
     }
 
-    /// Split one point-in-time scan across disjoint SSTable sets. Pending
-    /// memtable rows belong to partition zero. The partitions can be consumed
-    /// independently, in any order, while writes and compactions continue.
+    /// Split one point-in-time scan across disjoint SSTables and memory
+    /// batches. Staged rows belong to partition zero. The partitions can be
+    /// consumed independently while writes and compactions continue.
     pub fn scan_columnar_partitions(
         &self,
         options: ColumnarScanOptions<'_>,
@@ -92,7 +104,7 @@ impl DB {
             .unwrap())
     }
 
-    /// Split an inverted query across disjoint SSTable sets from one snapshot.
+    /// Split an inverted query across disjoint SSTables and memory batches.
     pub fn query_inverted_partitions(
         &self,
         query: &InvertedQuery,
@@ -124,11 +136,7 @@ impl DB {
         inverted: Option<TextScan>,
         partitions: usize,
     ) -> Result<Vec<ColumnarScan>> {
-        let row_schema = ColumnarSchema {
-            columns: vec![ColumnType::Bytes],
-            filter_column: None,
-            stripe_rows: 4096,
-        };
+        let row_schema = row_schema();
         let inner = &self.inner;
         let schema = inner
             .config
@@ -171,6 +179,7 @@ impl DB {
                     .collect(),
                 cache: options.fill_cache.then(|| Arc::clone(&inner.cache)),
                 memory: VecDeque::new(),
+                staging: Vec::new(),
                 components: VecDeque::new(),
                 stripe: 0,
                 stats: ColumnarScanStats {
@@ -182,9 +191,10 @@ impl DB {
             })
             .collect::<Vec<_>>();
         let empty = bounds.0.zip(bounds.1).is_some_and(|(lo, hi)| lo > hi);
-        let (active, immutable, pending) = {
-            // Capture the version, live masks and pending memtable rows under
-            // the lock that publishes writes and compactions.
+        let (memory, staging) = {
+            // The state lock orders this capture against whole publications.
+            // The iterator owns every mask, so later writes cannot hide rows
+            // that were visible when this snapshot was taken.
             let state = inner.state.lock();
             for (slot, table) in state.version.levels.iter().flatten().enumerate() {
                 let scan = &mut scans[slot % partitions];
@@ -203,51 +213,48 @@ impl DB {
                     });
                 }
             }
-            let mem_count = state.immutable.len() as u64 + u64::from(state.active.len() > 0);
-            let stats = &mut scans[0].stats;
-            stats.components_total += mem_count;
-            if empty {
-                stats.components_pruned += mem_count;
-                (Vec::new(), VecDeque::new(), BTreeSet::new())
-            } else {
-                (
-                    state
-                        .active
-                        .latest()
-                        .filter(|entry| state.pending.contains(&entry.seq))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    state.immutable.clone(),
-                    state.pending.clone(),
-                )
-            }
+            let tables = std::iter::once(&state.active)
+                .chain(state.immutable.iter().map(|frozen| &frozen.table));
+            let memory = tables
+                .flat_map(|table| &table.batches)
+                .map(|batch| {
+                    (!empty && batch.zone.overlaps(bounds.0, bounds.1)).then(|| MemoryComponent {
+                        batch: Arc::clone(batch),
+                        deleted: batch.deleted_snapshot(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let staging = &state.active.staging;
+            let staging = (!staging.entries.is_empty()).then(|| {
+                (!empty && staging.zone.overlaps(bounds.0, bounds.1)).then(|| {
+                    staging
+                        .entries
+                        .iter()
+                        .zip(&staging.deleted)
+                        .filter(|(entry, deleted)| !**deleted && entry.value.is_some())
+                        .map(|(entry, _)| entry.clone())
+                        .collect()
+                })
+            });
+            (memory, staging)
         };
-        let memory = &mut scans[0].memory;
-        let entries = active.iter().chain(immutable.iter().flat_map(|frozen| {
-            frozen
-                .table
-                .latest()
-                .filter(|entry| pending.contains(&entry.seq))
-        }));
-        let mut chunk = Vec::new();
-        let mut size = 0;
-        for entry in entries.filter(|entry| {
-            entry
-                .value
-                .as_ref()
-                .is_some_and(|value| inverted.as_ref().is_none_or(|index| index.matches(value)))
-        }) {
-            if chunk.len() == schema.stripe_rows
-                || (!chunk.is_empty() && size + entry.encoded_size() > 8 << 20)
-            {
-                memory.extend(entry_batch(schema, options, &chunk)?);
-                chunk.clear();
-                size = 0;
+        for (slot, component) in memory.into_iter().enumerate() {
+            let scan = &mut scans[slot % partitions];
+            scan.stats.components_total += 1;
+            if let Some(component) = component {
+                scan.memory.push_back(component);
+            } else {
+                scan.stats.components_pruned += 1;
             }
-            chunk.push(entry);
-            size += entry.encoded_size();
         }
-        memory.extend(entry_batch(schema, options, &chunk)?);
+        if let Some(rows) = staging {
+            scans[0].stats.components_total += 1;
+            if let Some(rows) = rows {
+                scans[0].staging = rows;
+            } else {
+                scans[0].stats.components_pruned += 1;
+            }
+        }
         for scan in &mut scans[..partitions - 1] {
             scan.inverted = inverted.clone();
         }
@@ -310,16 +317,16 @@ impl DB {
             return Ok(Vec::new());
         }
         sync_dir(&inner.dir)?;
-        let mut state = inner.state.lock();
-        state.writable()?;
+        let mut writer = inner.write_lock.lock();
+        inner.state.lock().writable()?;
         let metadata = indexes
             .iter()
             .map(|(table, reader)| (table.meta.id, reader.stats.total_inv_bytes))
             .collect::<Vec<_>>();
-        if let Err(error) = state.manifest.append_indexes(&metadata) {
-            inner.fail(&mut state, &error);
-            return Err(error);
-        }
+        writer
+            .manifest
+            .append_indexes(&metadata)
+            .inspect_err(|error| inner.fail(&mut inner.state.lock(), error))?;
         Ok(indexes
             .into_iter()
             .map(|(table, reader)| {
@@ -338,6 +345,76 @@ impl ColumnarScan {
 
     pub fn stats(&self) -> &ColumnarScanStats {
         &self.stats
+    }
+
+    fn next_memory(&mut self, component: MemoryComponent) -> Option<ColumnarBatch> {
+        let batch = component.batch;
+        let columns = batch.columns.as_ref().unwrap();
+        let mut selection = if let Some(text) = &self.inverted {
+            batch.inverted.as_ref().unwrap().eval(&text.query)
+        } else {
+            (0..batch.entries.len() as u32).collect()
+        };
+        let (min, max) = self.bounds;
+        let filter = self.schema.filter_column.map(|i| columns.get(i));
+        let mut deleted = 0;
+        selection.retain(|&slot| {
+            let row = slot as usize;
+            let entry = &batch.entries[row];
+            if is_deleted(&component.deleted, slot) {
+                deleted += 1;
+                return false;
+            }
+            entry.value.is_some()
+                && ((min, max) == (None, None)
+                    || filter
+                        .map_or(entry.filter, |column| Some(column.int64(row)))
+                        .is_some_and(|value| {
+                            min.is_none_or(|lo| value >= lo) && max.is_none_or(|hi| value <= hi)
+                        }))
+                && self
+                    .equality
+                    .iter()
+                    .all(|(i, expected)| columns.get(*i).value(row) == expected)
+        });
+        self.stats.bitmap_entries_skipped += deleted;
+        if let Some(text) = &mut self.inverted {
+            text.stats.bitmap_rows_filtered += deleted;
+        }
+        (!selection.is_empty()).then(|| ColumnarBatch {
+            selection,
+            columns: self
+                .projection
+                .iter()
+                .map(|&i| columns.get(i).clone())
+                .collect(),
+        })
+    }
+
+    fn next_staging(&mut self) -> Result<Option<ColumnarBatch>> {
+        let entries = std::mem::take(&mut self.staging);
+        let rows = entries
+            .iter()
+            .filter(|entry| {
+                self.inverted
+                    .as_ref()
+                    .is_none_or(|text| text.matches(entry.value.as_ref().unwrap()))
+            })
+            .collect::<Vec<_>>();
+        entry_batch(
+            &self.schema,
+            ColumnarScanOptions {
+                projected_columns: &self.projection,
+                filter_bounds: self.bounds,
+                eq_filters: &self
+                    .equality
+                    .iter()
+                    .map(|(i, value)| (*i, value.as_slice()))
+                    .collect::<Vec<_>>(),
+                fill_cache: false,
+            },
+            &rows,
+        )
     }
 
     fn next_disk(&mut self) -> Result<Option<ColumnarBatch>> {
@@ -468,8 +545,20 @@ impl Iterator for ColumnarScan {
     type Item = Result<ColumnarBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(batch) = self.memory.pop_front() {
-            return Some(Ok(batch));
+        while let Some(component) = self.memory.pop_front() {
+            if let Some(batch) = self.next_memory(component) {
+                return Some(Ok(batch));
+            }
+        }
+        if !self.staging.is_empty() {
+            match self.next_staging() {
+                Ok(Some(batch)) => return Some(Ok(batch)),
+                Ok(None) => (),
+                Err(error) => {
+                    self.components.clear();
+                    return Some(Err(error));
+                }
+            }
         }
         while !self.components.is_empty() {
             match self.next_disk() {
@@ -483,10 +572,6 @@ impl Iterator for ColumnarScan {
         }
         None
     }
-}
-
-fn is_deleted(words: &[u64], pos: u32) -> bool {
-    words[pos as usize / 64] & (1 << (pos % 64)) != 0
 }
 
 fn entry_batch(
@@ -563,13 +648,16 @@ fn entry_batch(
 }
 
 #[cfg(test)]
+mod membatch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ColumnType, CompactionConfig};
     use std::collections::BTreeMap;
     use std::sync::mpsc;
 
-    fn tuple(time: i64, category: &[u8], payload: &[u8]) -> Vec<u8> {
+    pub(super) fn tuple(time: i64, category: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut value = time.to_le_bytes().to_vec();
         crate::format::put_bytes(&mut value, category);
         value.extend_from_slice(payload);
@@ -633,7 +721,7 @@ mod tests {
         }
     }
 
-    fn collect(scan: &mut ColumnarScan) -> Vec<Vec<Vec<u8>>> {
+    pub(super) fn collect(scan: &mut ColumnarScan) -> Vec<Vec<Vec<u8>>> {
         let mut actual = Vec::new();
         for batch in scan {
             let batch = batch.unwrap();
@@ -703,7 +791,7 @@ mod tests {
         db.put(b"", &middle).unwrap();
         db.inner
             .freeze(
-                &mut db.inner.state.lock(),
+                &mut db.inner.write_lock.lock(),
                 crate::memory_pool::FlushReason::Explicit,
             )
             .unwrap();

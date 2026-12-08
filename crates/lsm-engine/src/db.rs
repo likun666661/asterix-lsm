@@ -2,15 +2,15 @@ mod columnar_scan;
 pub use columnar_scan::ColumnarScan;
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::bitmap::{Location, Mutation};
 use crate::cache::{BlockCache, CacheTree};
@@ -23,7 +23,10 @@ use crate::format::{MAX_RECORD, sync_dir};
 use crate::io::Bandwidth;
 use crate::manifest::{DataFiles, Manifest, VersionEdit, Watermark};
 use crate::memory_pool::{FlushReason, TreeMemoryStats};
-use crate::memtable::{Entry, MemTable};
+use crate::memtable::{
+    DraftBatch, Entry, MemBatch, MemLocation, MemTable, STAGING_BYTES, STAGING_ROWS, Staging,
+    entry_zone,
+};
 use crate::metrics::{Counters, Stalls};
 use crate::sstable::{Builder, Table};
 use crate::wal::{self, Wal};
@@ -57,11 +60,31 @@ struct Frozen {
     table: MemTable,
 }
 
+enum LiveLocation {
+    Disk(Location),
+    Batch(Weak<MemBatch>, u32),
+    Staging(usize),
+}
+
+struct Writer {
+    wal: Wal,
+    manifest: Manifest,
+}
+
+type WriteHint<'a> = (&'a [u8], Option<Option<u64>>);
+
+struct WritePermit<'a> {
+    writer: MutexGuard<'a, Writer>,
+    last_seq: u64,
+    previous: Vec<Option<u64>>,
+    paced_for: Duration,
+}
+
 struct State {
     active: MemTable,
-    wal: Wal,
+    wal_id: u64,
+    wal_bytes: usize,
     immutable: VecDeque<Arc<Frozen>>,
-    manifest: Manifest,
     watermark: Watermark,
     last_seq: u64,
     version: Arc<Version>,
@@ -71,8 +94,7 @@ struct State {
     stalls: Stalls,
     failure: Option<String>,
     closing: bool,
-    locations: HashMap<u64, Location>,
-    pending: BTreeSet<u64>,
+    locations: HashMap<u64, LiveLocation>,
     bitmap_stats: BitmapStats,
     pool_stats: TreeMemoryStats,
 }
@@ -97,6 +119,9 @@ pub(crate) struct Inner {
     dir: PathBuf,
     config: EngineConfig,
     _lock: fs::File,
+    // Always acquire the writer before state if both are needed. Readers
+    // only take state, and WAL and manifest I/O only take the writer.
+    write_lock: Mutex<Writer>,
     state: Mutex<State>,
     changed: Condvar,
     cache: Arc<BlockCache>,
@@ -125,20 +150,58 @@ impl Inner {
         self.changed.notify_all();
     }
 
-    fn freeze(&self, state: &mut State, reason: FlushReason) -> Result<()> {
-        state.wal.sync()?;
-        let id = state.wal.id.checked_add(1).ok_or(Error::Exhausted)?;
+    fn freeze(&self, writer: &mut Writer, reason: FlushReason) -> Result<()> {
+        self.seal_staging()?;
+        writer.wal.sync()?;
+        let id = writer.wal.id.checked_add(1).ok_or(Error::Exhausted)?;
         let wal = Wal::create(&self.dir, id)?;
-        state.immutable.push_back(Arc::new(Frozen {
-            wal_id: state.wal.id,
-            wal_bytes: state.wal.bytes,
+        let mut state = self.state.lock();
+        let frozen = Arc::new(Frozen {
+            wal_id: writer.wal.id,
+            wal_bytes: writer.wal.bytes,
             reason,
             table: std::mem::take(&mut state.active),
-        }));
-        state.wal = wal;
-        self.publish_pool(state, 0);
+        });
+        state.immutable.push_back(frozen);
+        state.wal_id = id;
+        state.wal_bytes = 0;
+        self.publish_pool(&state, 0);
         self.changed.notify_all();
+        drop(state);
+        writer.wal = wal;
         Ok(())
+    }
+
+    // The writer guard keeps staging stable while the draft is built.
+    fn seal_staging(&self) -> Result<()> {
+        let (entries, zone) = {
+            let state = self.state.lock();
+            (
+                state.active.staging.entries.clone(),
+                state.active.staging.zone,
+            )
+        };
+        if !entries.is_empty() {
+            let batch = DraftBatch::new(entries, zone, &self.config)?.finish();
+            let old = self.publish_seal(&mut self.state.lock(), batch);
+            drop(old);
+        }
+        Ok(())
+    }
+
+    fn publish_seal(&self, state: &mut State, batch: Arc<MemBatch>) -> Staging {
+        let old = state.active.seal(Arc::clone(&batch));
+        if self.config.bitmap_concurrency.is_some() {
+            let weak = Arc::downgrade(&batch);
+            for (slot, entry) in batch.entries.iter().enumerate() {
+                if entry.value.is_some() && !batch.is_deleted(slot as u32) {
+                    state
+                        .locations
+                        .insert(entry.seq, LiveLocation::Batch(weak.clone(), slot as u32));
+                }
+            }
+        }
+        old
     }
 
     fn pool_stats(&self, state: &State) -> TreeMemoryStats {
@@ -154,7 +217,7 @@ impl Inner {
             .front()
             .map(|frozen| frozen.table.min_seq)
             .or_else(|| (state.active.min_seq != 0).then_some(state.active.min_seq));
-        stats.unflushed_log_bytes = state.wal.bytes
+        stats.unflushed_log_bytes = state.wal_bytes
             + state
                 .immutable
                 .iter()
@@ -192,6 +255,7 @@ impl Inner {
     }
 
     pub(crate) fn flush_for_pool(&self, reason: FlushReason, oldest: Option<u64>) -> Result<()> {
+        let mut writer = self.write_lock.lock();
         let mut state = self.state.lock();
         state.writable()?;
         let current = state
@@ -207,17 +271,198 @@ impl Inner {
             frozen.wal_id
         } else if state.active.len() > 0 {
             self.adjust_targets(&mut state);
-            if let Err(error) = self.freeze(&mut state, reason) {
-                self.fail(&mut state, &error);
-                return Err(error);
-            }
-            state.wal.id - 1
+            drop(state);
+            self.rotate(&mut writer, reason)?;
+            state = self.state.lock();
+            state.wal_id - 1
         } else {
             return Ok(());
         };
+        drop(writer);
         while state.watermark.flushed_wal < id {
             state.writable()?;
             self.changed.wait(&mut state);
+        }
+        Ok(())
+    }
+
+    fn rotate(&self, writer: &mut Writer, reason: FlushReason) -> Result<()> {
+        self.freeze(writer, reason)
+            .inspect_err(|error| self.fail(&mut self.state.lock(), error))
+    }
+
+    fn begin_write(&self, bytes: usize, hints: &[WriteHint<'_>]) -> Result<WritePermit<'_>> {
+        let mut paced_for = Duration::ZERO;
+        loop {
+            let bitmap = self.config.bitmap_concurrency;
+            let mut previous = hints
+                .iter()
+                .map(
+                    |(_, hint)| {
+                        if bitmap.is_some() { *hint } else { Some(None) }
+                    },
+                )
+                .collect::<Vec<_>>();
+            let mut writer = self.write_lock.lock();
+            let mut state = self.state.lock();
+            state.writable()?;
+            if hard_stop(&self.config, state.depth(), state.immutable.len()) {
+                let l0 = state.depth() >= self.config.compaction.l0_stop_writes_trigger;
+                state.stalls.begin(Instant::now(), l0);
+                drop(writer);
+                self.changed.wait(&mut state);
+                continue;
+            }
+            if let Some(pool) = &self.config.write_pool
+                && pool.static_cap_reached(state.pool_stats.tree_id)
+            {
+                drop(state);
+                drop(writer);
+                pool.enforce()?;
+                continue;
+            }
+            if self.config.write_pool.is_none() && state.active.bytes >= self.config.memtable_bytes
+            {
+                // Recovery or configuration changes can leave a full active WAL.
+                drop(state);
+                self.rotate(&mut writer, FlushReason::Explicit)?;
+                continue;
+            }
+            let State { version, pacer, .. } = &mut *state;
+            let now = Instant::now();
+            let delay = pacer.delay(&self.config, version, bytes, now);
+            if !delay.is_zero() {
+                drop(writer);
+                self.changed.wait_for(&mut state, delay);
+                paced_for += now.elapsed();
+                continue;
+            }
+            let last_seq = state.last_seq;
+            for ((key, _), previous) in hints.iter().zip(&mut previous) {
+                if previous.is_none() {
+                    *previous =
+                        mem_entry(&state, key).map(|entry| entry.value.as_ref().map(|_| entry.seq));
+                }
+            }
+            let version = previous
+                .iter()
+                .any(Option::is_none)
+                .then(|| Arc::clone(&state.version));
+            drop(state);
+            let previous = hints
+                .iter()
+                .zip(previous)
+                .map(|((key, _), previous)| match previous {
+                    Some(previous) => Ok(previous),
+                    None => point_in_version(
+                        version.as_ref().unwrap(),
+                        key,
+                        &self.cache,
+                        &mut LookupStats::default(),
+                    )
+                    .map(|entry| entry.and_then(|entry| entry.value.map(|_| entry.seq))),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if bitmap == Some(BitmapConcurrencyMode::Lock) {
+                let mut state = self.state.lock();
+                if previous.iter().flatten().any(|seq| {
+                    matches!(state.locations.get(seq), Some(LiveLocation::Disk(loc))
+                        if state.compactions.iter().any(|plan| plan.contains_table(loc.table)))
+                }) {
+                    state.bitmap_stats.lock_waits += 1;
+                    drop(writer);
+                    self.changed.wait(&mut state);
+                    continue;
+                }
+            }
+            return Ok(WritePermit {
+                writer,
+                last_seq,
+                previous,
+                paced_for,
+            });
+        }
+    }
+
+    fn invalidate(
+        &self,
+        state: &mut State,
+        key: &[u8],
+        seq: u64,
+        previous: Option<u64>,
+    ) -> Result<()> {
+        match previous.and_then(|previous| state.locations.remove(&previous)) {
+            Some(LiveLocation::Disk(loc)) => {
+                let Some(table) = state
+                    .version
+                    .point_tables(key)
+                    .find(|table| table.meta.id == loc.table)
+                else {
+                    let error = corrupt("bitmap location does not match key range");
+                    self.fail(state, &error);
+                    return Err(error);
+                };
+                if table.bitmap.get().unwrap().mark(loc.pos) {
+                    state.bitmap_stats.mutations += 1;
+                }
+                if let Some(plan) = state
+                    .compactions
+                    .iter()
+                    .find(|plan| plan.contains_table(loc.table))
+                {
+                    plan.side.lock().push(Mutation {
+                        key: key.to_vec(),
+                        seq,
+                    });
+                    state.bitmap_stats.side_mutations += 1;
+                }
+            }
+            Some(LiveLocation::Batch(batch, slot)) => {
+                batch
+                    .upgrade()
+                    .expect("live batch belongs to a memtable")
+                    .mark_deleted(slot);
+            }
+            Some(LiveLocation::Staging(slot)) => state.active.staging.deleted[slot] = true,
+            None => (),
+        }
+        Ok(())
+    }
+
+    fn publish_write_stats(
+        &self,
+        state: &mut State,
+        wal_bytes: usize,
+        seq: u64,
+        count: u64,
+        bytes: usize,
+        paced_for: Duration,
+    ) {
+        let written = wal_bytes - state.wal_bytes;
+        state.last_seq = seq;
+        state.wal_bytes = wal_bytes;
+        self.counters.writes.fetch_add(count, Relaxed);
+        self.counters
+            .logical_write_bytes
+            .fetch_add(bytes as u64, Relaxed);
+        if !paced_for.is_zero() {
+            self.counters.paced_writes.fetch_add(1, Relaxed);
+            self.counters
+                .pacing_wait_nanos
+                .fetch_add(paced_for.as_nanos() as u64, Relaxed);
+        }
+        self.publish_pool(state, written);
+    }
+
+    fn finish_write(&self, mut writer: MutexGuard<'_, Writer>) -> Result<()> {
+        if self.config.write_pool.is_none()
+            && self.state.lock().active.bytes >= self.config.memtable_bytes
+        {
+            self.rotate(&mut writer, FlushReason::Explicit)?;
+        }
+        drop(writer);
+        if let Some(pool) = &self.config.write_pool {
+            pool.enforce()?;
         }
         Ok(())
     }
@@ -252,52 +497,61 @@ impl Inner {
         )?);
         sync_dir(&self.dir)?;
 
-        let mut state = self.state.lock();
-        if let Some(error) = &state.failure {
-            return Err(Error::Background(error.clone()));
-        }
-        let watermark = Watermark {
-            next_file_id: self.next_file.load(Relaxed),
-            flushed_wal: frozen.wal_id,
-            flushed_seq: frozen.table.max_seq,
-        };
-        let mut levels = state.version.levels.clone();
-        if self.config.bitmap_concurrency.is_some() {
+        let bitmap = self.config.bitmap_concurrency.is_some();
+        if bitmap {
             table.enable_bitmap()?;
-            for (pos, entry) in frozen.table.latest().enumerate() {
+        }
+        let mut writer = self.write_lock.lock();
+        let (mut levels, mut watermark) = {
+            let state = self.state.lock();
+            if let Some(error) = &state.failure {
+                return Err(Error::Background(error.clone()));
+            }
+            (state.version.levels.clone(), state.watermark)
+        };
+        watermark.next_file_id = self.next_file.load(Relaxed);
+        watermark.flushed_wal = frozen.wal_id;
+        watermark.flushed_seq = frozen.table.max_seq;
+        let mut live = Vec::new();
+        if bitmap {
+            for (pos, (entry, loc)) in frozen.table.latest_locations().enumerate() {
                 if entry.value.is_some() {
-                    if state.pending.remove(&entry.seq) {
-                        state.locations.insert(
-                            entry.seq,
-                            Location {
-                                table: meta.id,
-                                pos: pos as u32,
-                            },
-                        );
-                    } else {
+                    if frozen.table.is_deleted(loc) {
                         table.bitmap.get().unwrap().mark(pos as u32);
+                    } else {
+                        live.push((entry.seq, pos as u32));
                     }
                 }
             }
             table.save_bitmap()?;
             sync_dir(&self.dir)?;
         }
+        let table_id = meta.id;
         levels[0].push(table);
         let bytes = meta.size + meta.inv_size;
         self.commit(
-            &mut state,
+            &mut writer,
             &VersionEdit {
                 added: vec![(0, meta)],
                 removed: vec![],
                 watermark,
             },
         )?;
+        // Recovery uses the durable watermark if unlink fails.
+        let _ = fs::remove_file(wal::path(&self.dir, frozen.wal_id));
+        let mut state = self.state.lock();
+        for (seq, pos) in live {
+            state.locations.insert(
+                seq,
+                LiveLocation::Disk(Location {
+                    table: table_id,
+                    pos,
+                }),
+            );
+        }
         state.version = Arc::new(state.version.replace_levels(levels));
         state.watermark = watermark;
         state.immutable.pop_front();
-        // This WAL is obsolete even if unlink fails. Its durable watermark
-        // makes recovery safe and enables another cleanup attempt at open.
-        let _ = fs::remove_file(wal::path(&self.dir, frozen.wal_id));
         self.counters.flushed_bytes.fetch_add(bytes, Relaxed);
         self.counters.flushes.fetch_add(1, Relaxed);
         if self.config.write_pool.is_some() {
@@ -430,20 +684,29 @@ impl Inner {
             .collect::<Result<Vec<_>>>()?;
         sync_dir(&self.dir)?;
 
-        let mut state = self.state.lock();
-        if let Some(error) = &state.failure {
-            return Err(Error::Background(error.clone()));
+        if bitmap {
+            for table in &tables {
+                table.enable_bitmap()?;
+            }
         }
+        let mut writer = self.write_lock.lock();
+        let (mut levels, watermark) = {
+            let state = self.state.lock();
+            if let Some(error) = &state.failure {
+                return Err(Error::Background(error.clone()));
+            }
+            (state.version.levels.clone(), state.watermark)
+        };
         let removed = plan
             .inputs()
             .map(|(level, table)| (level, table.meta.id))
             .collect::<Vec<_>>();
         let ids: HashSet<_> = removed.iter().map(|&(_, id)| id).collect();
+        let mut transfers = 0;
+        let mut live = Vec::new();
         if bitmap {
-            state.wal.sync()?;
-            for table in &tables {
-                table.enable_bitmap()?;
-            }
+            // Persist every WAL write whose side mutation may enter the output.
+            writer.wal.sync()?;
             for mutation in plan.side.lock().drain(..) {
                 if let Ok(index) =
                     output_entries.binary_search_by(|(key, ..)| key.cmp(&mutation.key))
@@ -452,20 +715,20 @@ impl Inner {
                     if mutation.invalidates(entry_seq)
                         && tables[slot].bitmap.get().unwrap().mark(pos)
                     {
-                        state.bitmap_stats.side_transfers += 1;
+                        transfers += 1;
                     }
                 }
             }
             for (_, seq, slot, pos) in output_entries {
                 let table = &tables[slot];
                 if !table.bitmap.get().unwrap().contains(pos) {
-                    state.locations.insert(
+                    live.push((
                         seq,
                         Location {
                             table: table.meta.id,
                             pos,
                         },
-                    );
+                    ));
                 }
             }
             for table in &tables {
@@ -473,7 +736,6 @@ impl Inner {
             }
             sync_dir(&self.dir)?;
         }
-        let mut levels = state.version.levels.clone();
         let target = plan.destination;
         levels[plan.level].retain(|table| !ids.contains(&table.meta.id));
         levels[target].retain(|table| !ids.contains(&table.meta.id));
@@ -482,7 +744,7 @@ impl Inner {
 
         let watermark = Watermark {
             next_file_id: self.next_file.load(Relaxed),
-            ..state.watermark
+            ..watermark
         };
         let bytes: u64 = outputs.iter().map(|meta| meta.size + meta.inv_size).sum();
         let pages: u64 = outputs
@@ -491,13 +753,18 @@ impl Inner {
             .sum();
         let added = outputs.into_iter().map(|meta| (target, meta)).collect();
         self.commit(
-            &mut state,
+            &mut writer,
             &VersionEdit {
                 added,
                 removed,
                 watermark,
             },
         )?;
+        let mut state = self.state.lock();
+        state.bitmap_stats.side_transfers += transfers;
+        for (seq, loc) in live {
+            state.locations.insert(seq, LiveLocation::Disk(loc));
+        }
         for (_, table) in plan.inputs() {
             table.retire();
         }
@@ -527,13 +794,23 @@ impl Inner {
         Ok(())
     }
 
-    fn commit(&self, state: &mut State, edit: &VersionEdit) -> Result<()> {
-        if let Err(error) = state.manifest.append(edit) {
-            // No other worker may append after an edit with an uncertain outcome.
-            self.fail(state, &error);
-            return Err(error);
+    fn checkpoint_bitmaps(&self) -> Result<()> {
+        if self.config.bitmap_concurrency.is_some() {
+            let _writer = self.write_lock.lock();
+            let version = Arc::clone(&self.state.lock().version);
+            for table in version.levels.iter().flatten() {
+                table.save_bitmap()?;
+            }
+            sync_dir(&self.dir)?;
         }
         Ok(())
+    }
+
+    fn commit(&self, writer: &mut Writer, edit: &VersionEdit) -> Result<()> {
+        writer.manifest.append(edit).inspect_err(|error| {
+            // No other worker may append after an edit with an uncertain outcome.
+            self.fail(&mut self.state.lock(), error);
+        })
     }
 
     fn observe_output(&self, state: &mut State, bytes: u64, started: Instant) {
@@ -569,27 +846,31 @@ impl Inner {
 
     fn compaction_worker(&self) {
         loop {
-            let plan = {
+            let plan = loop {
+                // Lock mode must not pick a new plan between a writer's
+                // predecessor check and publish. Side-file mode can pick at
+                // any time because publish will attach the invalidation.
+                let writer = (self.config.bitmap_concurrency == Some(BitmapConcurrencyMode::Lock))
+                    .then(|| self.write_lock.lock());
                 let mut state = self.state.lock();
-                loop {
-                    if state.writable().is_err() {
-                        return;
-                    }
-                    let State {
-                        version,
-                        compactions,
-                        round_robin,
-                        ..
-                    } = &mut *state;
-                    if let Some(plan) =
-                        compaction::pick(version, &self.config.compaction, compactions, round_robin)
-                    {
-                        let plan = Arc::new(plan);
-                        compactions.push(Arc::clone(&plan));
-                        break plan;
-                    }
-                    self.changed.wait(&mut state);
+                if state.writable().is_err() {
+                    return;
                 }
+                let State {
+                    version,
+                    compactions,
+                    round_robin,
+                    ..
+                } = &mut *state;
+                if let Some(plan) =
+                    compaction::pick(version, &self.config.compaction, compactions, round_robin)
+                {
+                    let plan = Arc::new(plan);
+                    compactions.push(Arc::clone(&plan));
+                    break plan;
+                }
+                drop(writer);
+                self.changed.wait(&mut state);
             };
             if let Err(error) = self.compact(&plan) {
                 self.fail(&mut self.state.lock(), &error);
@@ -686,13 +967,7 @@ impl DB {
                 return Err(corrupt("gap in live WAL IDs"));
             }
             let newest = wals.peek().is_none();
-            let (wal, table) = Wal::recover(
-                &dir,
-                id,
-                &mut last_seq,
-                newest,
-                config.bitmap_concurrency.is_some(),
-            )?;
+            let (wal, table) = Wal::recover(&dir, id, &mut last_seq, newest, &config)?;
             if newest {
                 break (wal, table);
             }
@@ -708,10 +983,10 @@ impl DB {
             }));
         };
         files.cleanup(&dir, &catalog)?;
-        let (locations, pending) = if config.bitmap_concurrency.is_some() {
+        let locations = if config.bitmap_concurrency.is_some() {
             recover_bitmaps(&version, &immutable, &active, &dir)?
         } else {
-            (HashMap::new(), BTreeSet::new())
+            HashMap::new()
         };
 
         let inner = Arc::new(Inner {
@@ -725,9 +1000,9 @@ impl DB {
             bandwidth: config.bg_io_bandwidth_mb_per_sec.map(Bandwidth::new),
             state: Mutex::new(State {
                 active,
-                wal,
+                wal_id: wal.id,
+                wal_bytes: wal.bytes,
                 immutable,
-                manifest,
                 watermark,
                 last_seq,
                 version,
@@ -738,7 +1013,6 @@ impl DB {
                 failure: None,
                 closing: false,
                 locations,
-                pending,
                 bitmap_stats: BitmapStats::default(),
                 pool_stats: TreeMemoryStats {
                     tree_id,
@@ -746,6 +1020,7 @@ impl DB {
                     ..TreeMemoryStats::default()
                 },
             }),
+            write_lock: Mutex::new(Writer { wal, manifest }),
             next_file: AtomicU64::new(watermark.next_file_id),
             changed: Condvar::new(),
             counters: Counters::default(),
@@ -835,112 +1110,71 @@ impl DB {
     ) -> Result<u64> {
         let (filter, size, overhead) = self.validate_write(key, value, filter, old_filter)?;
         let inner = &self.inner;
-        let mut state = inner.state.lock();
-        let mut pacing_wait = None;
-        let mut paced_for = Duration::ZERO;
-        let bitmap = inner.config.bitmap_concurrency;
-        let previous = loop {
-            if let Some(started) = pacing_wait.take() {
-                paced_for += Instant::now() - started;
-            }
-            state.writable()?;
-            if hard_stop(&inner.config, state.depth(), state.immutable.len()) {
-                let l0 = state.depth() >= inner.config.compaction.l0_stop_writes_trigger;
-                state.stalls.begin(Instant::now(), l0);
-                inner.changed.wait(&mut state);
-                continue;
-            }
-            if let Some(pool) = &inner.config.write_pool
-                && pool.static_cap_reached(state.pool_stats.tree_id)
-            {
-                drop(state);
-                pool.enforce()?;
-                state = inner.state.lock();
-                continue;
-            }
-            if inner.config.write_pool.is_none()
-                && state.active.bytes >= inner.config.memtable_bytes
-            {
-                // Recovery or a configuration change can leave a full active WAL.
-                if let Err(error) = inner.freeze(&mut state, FlushReason::Explicit) {
-                    inner.fail(&mut state, &error);
-                    return Err(error);
-                }
-                continue;
-            }
-            let State { version, pacer, .. } = &mut *state;
-            let now = Instant::now();
-            let delay = pacer.delay(&inner.config, version, size + overhead, now);
-            if delay.is_zero() {
-                let previous = if bitmap.is_none() {
-                    None
-                } else if let Some(hint) = hint {
-                    hint
-                } else {
-                    point_in_state(&state, key, &inner.cache, &mut LookupStats::default())?
-                        .filter(|entry| entry.value.is_some())
-                        .map(|entry| entry.seq)
-                };
-                if bitmap == Some(BitmapConcurrencyMode::Lock)
-                    && previous
-                        .and_then(|seq| state.locations.get(&seq))
-                        .is_some_and(|loc| {
-                            state
-                                .compactions
-                                .iter()
-                                .any(|plan| plan.contains_table(loc.table))
-                        })
-                {
-                    state.bitmap_stats.lock_waits += 1;
-                    inner.changed.wait(&mut state);
-                    continue;
-                }
-                break previous;
-            }
-            pacing_wait = Some(now);
-            inner.changed.wait_for(&mut state, delay);
-        };
-
+        let WritePermit {
+            mut writer,
+            last_seq,
+            previous,
+            paced_for,
+        } = inner.begin_write(size + overhead, &[(key, hint)])?;
         let seq = match &inner.config.write_pool {
             Some(pool) => pool.next_lsn()?,
-            None => state.last_seq.checked_add(1).ok_or(Error::Exhausted)?,
+            None => last_seq.checked_add(1).ok_or(Error::Exhausted)?,
         };
-        let log_before = state.wal.bytes;
         let entry = Entry {
             key: key.to_vec(),
             seq,
             value: value.map(<[u8]>::to_vec),
             filter,
         };
-        if let Err(error) = state.wal.append(&entry, old_filter, inner.config.sync_wal) {
-            inner.fail(&mut state, &error);
-            return Err(error);
+        let zone = entry_zone(
+            &entry,
+            old_filter,
+            inner.config.bitmap_concurrency.is_some(),
+        );
+        let bytes = entry.memory_size();
+        if inner.state.lock().active.staging.bytes + bytes > STAGING_BYTES {
+            inner.seal_staging()?;
         }
-        if let Err(error) = Self::publish_write(inner, &mut state, entry, old_filter, previous) {
-            inner.fail(&mut state, &error);
-            return Err(error);
+
+        // Seal when the new entry fills staging. A large row goes directly
+        // into a batch so staging never holds more than its byte limit.
+        let seal = {
+            let state = inner.state.lock();
+            let staging = &state.active.staging;
+            (staging.entries.len() + 1 == STAGING_ROWS || staging.bytes + bytes >= STAGING_BYTES)
+                .then(|| (staging.entries.clone(), staging.zone))
+        };
+        let retired_staging;
+        if let Some((mut entries, mut batch_zone)) = seal {
+            entries.push(entry);
+            batch_zone.union(zone);
+            let batch = DraftBatch::new(entries, batch_zone, &inner.config)?.finish();
+            let entry = batch.entries.last().unwrap();
+            writer
+                .wal
+                .append(entry, old_filter, inner.config.sync_wal)
+                .inspect_err(|error| inner.fail(&mut inner.state.lock(), error))?;
+            let mut state = inner.state.lock();
+            inner.invalidate(&mut state, entry.key.as_slice(), seq, previous[0])?;
+            retired_staging = Some(inner.publish_seal(&mut state, batch));
+            inner.publish_write_stats(&mut state, writer.wal.bytes, seq, 1, size, paced_for);
+        } else {
+            writer
+                .wal
+                .append(&entry, old_filter, inner.config.sync_wal)
+                .inspect_err(|error| inner.fail(&mut inner.state.lock(), error))?;
+            let mut state = inner.state.lock();
+            inner.invalidate(&mut state, entry.key.as_slice(), seq, previous[0])?;
+            if inner.config.bitmap_concurrency.is_some() && entry.value.is_some() {
+                let slot = state.active.staging.entries.len();
+                state.locations.insert(seq, LiveLocation::Staging(slot));
+            }
+            state.active.stage(entry, zone);
+            inner.publish_write_stats(&mut state, writer.wal.bytes, seq, 1, size, paced_for);
+            retired_staging = None;
         }
-        if !paced_for.is_zero() {
-            inner.counters.paced_writes.fetch_add(1, Relaxed);
-            inner
-                .counters
-                .pacing_wait_nanos
-                .fetch_add(paced_for.as_nanos() as u64, Relaxed);
-        }
-        if inner.config.write_pool.is_none()
-            && state.active.bytes >= inner.config.memtable_bytes
-            && let Err(error) = inner.freeze(&mut state, FlushReason::Explicit)
-        {
-            inner.fail(&mut state, &error);
-            return Err(error);
-        }
-        if inner.config.write_pool.is_some() {
-            inner.publish_pool(&state, state.wal.bytes - log_before);
-        }
-        drop(state);
-        if let Some(pool) = &inner.config.write_pool {
-            pool.enforce()?;
-        }
+        drop(retired_staging);
+        inner.finish_write(writer)?;
         Ok(seq)
     }
 
@@ -966,57 +1200,6 @@ impl DB {
         Ok((filter, size, overhead))
     }
 
-    fn publish_write(
-        inner: &Inner,
-        state: &mut State,
-        entry: Entry,
-        old_filter: Option<i64>,
-        previous: Option<u64>,
-    ) -> Result<()> {
-        let seq = entry.seq;
-        let key = &entry.key;
-        let live = entry.value.is_some();
-        let size = key.len() + entry.value.as_ref().map_or(0, Vec::len);
-        let bitmap = inner.config.bitmap_concurrency;
-        state.last_seq = seq;
-        if bitmap.is_some() {
-            if let Some(previous) = previous {
-                state.pending.remove(&previous);
-                if let Some(loc) = state.locations.remove(&previous) {
-                    let table = state
-                        .version
-                        .point_tables(key)
-                        .find(|table| table.meta.id == loc.table)
-                        .ok_or_else(|| corrupt("bitmap location does not match key range"))?;
-                    if table.bitmap.get().unwrap().mark(loc.pos) {
-                        state.bitmap_stats.mutations += 1;
-                    }
-                    if let Some(plan) = state
-                        .compactions
-                        .iter()
-                        .find(|plan| plan.contains_table(loc.table))
-                    {
-                        plan.side.lock().push(Mutation {
-                            key: key.clone(),
-                            seq,
-                        });
-                        state.bitmap_stats.side_mutations += 1;
-                    }
-                }
-            }
-            if live {
-                state.pending.insert(seq);
-            }
-        }
-        state.active.insert(entry, old_filter, bitmap.is_some());
-        inner.counters.writes.fetch_add(1, Relaxed);
-        inner
-            .counters
-            .logical_write_bytes
-            .fetch_add(size as u64, Relaxed);
-        Ok(())
-    }
-
     /// Atomically append and sync one group, then publish every write under
     /// the same state lock. The framed group is bounded by the WAL record limit.
     pub fn write_batch(&self, writes: &[BatchWrite<'_>]) -> Result<Vec<u64>> {
@@ -1024,8 +1207,11 @@ impl DB {
             return Ok(Vec::new());
         }
         let inner = &self.inner;
+        let bitmap = inner.config.bitmap_concurrency.is_some();
         let mut group_bytes = 12usize;
-        let mut prepared = Vec::with_capacity(writes.len());
+        let mut logical_bytes = 0;
+        let mut entries = Vec::with_capacity(writes.len());
+        let mut zone = Zone::Empty;
         for write in writes {
             let (filter, size, overhead) = self.validate_write(
                 write.key,
@@ -1037,142 +1223,91 @@ impl DB {
             if group_bytes > MAX_RECORD {
                 return Err(Error::RecordTooLarge(MAX_RECORD));
             }
-            prepared.push(filter);
+            logical_bytes += size;
+            let entry = Entry {
+                key: write.key.to_vec(),
+                seq: 0,
+                value: write.value.map(<[u8]>::to_vec),
+                filter,
+            };
+            zone.union(entry_zone(&entry, write.old_filter_key, bitmap));
+            entries.push(entry);
         }
-        let bitmap = inner.config.bitmap_concurrency;
-        let mut state = inner.state.lock();
-        let mut group = Vec::with_capacity(writes.len());
-        loop {
-            state.writable()?;
-            if hard_stop(&inner.config, state.depth(), state.immutable.len()) {
-                let l0 = state.depth() >= inner.config.compaction.l0_stop_writes_trigger;
-                state.stalls.begin(Instant::now(), l0);
-                inner.changed.wait(&mut state);
-                continue;
-            }
-            if let Some(pool) = &inner.config.write_pool
-                && pool.static_cap_reached(state.pool_stats.tree_id)
-            {
-                drop(state);
-                pool.enforce()?;
-                state = inner.state.lock();
-                continue;
-            }
-            if inner.config.write_pool.is_none()
-                && state.active.bytes >= inner.config.memtable_bytes
-            {
-                if let Err(error) = inner.freeze(&mut state, FlushReason::Explicit) {
-                    inner.fail(&mut state, &error);
-                    return Err(error);
-                }
-                continue;
-            }
-            let State { version, pacer, .. } = &mut *state;
-            let delay = pacer.delay(&inner.config, version, group_bytes, Instant::now());
-            if !delay.is_zero() {
-                inner.changed.wait_for(&mut state, delay);
-                continue;
-            }
-            let mut seen = HashMap::with_capacity(writes.len());
-            let mut locked = false;
-            for (i, (write, &filter)) in writes.iter().zip(&prepared).enumerate() {
-                let seq = state
-                    .last_seq
-                    .checked_add(i as u64 + 1)
-                    .ok_or(Error::Exhausted)?;
-                let previous = if bitmap.is_none() {
-                    None
-                } else if let Some(previous) = seen.get(write.key) {
-                    *previous
-                } else if let Some(previous) = write.previous {
-                    previous
+        let mut draft = DraftBatch::new(entries, zone, &inner.config)?;
+        let mut seen = HashSet::with_capacity(if bitmap { writes.len() } else { 0 });
+        let hints = writes
+            .iter()
+            .map(|write| {
+                let hint = if bitmap && seen.insert(write.key) {
+                    write.previous
                 } else {
-                    point_in_state(&state, write.key, &inner.cache, &mut LookupStats::default())?
-                        .filter(|entry| entry.value.is_some())
-                        .map(|entry| entry.seq)
+                    Some(None)
                 };
-                if bitmap == Some(BitmapConcurrencyMode::Lock)
-                    && previous
-                        .and_then(|seq| state.locations.get(&seq))
-                        .is_some_and(|loc| {
-                            state
-                                .compactions
-                                .iter()
-                                .any(|plan| plan.contains_table(loc.table))
-                        })
-                {
-                    locked = true;
-                    break;
+                (write.key, hint)
+            })
+            .collect::<Vec<_>>();
+        let WritePermit {
+            mut writer,
+            last_seq,
+            previous,
+            paced_for,
+        } = inner.begin_write(group_bytes, &hints)?;
+        let count = draft.entries.len() as u64;
+        let first = if let Some(pool) = &inner.config.write_pool {
+            pool.reserve_lsns(count)?
+        } else {
+            last_seq.checked_add(count).ok_or(Error::Exhausted)? - count + 1
+        };
+        let sequences: Vec<_> = (first..=first + (count - 1)).collect();
+        for (entry, &seq) in draft.entries.iter_mut().zip(&sequences) {
+            entry.seq = seq;
+        }
+        let batch = draft.finish();
+        writer
+            .wal
+            .append_batch(
+                &batch.entries,
+                writes.iter().map(|write| write.old_filter_key),
+            )
+            .inspect_err(|error| inner.fail(&mut inner.state.lock(), error))?;
+
+        let mut state = inner.state.lock();
+        for (entry, previous) in batch.entries.iter().zip(previous) {
+            inner.invalidate(&mut state, &entry.key, entry.seq, previous)?;
+        }
+        state.active.add_batch(Arc::clone(&batch));
+        if bitmap {
+            let weak = Arc::downgrade(&batch);
+            for (slot, entry) in batch.entries.iter().enumerate() {
+                if entry.value.is_some() && !batch.is_deleted(slot as u32) {
+                    state
+                        .locations
+                        .insert(entry.seq, LiveLocation::Batch(weak.clone(), slot as u32));
                 }
-                group.push((
-                    Entry {
-                        key: write.key.to_vec(),
-                        seq,
-                        value: write.value.map(<[u8]>::to_vec),
-                        filter,
-                    },
-                    write.old_filter_key,
-                    previous,
-                ));
-                seen.insert(write.key, write.value.map(|_| seq));
-            }
-            if !locked {
-                break;
-            }
-            state.bitmap_stats.lock_waits += 1;
-            group.clear();
-            inner.changed.wait(&mut state);
-        }
-        if let Some(pool) = &inner.config.write_pool {
-            let first = pool.reserve_lsns(group.len() as u64)?;
-            let base = state.last_seq;
-            for (index, (entry, _, previous)) in group.iter_mut().enumerate() {
-                entry.seq = first + index as u64;
-                if let Some(seq) = previous.as_mut().filter(|seq| **seq > base) {
-                    *seq = first + (*seq - base - 1);
-                }
             }
         }
-        let log_before = state.wal.bytes;
-        if let Err(error) = state.wal.append_batch(&group) {
-            inner.fail(&mut state, &error);
-            return Err(error);
-        }
-        let mut sequences = Vec::with_capacity(group.len());
-        for (entry, old_filter, previous) in group {
-            sequences.push(entry.seq);
-            if let Err(error) = Self::publish_write(inner, &mut state, entry, old_filter, previous)
-            {
-                inner.fail(&mut state, &error);
-                return Err(error);
-            }
-        }
-        if inner.config.write_pool.is_none()
-            && state.active.bytes >= inner.config.memtable_bytes
-            && let Err(error) = inner.freeze(&mut state, FlushReason::Explicit)
-        {
-            inner.fail(&mut state, &error);
-            return Err(error);
-        }
-        if inner.config.write_pool.is_some() {
-            inner.publish_pool(&state, state.wal.bytes - log_before);
-        }
+        inner.publish_write_stats(
+            &mut state,
+            writer.wal.bytes,
+            *sequences.last().unwrap(),
+            count,
+            logical_bytes,
+            paced_for,
+        );
         drop(state);
-        if let Some(pool) = &inner.config.write_pool {
-            pool.enforce()?;
-        }
+        inner.finish_write(writer)?;
         Ok(sequences)
     }
 
     /// Sync active WAL records. Rotation has already synced all earlier WALs.
     pub fn sync_wal(&self) -> Result<()> {
-        let mut state = self.inner.state.lock();
-        state.writable()?;
-        if let Err(error) = state.wal.sync() {
-            self.inner.fail(&mut state, &error);
-            return Err(error);
-        }
-        Ok(())
+        let inner = &self.inner;
+        let mut writer = inner.write_lock.lock();
+        inner.state.lock().writable()?;
+        writer
+            .wal
+            .sync()
+            .inspect_err(|error| inner.fail(&mut inner.state.lock(), error))
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -1493,7 +1628,7 @@ impl DB {
             ));
         }
         self.inner.counters.range_scans.fetch_add(1, Relaxed);
-        let (active, immutable, version, pending, threshold, total) = {
+        let (active, immutable, version, threshold, total) = {
             let state = self.inner.state.lock();
             let memtables = std::iter::once(&state.active)
                 .chain(state.immutable.iter().map(|frozen| &frozen.table))
@@ -1527,12 +1662,27 @@ impl DB {
             } else {
                 Vec::new()
             };
-            let pending = (mode == FilterScanMode::PruneWithBitmap).then(|| state.pending.clone());
+            let immutable = state
+                .immutable
+                .iter()
+                .map(|frozen| {
+                    let deleted = (mode == FilterScanMode::PruneWithBitmap
+                        && frozen.table.zone.overlaps(min, max))
+                    .then(|| {
+                        frozen
+                            .table
+                            .batches
+                            .iter()
+                            .map(|batch| batch.deleted_snapshot())
+                            .collect::<Vec<_>>()
+                    });
+                    (Arc::clone(frozen), deleted)
+                })
+                .collect::<Vec<_>>();
             (
                 active,
-                state.immutable.clone(),
+                immutable,
                 Arc::clone(&state.version),
-                pending,
                 threshold,
                 total,
             )
@@ -1546,13 +1696,26 @@ impl DB {
         };
         let memory = std::iter::once(active.iter())
             .filter(|entries| entries.len() != 0)
-            .map(|entries| Box::new(entries) as Box<dyn Iterator<Item = &Entry>>)
+            .map(|entries| {
+                Box::new(entries.map(|entry| (entry, false)))
+                    as Box<dyn Iterator<Item = (&Entry, bool)>>
+            })
             .chain(
                 immutable
                     .iter()
-                    .map(|frozen| &frozen.table)
-                    .filter(|table| table.len() != 0 && selected(table.zone, table.max_seq))
-                    .map(|table| Box::new(table.latest()) as Box<dyn Iterator<Item = &Entry>>),
+                    .map(|(frozen, deleted)| (&frozen.table, deleted.as_ref()))
+                    .filter(|(table, _)| table.len() != 0 && selected(table.zone, table.max_seq))
+                    .map(|(table, deleted)| {
+                        Box::new(table.latest_locations().map(move |(entry, loc)| {
+                            let superseded = match (deleted, loc) {
+                                (Some(deleted), MemLocation::Batch(batch, slot)) => {
+                                    crate::bitmap::is_deleted(&deleted[batch], slot)
+                                }
+                                _ => false,
+                            };
+                            (entry, superseded)
+                        })) as Box<dyn Iterator<Item = (&Entry, bool)>>
+                    }),
             );
         let tables = version
             .levels
@@ -1567,12 +1730,12 @@ impl DB {
         let reads = Cell::new(0);
         let visited = Cell::new(0);
         let mut rows = Vec::new();
-        if let Some(pending) = pending {
+        if mode == FilterScanMode::PruneWithBitmap {
             for entries in memory {
                 stats.components_scanned += 1;
-                for entry in entries {
+                for (entry, deleted) in entries {
                     stats.entries_scanned += 1;
-                    if pending.contains(&entry.seq)
+                    if !deleted
                         && matches(entry)
                         && let Some(value) = &entry.value
                     {
@@ -1602,7 +1765,9 @@ impl DB {
             let mut sources: Vec<Box<dyn Iterator<Item = Result<Entry>>>> = Vec::new();
             for entries in memory {
                 stats.components_scanned += 1;
-                sources.push(Box::new(entries.cloned().map(Ok).inspect(count)));
+                sources.push(Box::new(
+                    entries.map(|(entry, _)| Ok(entry.clone())).inspect(count),
+                ));
             }
             for table in tables {
                 stats.components_scanned += 1;
@@ -1646,31 +1811,35 @@ impl DB {
     /// Flush writes visible when this call starts and wait for their manifest edit.
     pub fn flush(&self) -> Result<()> {
         let inner = &self.inner;
+        let mut writer = inner.write_lock.lock();
         let mut state = inner.state.lock();
         state.writable()?;
         let id = if state.active.len() == 0 {
-            state.wal.id - 1
+            state.wal_id - 1
         } else {
-            state.wal.id
+            state.wal_id
         };
+        while state.wal_id == id && state.watermark.flushed_wal < id {
+            state.writable()?;
+            if state.immutable.len() < inner.config.max_imm_memtables {
+                drop(state);
+                inner.rotate(&mut writer, FlushReason::Explicit)?;
+                state = inner.state.lock();
+            } else {
+                drop(writer);
+                inner.changed.wait(&mut state);
+                drop(state);
+                writer = inner.write_lock.lock();
+                state = inner.state.lock();
+            }
+        }
+        drop(writer);
         while state.watermark.flushed_wal < id {
             state.writable()?;
-            if state.wal.id == id && state.immutable.len() < inner.config.max_imm_memtables {
-                if let Err(error) = inner.freeze(&mut state, FlushReason::Explicit) {
-                    inner.fail(&mut state, &error);
-                    return Err(error);
-                }
-            } else {
-                inner.changed.wait(&mut state);
-            }
+            inner.changed.wait(&mut state);
         }
-        if inner.config.bitmap_concurrency.is_some() {
-            for table in state.version.levels.iter().flatten() {
-                table.save_bitmap()?;
-            }
-            sync_dir(&inner.dir)?;
-        }
-        Ok(())
+        drop(state);
+        inner.checkpoint_bitmaps()
     }
 
     /// Wait for currently eligible compactions to finish. Callers should stop
@@ -1726,11 +1895,13 @@ impl DB {
             return Ok(());
         }
         let sync = {
+            let mut writer = self.inner.write_lock.lock();
             let mut state = self.inner.state.lock();
             state.closing = true;
             state.stalls.end();
             self.inner.changed.notify_all();
-            state.wal.sync()
+            drop(state);
+            writer.wal.sync()
         };
         let mut panicked = false;
         for worker in self.workers.drain(..) {
@@ -1743,13 +1914,7 @@ impl DB {
         if let Some(error) = &self.inner.state.lock().failure {
             return Err(Error::Background(error.clone()));
         }
-        if self.inner.config.bitmap_concurrency.is_some() {
-            for table in self.inner.state.lock().version.levels.iter().flatten() {
-                table.save_bitmap()?;
-            }
-            sync_dir(&self.inner.dir)?;
-        }
-        Ok(())
+        self.inner.checkpoint_bitmaps()
     }
 }
 
@@ -1805,29 +1970,14 @@ fn point_in_version(
     Ok(best)
 }
 
-fn point_in_state(
-    state: &State,
-    key: &[u8],
-    cache: &BlockCache,
-    stats: &mut LookupStats,
-) -> Result<Option<Entry>> {
-    if let Some(entry) = mem_entry(state, key) {
-        return Ok(Some(entry.clone()));
-    }
-    point_in_version(&state.version, key, cache, stats)
-}
-
-type LiveLocations = HashMap<u64, Location>;
-
 fn recover_bitmaps(
     version: &Version,
     immutable: &VecDeque<Arc<Frozen>>,
     active: &MemTable,
     dir: &Path,
-) -> Result<(LiveLocations, BTreeSet<u64>)> {
-    let mut latest = HashMap::<Vec<u8>, (u64, Option<Location>)>::new();
+) -> Result<HashMap<u64, LiveLocation>> {
+    let mut latest = HashMap::<Vec<u8>, (u64, Option<LiveLocation>)>::new();
     let mut tables = HashMap::new();
-    let mut pending = BTreeSet::new();
     for table in version.levels.iter().flatten() {
         table.enable_bitmap()?;
         let bitmap = table.bitmap.get().unwrap();
@@ -1839,15 +1989,15 @@ fn recover_bitmaps(
                 latest.entry(key.to_vec()).or_insert((0, None))
             };
             if seq > slot.0 {
-                if let Some(previous) = slot.1 {
+                if let Some(LiveLocation::Disk(previous)) = &slot.1 {
                     tables[&previous.table].mark(previous.pos);
                 }
                 *slot = (
                     seq,
-                    live.then_some(Location {
+                    live.then_some(LiveLocation::Disk(Location {
                         table: table.meta.id,
                         pos,
-                    }),
+                    })),
                 );
             } else if live {
                 bitmap.mark(pos);
@@ -1868,16 +2018,28 @@ fn recover_bitmaps(
         .map(|frozen| &frozen.table)
         .chain(std::iter::once(active))
     {
-        for entry in table.latest() {
+        for (entry, location) in table.latest_locations() {
             let slot = latest.entry(entry.key.clone()).or_insert((0, None));
-            if let Some(previous) = slot.1.take() {
-                tables[&previous.table].mark(previous.pos);
+            match slot.1.take() {
+                Some(LiveLocation::Disk(previous)) => {
+                    tables[&previous.table].mark(previous.pos);
+                }
+                Some(LiveLocation::Batch(batch, pos)) => {
+                    batch.upgrade().unwrap().mark_deleted(pos);
+                }
+                Some(LiveLocation::Staging(_)) => unreachable!("recovery seals staging"),
+                None => (),
             }
-            pending.remove(&slot.0);
-            slot.0 = entry.seq;
-            if entry.value.is_some() {
-                pending.insert(entry.seq);
-            }
+            let MemLocation::Batch(batch, pos) = location else {
+                unreachable!("recovery seals staging");
+            };
+            *slot = (
+                entry.seq,
+                entry
+                    .value
+                    .as_ref()
+                    .map(|_| LiveLocation::Batch(Arc::downgrade(&table.batches[batch]), pos)),
+            );
         }
     }
     for table in version.levels.iter().flatten() {
@@ -1885,13 +2047,10 @@ fn recover_bitmaps(
         table.save_bitmap()?;
     }
     sync_dir(dir)?;
-    Ok((
-        latest
-            .into_values()
-            .filter_map(|(seq, loc)| loc.map(|loc| (seq, loc)))
-            .collect(),
-        pending,
-    ))
+    Ok(latest
+        .into_values()
+        .filter_map(|(seq, loc)| loc.map(|loc| (seq, loc)))
+        .collect())
 }
 
 fn create_directory(path: &Path) -> Result<PathBuf> {

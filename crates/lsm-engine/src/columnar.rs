@@ -33,6 +33,14 @@ pub struct ColumnarSchema {
     pub stripe_rows: usize,
 }
 
+pub(crate) fn row_schema() -> ColumnarSchema {
+    ColumnarSchema {
+        columns: vec![ColumnType::Bytes],
+        filter_column: None,
+        stripe_rows: 4096,
+    }
+}
+
 impl ColumnarSchema {
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=256).contains(&self.columns.len())
@@ -200,6 +208,18 @@ impl ColumnChunk {
             return Err(corrupt("invalid column chunk"));
         }
         Ok(chunk)
+    }
+
+    pub(crate) fn memory_size(&self) -> usize {
+        let arc_header = 2 * size_of::<usize>();
+        arc_header
+            + size_of::<Vec<u8>>()
+            + self.bytes.capacity()
+            + self.dictionary.as_ref().map_or(0, |dict| {
+                arc_header
+                    + dict.len() * size_of::<Vec<u8>>()
+                    + dict.iter().map(Vec::capacity).sum::<usize>()
+            })
     }
 
     pub(crate) fn paged(positions: Arc<[u32]>, chunks: Vec<Option<Self>>) -> Self {
