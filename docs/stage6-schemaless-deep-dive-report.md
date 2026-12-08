@@ -180,14 +180,41 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 7. 复现命令
+## 7. Stage 6.6 复仇实证：零装箱类型化列向量 + 字典直聚 + 延迟物化（对应原文 §5，Fig. 36）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.6-TYPED-VECTORS.md](../SPEC-STAGE6.6-TYPED-VECTORS.md) · [Stage 6.6 Raw Report](stage6.6-typed-vectors-raw-report.md) · [Stage 6.6 Queries CSV](stage6.6-typed-vectors-queries.csv)
+
+针对第 5 节指出的 CPU 装箱短板（以及 Alkowaileet & Carey §5 Fig. 9e 揭示的“急切拼装/装箱会吞噬列存 I/O 红利”），我们在**零磁盘格式变更**（17 个 flush run 与压缩后的 `193,893,801` 字节 `ASTRSC02` 文件与 Stage 6.5 **字节级完全一致**，SHA-256 `a6024bc3dc43783fedbb10d15644850ea9dd8cab6f7d468f6e4e65bbc7f2a8b6`）且**零新增外部依赖**的前提下，重构了解码态 `BlockCache` 与 `Leaf` 向量化执行原语：
+- **零装箱 `TypedColumn`（`typed.rs`）**：把解码态缓存从 `Vec<Cell>`（百万次 `Arc<str>` 堆分配）替换为连续 `Vec<i64>`、`FlatBytes { data, offsets }` 以及**原样保留磁盘字典编码的 `DictBytes { dict_data, dict_offsets, codes }`**（4,096 行字典页常驻 20 KiB 缓存仅占 `< 17 KiB`！）；稠密标量列采用 1:1 直接行号索引，消除偏移间接寻址。
+- **5 项通用列存算子（`execute.rs` & `distinct.rs`）**：`filter_int64` → `SelectionVector` + `count_nonempty_str_selected` 延迟物化（空选集直接 `0 B` 跳过 `text` 页）、`count_rows_containing_str`（单次字典查表 + `u32` 整数比对）、`aggregate_str_counts`（L1 缓存 `counts[code] += 1` 字典直聚）、`visit_distinct_str`（Leaf 内去重 + `xxh3_64` 共享 Arena **100% 精确字节比较**去重表，已通过强制哈希碰撞单测）。
+
+![Stage 6.6: Zero-Boxing Typed Column Vectors & Dictionary-Direct Execution](figures/fig36_stage6_6_typed_vectors_revenge.png)
+
+### 7.1 Bluesky 1M（`943,687` 存活文档）同会话实测：零 Schema 热读 5 胜 2 平正面硬刚 DuckDB 2.0.1 `STRUCT`！
+
+| 查询 | 语义与结构 | Stage 6.5 Boxed (冷 / 热) | **Stage 6.6 Vectorized (冷 / 热)** | **DuckDB 2.0.1 `STRUCT` 上限** | Vectorized vs Boxed (冷 / 热) | **Vectorized vs DuckDB `STRUCT` (热)** |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`SQ1`** | `GROUP BY collection` (`943.7k`) | `23.15 / 10.33 ms` | **`8.79 / 1.914 ms`** | `4.96 / 2.379 ms` | **`2.63× / 5.40×`** | **AMAX 反杀 `1.24×`！** |
+| **`SQ2`** | `COUNT(DISTINCT did)` (`177k`) | `58.04 / 26.79 ms` | **`39.03 / 19.139 ms`** | `24.98 / 21.231 ms` | **`1.49× / 1.40×`** | **AMAX 反杀 `1.11×`！** |
+| **`SQ3`** | `time_us + text<>''` (`JQ6` 复仇) | `30.22 / 5.236 ms` | **`23.47 / 2.494 ms`** | `3.08 / 2.334 ms` | **`1.29× / 2.10×`** | **几乎打平（差 `0.16 ms`）！** |
+| **`SQ4`** | 一维数组 `langs[]` 含 `'en'` | `7.54 / 2.505 ms` | **`7.12 / 2.498 ms`** | `6.81 / 4.254 ms` | `1.06× / 1.00×` | **AMAX 领先 `1.70×`！** |
+| **`SQ5`** | 深层可选对象 `embed.$type` | `5.66 / 2.296 ms` | **`4.75 / 1.438 ms`** | `3.75 / 1.246 ms` | **`1.19× / 1.60×`** | **几乎打平（差 `0.19 ms`）！** |
+| **`SQ6`** | 二维嵌套数组 `facets[][].$type` | `6.22 / 2.375 ms` | **`5.09 / 1.361 ms`** | `15.14 / 12.516 ms` | **`1.22× / 1.75×`** | **AMAX 暴打 `9.20×`（冷读亦快 `2.98×`）！** |
+| **`SQ7`** | 真实多态 `Union(Obj,Str)` `subject` | `0.027 / 0.026 ms` | **`0.026 / 0.025 ms`** | `117.6 / 110.4 ms` | `1.04× / 1.04×` | **AMAX 降维打击 `4,416×`！** |
+
+- **历史性里程碑**：在**零预声明 Schema、100% 无损保真、且磁盘比 DuckDB STRUCT 更小（`193.89 vs 197.41 MB`）**的前提下，单线程热读在 **`SQ1`、`SQ2`、`SQ4`、`SQ6`、`SQ7` 全部 5 项反杀静态预拆列的 DuckDB 2.0.1 `STRUCT`**，并在其余 2 项（`SQ3`、`SQ5`）将差距压缩至 **`0.16–0.19 ms`**！
+- **诚实观测**：在 Bluesky 的 AT-URI 主键序下，全部 242 个 Leaf 都至少包含 1 条满足 `SQ3` 时间阈值的存活行，因此 `SQ3` 冷读跳过 `0/242` 个 Leaf（仍读 `10.77 MB`，其中 `6.95 MB` 为 `text` 页，冷读 `23.47 ms` 落后按时间序排布的 DuckDB STRUCT `3.08 ms`）；独立延迟物化单测严格验证了空选集下 `text` 列读取精确为 **`0 B`**。
+
+---
+
+## 8. 复现命令
 
 ```bash
-# 1. 运行全部 71 个测试与严格 Clippy 检查
+# 1. 运行全部 75 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6 / 6.5 压测与消融
+# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6 / 6.5 / 6.6 压测与消融
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 rust_work=bench-data/stage6-work
@@ -202,7 +229,8 @@ target/release/lsm-schemaless-bench stress "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench poison "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6 & 6.5 四张 300 DPI 高清论文配图 (fig32-fig35)
+# 3. 重新生成 Stage 6 / 6.5 / 6.6 五张 300 DPI 高清论文配图 (fig32-fig36)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
 ```

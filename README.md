@@ -255,12 +255,27 @@ Solving the exact schema-explosion cliff exposed in Stage 6 without adding any e
 
 ![Stage 6.5 Revenge: 64-Bucket Binary Shared Data & Top-K Frequency Promotion](docs/figures/fig35_stage6_5_shared_data_revenge.png)
 
+#### Stage 6.6 — Zero-Boxing Typed Column Vectors, Dictionary-Direct Execution & Late Materialization (PVLDB 2022, §5)
+With **zero wire-format changes** (byte-identical `193.89 MB` `ASTRSC02` files, SHA-256 verified) and **zero new external dependencies**, replacing boxed `Vec<Cell>` (`Cell::Str(Arc<str>)`) in `BlockCache` with contiguous typed vectors (`Vec<i64>`, `FlatBytes`, dictionary-preserving `DictBytes`) plus five general-purpose vectorized `Leaf` operators (`filter_int64`, late-materialized `count_nonempty_str_selected`, dictionary-direct `aggregate_str_counts` & `count_rows_containing_str`, and exact byte-arena `visit_distinct_str`) enables **zero-schema `asterix-lsm` to beat static pre-shredded `DuckDB 2.0.1 STRUCT` on 5 of 7 warm Bluesky 1M queries and virtually tie the other 2 (within `0.16–0.19 ms`)**:
+
+| Query (`943,687` Live Docs, 1 Thread) | Stage 6.5 Boxed (Cold / Warm) | **Stage 6.6 Vectorized (Cold / Warm)** | `DuckDB 2.0.1 STRUCT` (Cold / Warm) | Vectorized vs Boxed | **Vectorized vs `DuckDB STRUCT` (Warm)** |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`SQ1`** `GROUP BY collection` | `23.15 / 10.33 ms` | **`8.79 / 1.914 ms`** | `4.96 / 2.379 ms` | **`2.63× / 5.40×`** | **AMAX wins `1.24×`!** |
+| **`SQ2`** `COUNT(DISTINCT did)` | `58.04 / 26.79 ms` | **`39.03 / 19.139 ms`** | `24.98 / 21.231 ms` | **`1.49× / 1.40×`** | **AMAX wins `1.11×`!** |
+| **`SQ3`** `time_us + text<>''` | `30.22 / 5.236 ms` | **`23.47 / 2.494 ms`** | `3.08 / 2.334 ms` | **`1.29× / 2.10×`** | Virtual tie (`+0.16 ms`)! |
+| **`SQ4`** 1D array `langs[]='en'` | `7.54 / 2.505 ms` | **`7.12 / 2.498 ms`** | `6.81 / 4.254 ms` | `1.06× / 1.00×` | **AMAX wins `1.70×`!** |
+| **`SQ5`** Deep opt. `embed.$type` | `5.66 / 2.296 ms` | **`4.75 / 1.438 ms`** | `3.75 / 1.246 ms` | **`1.19× / 1.60×`** | Near tie (`+0.19 ms`)! |
+| **`SQ6`** 2D array `facets[][].$type` | `6.22 / 2.375 ms` | **`5.09 / 1.361 ms`** | `15.14 / 12.516 ms` | **`1.22× / 1.75×`** | **AMAX crushes `9.20×` (`2.98×` cold)!** |
+| **`SQ7`** Union `subject` | `0.027 / 0.026 ms` | **`0.026 / 0.025 ms`** | `117.6 / 110.4 ms` | `1.04× / 1.04×` | **AMAX crushes `4,416×`!** |
+
+![Stage 6.6: Zero-Boxing Typed Column Vectors & Dictionary-Direct Execution](docs/figures/fig36_stage6_6_typed_vectors_revenge.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (71 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6/6.5 Schemaless AMAX ASTRSC02 500-case proptest)
+# Run full workspace tests (75 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6/6.5/6.6 Schemaless AMAX ASTRSC02 500-case proptest)
 cargo test --workspace
 
 # Strict lint check
@@ -314,7 +329,7 @@ target/release/lsm-schemaless-bench stress bench-data/jsonbench-run bench-data/s
 target/release/lsm-schemaless-bench poison bench-data/jsonbench-run bench-data/stage6-work
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work bench-data/stage6-duck --rust-work bench-data/stage6-work --phase export
 
-# Regenerate all 35 publication figures (300 DPI)
+# Regenerate all 36 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -326,6 +341,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage5_logbench_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage5_concurrency_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -343,7 +359,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
 - **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
-- **Stage 6 & 6.5 (Schemaless Columnar AMAX `ASTRSC01/02` + 64-Bucket `SharedData` & Top-K Promotion)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6 Raw](docs/stage6-schemaless-raw-report.md) · [Stage 6.5 Raw](docs/stage6.5-shared-data-raw-report.md) · [Queries CSV](docs/stage6-schemaless-queries.csv) · [SharedData Ablation CSV](docs/stage6.5-shared-data-ablation.csv) · [Poison Skew CSV](docs/stage6.5-poison-skew.csv)
+- **Stage 6, 6.5 & 6.6 (Schemaless Columnar AMAX `ASTRSC01/02`, 64-Bucket `SharedData` & Zero-Boxing Typed Vectors)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6 Raw](docs/stage6-schemaless-raw-report.md) · [Stage 6.5 Raw](docs/stage6.5-shared-data-raw-report.md) · [Stage 6.6 Raw](docs/stage6.6-typed-vectors-raw-report.md) · [Stage 6.6 Queries CSV](docs/stage6.6-typed-vectors-queries.csv)
 
 ## Roadmap
 
@@ -355,5 +371,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
 - [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
-- [x] **Stage 6 & 6.5**: **Schemaless Columnar AMAX (`ASTRSC01/02`, Alkowaileet & Carey PVLDB 2022 + ClickHouse-Style 64-Bucket `SharedData` & Top-K Promotion)** — zero-dependency RFC 8259 parser, `Union(Object, Str)`, Extended Dremel + Page Zero (`193.89 MB` < DuckDB STRUCT, `4.95×` faster than STRUCT on 2D array `SQ6`, `3,807×` faster on Union `SQ7`, 100% lossless on all 943,687 Bluesky docs!), Zero-Reparse Compaction (`1.48×`), and 64-bucket binary `SharedData` (`43.8×` smaller `30.93 MB` & `1,747×–5,933×` faster spilled scan + `0`-JSON-parse cross-run hot-key promotion!)
-- [ ] **Stage 7**: Cloud-native storage (`object_store` / S3 Range Read + local NVMe column-page selective cache, Al Hubail et al., PVLDB 2026), WAL/Manifest integration for `ASTRSC02`, and numeric column inverted indexes
+- [x] **Stage 6, 6.5 & 6.6**: **Schemaless Columnar AMAX (`ASTRSC01/02`, Alkowaileet & Carey PVLDB 2022 + 64-Bucket `SharedData` + Zero-Boxing Typed Vectors)** — `193.89 MB` (< DuckDB STRUCT), 64-bucket `SharedData` (`43.8×` smaller `30.93 MB` & `1,747×–5,933×` faster spilled scan + `0`-JSON-parse cross-run promotion), and zero-boxing typed vectors + dict-direct execution (**wins 5 of 7 warm Bluesky 1M queries vs static DuckDB STRUCT**: `SQ1 1.91 ms`, `SQ2 19.1 ms`, `SQ4 2.50 ms`, `SQ6 1.36 ms = 9.20×`, `SQ7 0.025 ms = 4,416×`, ties `SQ3/SQ5` within `0.19 ms`!)
+- [ ] **Stage 7**: Page Zero PK prefix compression (Delta-Strings), Array-Delimiter-Level (`AD`), Lazy Batched Column Skip + `DB` WAL/Manifest + `PKI`/Secondary Index integration, and cloud-native S3 + NVMe selective cache (Al Hubail et al., PVLDB 2026)
