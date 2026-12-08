@@ -435,16 +435,56 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 14. 复现命令
+## 14. Stage 6.13 实证：跨库 746 万真实观测日志多核 E2E 大决战（`http_logs 2.71M` + `BGL 4.75M`，Fig. 44–45）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](../SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [Stage 6.13 Raw Report](stage6.13-multicorpus-raw-report.md) · [Footprint CSV](stage6.13-multicorpus-footprint.csv) · [Intra-Query CSV](stage6.13-multicorpus-intra.csv) · [Concurrent QPS CSV](stage6.13-multicorpus-qps.csv)
+
+为验证 `ASTRSC05` 在 Bluesky 之外的跨领域扩展性，我们在 `execute.rs` 中零新增外部依赖地补齐了 3 个通用零装箱算子（`Leaf::sum_int64_selected`、`Leaf::aggregate_int64_sum_by_int64`、`Leaf::filter_str_eq_selected`），并将 **`ASTRSC05-15K`**（100% 无模式）正面怼上 **`Tantivy-0.27.0-JSON`（`MultiSeg` & `1Seg`）** 与 **`DuckDB-2.0.1`（`JSON` & 无损带索引 `Struct`）**，跑满 `bench-data/logbench/` 中的全部 **7,456,709 条真实观测日志**（**Elastic Rally `http_logs` 2,708,746 条原生 NDJSON** + **LogHub `BGL` 4,747,963 条超算 JSON 事件**；加上 Stage 6.12 Bluesky 合计 **840 万真实文档**）。全部 **960 组多核分析样本 100% 精确等价**，全部 **120 组 5 秒并发服务序列（`2,690` 万次实测请求）全部校验通过**。
+
+![Stage 6.13 (Part 1): 7.46M Multi-Corpus Footprint, 8T Ingest & 8T Intra-Query Showdown](figures/fig44_stage6_13_multicorpus_footprint_and_intra.png)
+
+### 14.1 Suite 0：落盘体积 & `8T` 全量构建吞吐（`7,456,709` 条真实文档）
+
+| 数据集 | **`ASTRSC05-15K`**（体积 / `8T` 写入 / `open`） | `Tantivy-MultiSeg` | `Tantivy-1Seg` | `DuckDB-JSON` | `DuckDB-Struct`* | 体积优势 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`http_logs` (2.71M)** | **`46.69 MB` / `2.38M docs/s` / `0.46 ms`** | `203.1 MB` / `730k/s` | `182.1 MB` / `457k/s` | `258.2 MB` / `2.58M/s` | `297.5 MB` / `700k/s` | **小 `3.90×–6.37×`！** |
+| **`BGL` (4.75M)** | **`49.62 MB` (`10.5 B/doc`!) / `2.00M docs/s` / `0.77 ms`** | `269.9 MB` / `725k/s` | `237.6 MB` / `416k/s` | `492.1 MB` / `2.08M/s` | `545.3 MB` / `661k/s` | **小 `4.79×–10.99×`！** |
+
+### 14.2 Suite A（`8T` 热读中位数 `ms`，960/960 精确等价） & Suite B（`8` 并发客户端服务 QPS，2,690 万次请求）
+
+| 查询 / 负载 | **`ASTRSC05-15K`** (`8T` 延迟 / 加速比) | `Tantivy-MultiSeg` (`8T`) | `Tantivy-1Seg` (`8T`) | `DuckDB-Struct` (`8T`) | `DuckDB-JSON` (`8T`) | **`ASTRSC05` `8C` 服务 QPS（vs 竞品）** |
+| :--- | :---: | ---: | ---: | ---: | ---: | :--- |
+| **`HQ1`** 2.71M `GROUP status + SUM(size)` | `7.45 ms` (`5.61×`) | `12.25` | `38.37` | **`1.88`** | `96.03` | `151 QPS` (`6.38×`) — 胜 Tantivy `1.6×–1.8×` |
+| **`HQ2`** 2.71M `DISTINCT clientip` | `12.50 ms` (`4.12×`) | `10.03` | **`0.001`** | `1.82` | `49.50` | 胜 Duck-JSON `3.96×` |
+| **`HQ3`** 2.71M `last-1h SUM(size)` | **`0.058` (2T) / `0.124` (8T) — #1！** | `0.282` | `2.940` | `0.311` | `53.90` | **`65,610 QPS` — 全场 #1（`3.85×` Duck-Struct / `13.3×` Tantivy-MS）！** |
+| **`HQ4`** 2.71M `status=404 SUM(size)` | **`0.338 ms` (`2.68×`) — #1！** | `0.662` | `2.979` | `0.997` | `50.59` | **`5,952 QPS` — 全场 #1（`3.16×` Duck-Struct / `3.90×` Tantivy-MS）！** |
+| **`HTTP-PointLookup`** (`8C`) | — | — | — | — | — | **`183,387 QPS` (`5.68×`) — 碾压 DuckDB-Struct `9.68×`！**（Tantivy `470k`） |
+| **`BQ1`** 4.75M `GROUP BY level` | **`1.44 ms` (`5.40×`)** | `0.089` | **`0.073`** | `3.018` | `86.78` | `746 QPS` (`5.80×`) — 胜 DuckDB-Struct `1.81×` |
+| **`BQ2`** 4.75M `DISTINCT node` | `73.39 ms` (`2.90×`) | `32.01` | **`0.092`** | `17.30` | `101.27` | 诚实短板：高基数串行集合并（仍胜 Duck-JSON `1.38×`） |
+| **`BQ3`** 4.75M `last-7d GROUP level` | **`0.026` (1T) / `0.089` (8T) — #1！** | `0.238` | `5.043` | `0.370` | `96.51` | **`179,644 QPS` — 全场 #1（`12.6×` Tantivy-MS / `16.5×` Duck-Struct / `21,908×` Duck-JSON）！** |
+| **`BQ4`** 4.75M `FATAL -> GROUP comp` | **`1.55 ms` (`4.99×`)** | **`0.579`** | `2.557` | `2.148` | `105.05` | `570 QPS` (`4.79×`) — 8T 单查胜 Duck-Struct `1.39×` & Tantivy-1Seg `1.65×` |
+| **`BGL-PointLookup`** (`8C`) | — | — | — | — | — | **`31,153 QPS` (`5.50×`) — 胜 DuckDB-Struct `2.09×`！**（Tantivy `470k–503k`） |
+
+![Stage 6.13 (Part 2): 8-Client Concurrent Serving QPS Across 7.46M Docs](figures/fig45_stage6_13_multicorpus_concurrent_qps.png)
+
+- **跨 3 库（840 万真实文档）核心规律总结**：
+  1. **体积与吞吐双杀**：在 271 万 `http_logs` 与 475 万 `BGL` 上，`ASTRSC05-15K` 仅占 **`46.7 MB` / `49.6 MB`（`10.5–17.2 B/doc`，比全部竞品小 `3.9×–11.0×`！）**，8 核写入飙至 **`2.00M–2.38M docs/s`**（快 Tantivy `2.8×–5.2×`、快 DuckDB-Struct `3.0×–3.4×`）；
+  2. **时间窗 + 选择性过滤绝对统治**：当主键与时间单调相关时，PageZero Min/Max Zone Map + 零装箱延迟物化让 `ASTRSC05` 在 `HQ3`（`65.6k QPS`）、`HQ4`（`5.95k QPS`）、`BQ3`（`179.6k QPS`）上**横扫全部 5 个引擎**；
+  3. **窄/中宽度 JSON 并发点查反杀 DuckDB**：与 232 列超宽 Bluesky 不同，在 5–6 列的 `http_logs` / `BGL` 上，`ASTRSC05` 8 并发点查飙出 **`183.4k` / `31.2k QPS`（线性 `5.5×–5.7×`）**，直接反杀在 8 客户端锁塌缩的 `DuckDB-Struct` **`9.68×` / `2.09×`**！
+
+---
+
+## 15. 复现命令
 
 ```bash
-# 1. 运行全部 97 个测试与严格 Clippy 检查
+# 1. 运行全部 98 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.12 压测、消融与多核 E2E 大决战
+# 2. 复现 Bluesky 1M + http_logs 2.71M + BGL 4.75M 全套 Stage 6–6.13 压测与多核 E2E 大决战
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
+log_data=bench-data/logbench
 rust_work=bench-data/stage6-work
 duck_work=bench-data/stage6-duck
 
@@ -462,9 +502,11 @@ target/release/lsm-schemaless-bench stage610 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage611 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage612 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_12_e2e.py --source "$source_data" --work "$rust_work"
+target/release/lsm-schemaless-bench stage613 "$log_data" "$rust_work"
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_13_e2e.py
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6–6.12 十二张 300 DPI 高清论文配图 (fig32-fig43)
+# 3. 重新生成 Stage 6–6.13 十四张 300 DPI 高清论文配图 (fig32-fig45)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
@@ -474,4 +516,5 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_9_lazy_skip_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_10_megapage_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_11_pki_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_12_e2e_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_13_multicorpus_figures.py
 ```

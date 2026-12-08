@@ -326,12 +326,21 @@ Putting the completed `ASTRSC05` schemaless columnar engine (now with zero-dep `
 ![Stage 6.12 (Part 1): Footprint, 8T Ingest & 8T Intra-Query Showdown](docs/figures/fig42_stage6_12_multicore_e2e_ingest_and_intra.png)
 ![Stage 6.12 (Part 2): 8-Client Concurrent Serving QPS & 10 s Mixed HTAP Stress](docs/figures/fig43_stage6_12_concurrent_serving_and_htap.png)
 
+#### Stage 6.13 — Cross-Corpus 7.46M-Document Multi-Core E2E Showdown (`http_logs 2.71M` + `BGL 4.75M`)
+Extending the multi-core schemaless showdown to **8.40 million real-world documents across 3 domains** by adding zero-boxing numeric/dictionary kernels (`sum_int64_selected`, `aggregate_int64_sum_by_int64`, `filter_str_eq_selected`, still zero external deps in `lsm-engine`) and running **Elastic Rally `http_logs` (`2,708,746` native NDJSON)** + **LogHub `BGL` (`4,747,963` supercomputer JSON events)** across all 5 engines (`960/960` analytical exact parity samples + **`26.90M` verified serving requests**):
+- **Suite 0 — `3.9×–11.0×` Smaller Footprint & `2.00M–2.38M docs/s` 8T Ingest**: `ASTRSC05-15K` stores **`2.71M` `http_logs` in `46.69 MB`** (`2.38M docs/s`, `0.46 ms` open — **`3.90×–6.37×` smaller**) and **`4.75M` `BGL` in `49.62 MB` (`10.5 B/doc`!)** (`2.00M docs/s`, `0.77 ms` open — **`4.79×–10.99×` smaller** than Tantivy `238–270 MB`, DuckDB-JSON `492 MB`, and DuckDB-Struct `545 MB`!).
+- **Suite A — 8T Warm Intra-Query Showdown**: `ASTRSC05-15K` takes **#1 of all 5 engines** on **`HQ3` (`0.058 ms` 2T / `0.124 ms` 8T)**, **`HQ4` (`0.338 ms` 8T)**, and **`BQ3` (`0.026 ms` 1T / `0.089 ms` 8T — `8.7×` DuckDB-Struct, `9.2×` Tantivy-MS, `3,712×` DuckDB-JSON!)**, beats `DuckDB-Struct` on `5/8` warm 8T queries (`BQ1` `1.44 vs 3.02 ms`, `BQ4` `1.55 vs 2.15 ms`), and crushes `DuckDB-JSON` on all `8/8`.
+- **Suite B — 8-Client Concurrent Serving (`26.90M` Requests, `4.68×–6.38×` Scaling)**: Takes **#1 overall** on **`HQ3` (`65,610 QPS`)**, **`HQ4` (`5,952 QPS`)**, and **`BQ3` (`179,644 QPS` = `12.6×` Tantivy-MS / `16.5×` DuckDB-Struct!)**, AND on narrow/medium JSON schemas (`5–6` fields) **`ASTRSC05` crushes 8C-collapsed `DuckDB-Struct` on `PointLookup` by `9.68×` on `http_logs` (`183,387 vs 18,945 QPS`) and `2.09×` on `BGL` (`31,153 vs 14,930 QPS`)**!
+
+![Stage 6.13 (Part 1): 7.46M Multi-Corpus Footprint, 8T Ingest & 8T Intra-Query Showdown](docs/figures/fig44_stage6_13_multicorpus_footprint_and_intra.png)
+![Stage 6.13 (Part 2): 8-Client Concurrent Serving QPS Across 7.46M Docs](docs/figures/fig45_stage6_13_multicorpus_concurrent_qps.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (97 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.12 Schemaless AMAX ASTRSC01-05)
+# Run full workspace tests (98 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.13 Schemaless AMAX ASTRSC01-05)
 cargo test --workspace
 
 # Strict lint check
@@ -390,9 +399,11 @@ target/release/lsm-schemaless-bench stage610 bench-data/jsonbench-run bench-data
 target/release/lsm-schemaless-bench stage611 bench-data/jsonbench-run bench-data/stage6-work
 target/release/lsm-schemaless-bench stage612 bench-data/jsonbench-run bench-data/stage6-work
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_12_e2e.py --source bench-data/jsonbench-run --work bench-data/stage6-work
+target/release/lsm-schemaless-bench stage613 bench-data/logbench bench-data/stage6-work
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_13_e2e.py
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work bench-data/stage6-duck --rust-work bench-data/stage6-work --phase export
 
-# Regenerate all 43 publication figures (300 DPI)
+# Regenerate all 45 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -411,6 +422,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_9_lazy_skip_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_10_megapage_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_11_pki_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_12_e2e_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_13_multicorpus_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -428,7 +440,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
 - **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
-- **Stage 6–6.12 (Complete Alkowaileet & Carey PVLDB 2022 Schemaless AMAX `ASTRSC01–05`, 64-Bucket `SharedData`, All 6 Paper Optimizations & Full Multi-Core 6-Engine E2E Showdown vs DuckDB 2.0.1 & Tantivy 0.27.0)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.12 Multi-Core E2E Raw](docs/stage6.12-multicore-e2e-raw-report.md) · [Footprint/Ingest CSV](docs/stage6.12-footprint-ingest.csv) · [Intra-Query CSV](docs/stage6.12-intra-query.csv) · [Concurrent QPS CSV](docs/stage6.12-concurrent-qps.csv) · [Mixed HTAP CSV](docs/stage6.12-mixed-htap.csv)
+- **Stage 6–6.13 (Complete Alkowaileet & Carey PVLDB 2022 Schemaless AMAX `ASTRSC01–05`, 64-Bucket `SharedData`, All 6 Paper Optimizations & 8.40M-Doc 3-Corpus Multi-Core E2E Showdown vs DuckDB 2.0.1 & Tantivy 0.27.0)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.12 Bluesky E2E Raw](docs/stage6.12-multicore-e2e-raw-report.md) · [Stage 6.13 7.46M Multi-Corpus Raw](docs/stage6.13-multicorpus-raw-report.md)
 
 ## Roadmap
 
@@ -440,5 +452,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
 - [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
-- [x] **Stage 6–6.12**: **Full Schemaless Columnar AMAX Suite (`ASTRSC01–05`, all 6 Alkowaileet & Carey PVLDB 2022 optimizations + ClickHouse-Style `SharedData` + Multi-Core 6-Engine E2E Showdown)** — Pareto #1 **`176.95 MB`** (`1.95×–3.16×` smaller) & **`682.3k docs/s` 8T ingest** (`1.69×–13.4×` faster), **`4.09×–4.76×` 8T intra-query scaling** (`SQ3` `0.262 ms` #1 overall; beats `DuckDB-Struct` 6/7 warm 8T!), **`5.20×–5.42×` 8-client serving** (`29.65M` requests, #1 overall on `SQ3` `7.3k QPS` & `SQ7` `810k QPS`), **`44.9k mutations/s`** durable mixed HTAP (`16.6×` Tantivy, `0 B` cache leaked), plus full ablations across `SharedData`, `AD`, `LazyBatched`, Megapages, Page Confiscation, and `PKI` / Table 3!
+- [x] **Stage 6–6.13**: **Full Schemaless Columnar AMAX Suite (`ASTRSC01–05`, all 6 Alkowaileet & Carey PVLDB 2022 optimizations + ClickHouse-Style `SharedData` + 8.40M-Doc 3-Corpus Multi-Core E2E Showdown)** — Pareto #1 footprints (`176.95 MB` Bluesky, `46.69 MB` `http_logs` 2.71M, **`49.62 MB` `BGL` 4.75M = `10.5 B/doc`, `4.8×–11.0×` smaller!**) & 8T ingest (`682k` / `2.38M` / `2.00M docs/s`), `4.1×–5.6×` 8T intra-query scaling (#1 overall on `SQ3`, `HQ3`, `HQ4`, `BQ3`), **`56.55M` verified 8-client serving requests** (#1 overall on `SQ3`/`SQ7`/`HQ3`/`HQ4`/`BQ3`, `9.68×` faster `HTTP-PointLookup` & `2.09×` `BGL-PointLookup` than DuckDB-Struct!), and `44.9k mutations/s` durable mixed HTAP (`16.6×` Tantivy, `0 B` cache leaked)!
 - [ ] **Stage 7**: Background L0->L1 compaction for live schemaless `ComponentStack`, per-leaf `PageZero` embedded Blocked Bloom Filters, and cloud-native S3 + NVMe selective local caching for `ASTRSC05` megapages (Al Hubail et al., PVLDB 2026)
