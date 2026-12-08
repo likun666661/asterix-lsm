@@ -94,9 +94,9 @@ impl RunCursor<'_> {
 }
 
 fn merge(inputs: &[&Table], output: &Path, options: TableOptions, reassemble: bool) -> Result<()> {
-    let mut writer = TableWriter::create_with_options(output, options)?;
     let limit = options.max_dynamic_paths;
     let max_rows = options.max_leaf_rows;
+    let mut writer = TableWriter::create_with_options(output, options)?;
     let masks: Vec<_> = inputs
         .iter()
         .map(|table| table.bitmap().snapshot())

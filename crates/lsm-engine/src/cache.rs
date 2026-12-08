@@ -2,8 +2,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::Result;
 use crate::memory_pool::increment_lsn;
+use crate::{Error, Result};
 
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
@@ -140,11 +140,58 @@ impl ReadCounters {
 /// A byte-budgeted decoded block cache. A shared instance can serve many DBs.
 pub struct BlockCache {
     shards: Vec<Mutex<Shard>>,
-    capacity: Mutex<usize>,
+    budget: Mutex<Budget>,
     ghost: Option<Mutex<GhostCache>>,
     // Writers take a read guard so draining counters cannot split one event
     // across windows. Cache and ghost locks are never acquired by a drain.
     counters: Option<RwLock<[ReadCounters; 2]>>,
+}
+
+struct Budget {
+    target: usize,
+    confiscated: usize,
+    peak: usize,
+    evictions: u64,
+    count: u64,
+}
+
+/// A temporary reservation against the cache's read capacity.
+#[must_use = "dropping the lease immediately returns its capacity"]
+pub struct ConfiscatedLease<'a> {
+    cache: &'a BlockCache,
+    bytes: usize,
+}
+
+impl ConfiscatedLease<'_> {
+    /// Reserve more bytes without releasing the existing reservation on error.
+    pub fn grow(&mut self, additional_bytes: usize) -> Result<()> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let mut budget = self.cache.budget.lock();
+        let reserved = budget
+            .confiscated
+            .checked_add(additional_bytes)
+            .filter(|&bytes| bytes <= budget.target)
+            .ok_or(Error::Exhausted)?;
+        budget.evictions += self.cache.set_read_capacity(budget.target - reserved);
+        budget.confiscated = reserved;
+        budget.peak = budget.peak.max(reserved);
+        budget.count += u64::from(self.bytes == 0);
+        self.bytes += additional_bytes;
+        Ok(())
+    }
+}
+
+impl Drop for ConfiscatedLease<'_> {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            let mut budget = self.cache.budget.lock();
+            budget.confiscated -= self.bytes;
+            self.cache
+                .set_read_capacity(budget.target.saturating_sub(budget.confiscated));
+        }
+    }
 }
 
 impl std::fmt::Debug for BlockCache {
@@ -189,7 +236,13 @@ impl BlockCache {
                     })
                 })
                 .collect(),
-            capacity: Mutex::new(capacity_bytes),
+            budget: Mutex::new(Budget {
+                target: capacity_bytes,
+                confiscated: 0,
+                peak: 0,
+                evictions: 0,
+                count: 0,
+            }),
             ghost: (ghost_capacity_bytes > 0).then(|| {
                 Mutex::new(GhostCache {
                     pages: LruCache::unbounded(),
@@ -202,12 +255,50 @@ impl BlockCache {
     }
 
     pub fn capacity_bytes(&self) -> usize {
-        *self.capacity.lock()
+        let budget = self.budget.lock();
+        budget.target.max(budget.confiscated)
     }
 
     pub fn used_bytes(&self) -> usize {
-        let _resize = self.capacity.lock();
-        self.shards.iter().map(|shard| shard.lock().used).sum()
+        self.budget_usage().0
+    }
+
+    /// Read-cache charge, writer reservations and total capacity from the same
+    /// budget epoch. Each shard is sampled under its own lock.
+    pub fn budget_usage(&self) -> (usize, usize, usize) {
+        let budget = self.budget.lock();
+        let used = self.shards.iter().map(|shard| shard.lock().used).sum();
+        (
+            used,
+            budget.confiscated,
+            budget.target.max(budget.confiscated),
+        )
+    }
+
+    pub fn confiscate(&self, bytes: usize) -> Result<ConfiscatedLease<'_>> {
+        let mut lease = ConfiscatedLease {
+            cache: self,
+            bytes: 0,
+        };
+        lease.grow(bytes)?;
+        Ok(lease)
+    }
+
+    pub fn confiscated_bytes(&self) -> usize {
+        self.budget.lock().confiscated
+    }
+
+    pub fn peak_confiscated_bytes(&self) -> usize {
+        self.budget.lock().peak
+    }
+
+    pub fn confiscation_evictions(&self) -> u64 {
+        self.budget.lock().evictions
+    }
+
+    /// Number of leases that made a nonzero reservation.
+    pub fn confiscation_count(&self) -> u64 {
+        self.budget.lock().count
     }
 
     pub fn ghost_capacity_bytes(&self) -> usize {
@@ -225,14 +316,25 @@ impl BlockCache {
         }
     }
 
+    /// A shrink below active reservations takes full effect as leases drop.
     pub fn resize(&self, new_capacity_bytes: usize) {
-        let mut capacity = self.capacity.lock();
-        for (i, shard) in self.shards.iter().enumerate() {
-            let mut shard = shard.lock();
-            shard.capacity = share(new_capacity_bytes, self.shards.len(), i);
-            self.trim(&mut shard, 0);
-        }
-        *capacity = new_capacity_bytes;
+        let mut budget = self.budget.lock();
+        self.set_read_capacity(new_capacity_bytes.saturating_sub(budget.confiscated));
+        budget.target = new_capacity_bytes;
+    }
+
+    // The budget lock serializes capacity changes. A reader can only insert
+    // under the shard lock and within that shard's effective capacity.
+    fn set_read_capacity(&self, bytes: usize) -> u64 {
+        self.shards
+            .iter()
+            .enumerate()
+            .map(|(i, shard)| {
+                let mut shard = shard.lock();
+                shard.capacity = share(bytes, self.shards.len(), i);
+                self.trim(&mut shard, 0)
+            })
+            .sum()
     }
 
     pub(crate) fn clear_tree(&self, id: u64) {
@@ -263,14 +365,17 @@ impl BlockCache {
         }
     }
 
-    fn trim(&self, shard: &mut Shard, incoming: usize) {
+    fn trim(&self, shard: &mut Shard, incoming: usize) -> u64 {
+        let mut count = 0;
         while shard.used > shard.capacity - incoming {
             let (key, (_, charge, bytes)) = shard.blocks.pop_lru().unwrap();
             shard.used -= charge;
+            count += 1;
             if let Some(ghost) = &self.ghost {
                 ghost.lock().insert(key, bytes);
             }
         }
+        count
     }
 
     fn shard(&self, key: BlockKey) -> &Mutex<Shard> {
@@ -345,6 +450,35 @@ fn share(total: usize, shards: usize, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confiscation_survives_overlapping_leases_resize_and_unwind() {
+        let cache = BlockCache::new(103, 16);
+        let lease = cache.confiscate(17).unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut other = cache.confiscate(31).unwrap();
+            other.grow(55).unwrap();
+            assert_eq!(cache.budget_usage(), (0, 103, 103));
+            assert!(matches!(other.grow(1), Err(Error::Exhausted)));
+            cache.resize(40);
+            assert_eq!(cache.budget_usage(), (0, 103, 103));
+            panic!("injected failure while holding a write lease");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(cache.budget_usage(), (0, 17, 40));
+        assert_eq!(cache.peak_confiscated_bytes(), 103);
+        assert_eq!(cache.confiscation_count(), 2);
+        drop(lease);
+        assert_eq!(cache.budget_usage(), (0, 0, 40));
+        assert_eq!(
+            cache
+                .shards
+                .iter()
+                .map(|shard| shard.lock().capacity)
+                .sum::<usize>(),
+            40
+        );
+    }
 
     #[test]
     fn ghost_cache_tracks_query_and_merge_saved_reads_across_resize() {

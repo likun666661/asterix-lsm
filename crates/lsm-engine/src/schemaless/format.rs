@@ -1,5 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -14,18 +15,23 @@ use super::schema::StepRef;
 use super::shared::{self, MAX_BUCKET_RAW, SHARED_BUCKETS, SharedBucket};
 use super::shred::Shredded;
 use super::typed::TypedColumn;
-use super::wire::{FRAME_OVERHEAD, Input, check_crc, frame, put_bytes, put_path, put_u32, unframe};
+use super::wire::{
+    FRAME_OVERHEAD, Input, check_crc, frame, frame_uncompressed, put_bytes, put_path, put_u32,
+    unframe,
+};
 use super::{
     Column, ColumnId, DEFAULT_MAX_DYNAMIC_PATHS, Document, JsonValue, PathPolicy, PathStep,
     SchemaTree, VariantTag,
 };
 use crate::bitmap::DeleteBitmap;
 use crate::cache::{CacheTree, CachedBlock};
-use crate::{BlockCache, Error, ReadOrigin, Result, error::corrupt};
+use crate::{BlockCache, ConfiscatedLease, Error, ReadOrigin, Result, error::corrupt};
 
 const HEADER: u64 = 16;
 const MAX_PAGE_ZERO: usize = 64 << 20;
 const MAX_WIRE_PAGE: usize = 512 << 20;
+const PACKING_HEADER: usize = 20;
+const DIRECTORY_ENTRY: usize = 40;
 pub const DEFAULT_MAX_LEAF_ROWS: usize = 4096;
 pub const MAX_LEAF_ROWS_LIMIT: usize = u16::MAX as usize;
 
@@ -35,27 +41,75 @@ enum Version {
     V2,
     V3,
     V4,
+    V5,
 }
 
 impl Version {
     fn has_key_block(self) -> bool {
-        matches!(self, Self::V3 | Self::V4)
+        matches!(self, Self::V3 | Self::V4 | Self::V5)
     }
 
     fn level_encoding(self) -> LevelEncoding {
         match self {
-            Self::V4 => LevelEncoding::ArrayDelimiter,
+            Self::V4 | Self::V5 => LevelEncoding::ArrayDelimiter,
             _ => LevelEncoding::RepCoords,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct PackingOptions {
+    /// Zero writes columns sequentially in schema order. Other sizes are
+    /// powers of two from 4 KiB through 1 MiB.
+    pub physical_page_size: usize,
+    pub empty_page_tolerance: f64,
+}
+
+impl Default for PackingOptions {
+    fn default() -> Self {
+        Self {
+            physical_page_size: 16 << 10,
+            empty_page_tolerance: 0.25,
+        }
+    }
+}
+
+impl PackingOptions {
+    fn valid_page_size(bytes: usize) -> bool {
+        bytes == 0 || ((4096..=1_048_576).contains(&bytes) && bytes.is_power_of_two())
+    }
+
+    fn padding(self, cursor: u64, wire_size: usize) -> usize {
+        let page = self.physical_page_size;
+        if page == 0 {
+            return 0;
+        }
+        let remaining = page - (cursor % page as u64) as usize;
+        if remaining < page
+            && wire_size > remaining
+            && remaining as f64 <= self.empty_page_tolerance * page as f64
+        {
+            remaining
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct TableOptions {
     pub max_dynamic_paths: usize,
     pub max_leaf_rows: usize,
     pub path_policy: PathPolicy,
     pub level_encoding: LevelEncoding,
+    pub packing: PackingOptions,
+    /// Optionally reserve encoded-leaf staging buffers against a shared cache.
+    pub write_cache: Option<Arc<BlockCache>>,
+    /// Each encoded block up to this size stays in its scratch buffer.
+    pub scratch_threshold_bytes: usize,
+    /// Select the original ASTRSC04 envelope for historical AD ablations.
+    /// RepCoords continues to select ASTRSC03.
+    pub legacy_array_delimiter: bool,
 }
 
 impl Default for TableOptions {
@@ -65,6 +119,10 @@ impl Default for TableOptions {
             max_leaf_rows: DEFAULT_MAX_LEAF_ROWS,
             path_policy: PathPolicy::default(),
             level_encoding: LevelEncoding::default(),
+            packing: PackingOptions::default(),
+            write_cache: None,
+            scratch_threshold_bytes: 4 << 10,
+            legacy_array_delimiter: false,
         }
     }
 }
@@ -131,6 +189,8 @@ pub struct PageZero {
     pub wire_size: usize,
     pub shared_buckets: Vec<SharedBucketMeta>,
     pub(crate) overflow_index: OverflowIndex,
+    physical_page_size: usize,
+    padding_bytes: u64,
 }
 
 enum Keys {
@@ -272,8 +332,40 @@ impl MutableBitmap {
 
 struct TableFile {
     file: File,
+    reads: FileReads,
     cache: CacheTree,
     levels: LevelEncoding,
+}
+
+#[derive(Default)]
+struct FileReads {
+    calls: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl FileReads {
+    fn read_exact(&self, file: &File, mut bytes: &mut [u8], mut offset: u64) -> Result<()> {
+        while !bytes.is_empty() {
+            self.calls.fetch_add(1, Relaxed);
+            match file.read_at(bytes, offset) {
+                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
+                Ok(n) => {
+                    self.bytes.fetch_add(n as u64, Relaxed);
+                    offset += n as u64;
+                    bytes = &mut bytes[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TableFile {
+    fn read_exact(&self, bytes: &mut [u8], offset: u64) -> Result<()> {
+        self.reads.read_exact(&self.file, bytes, offset)
+    }
 }
 
 impl Drop for TableFile {
@@ -293,6 +385,56 @@ pub struct Leaf {
 }
 
 impl Leaf {
+    pub fn physical_page_size(&self) -> usize {
+        self.zero.physical_page_size
+    }
+
+    pub fn padding_bytes(&self) -> u64 {
+        self.zero.padding_bytes
+    }
+
+    /// File-aligned pages touched by this column. For an unpacked or older
+    /// format there is no configured page size, so this returns zero.
+    pub fn column_physical_pages(&self, col: ColumnId) -> usize {
+        self.column_pages_at(col, self.physical_page_size())
+    }
+
+    /// Also allows measuring a sequential control on the same page grid.
+    pub fn column_pages_at(&self, col: ColumnId, page_size: usize) -> usize {
+        let meta = &self.zero.columns[col];
+        if page_size == 0 || meta.wire_size == 0 {
+            return 0;
+        }
+        let page_size = page_size as u64;
+        let last = meta.offset + meta.wire_size as u64 - 1;
+        (last / page_size - meta.offset / page_size + 1) as usize
+    }
+
+    pub fn total_column_physical_pages(&self) -> usize {
+        (0..self.zero.columns.len())
+            .map(|col| self.column_physical_pages(col))
+            .sum()
+    }
+
+    /// Columns that use one extra page compared with a page-aligned placement.
+    pub fn cross_page_split_columns(&self) -> usize {
+        self.cross_page_split_columns_at(self.physical_page_size())
+    }
+
+    pub fn cross_page_split_columns_at(&self, page_size: usize) -> usize {
+        if page_size == 0 {
+            return 0;
+        }
+        self.zero
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|&(col, meta)| {
+                self.column_pages_at(col, page_size) > meta.wire_size.div_ceil(page_size)
+            })
+            .count()
+    }
+
     pub fn column_bytes_read(&self, col: ColumnId) -> u64 {
         self.bytes_read[col].load(Relaxed)
     }
@@ -352,7 +494,7 @@ impl Leaf {
             return Ok(block);
         }
         let mut bytes = vec![0; meta.wire_size];
-        self.file.file.read_exact_at(&mut bytes, meta.offset)?;
+        self.file.read_exact(&mut bytes, meta.offset)?;
         self.key_seq_bytes_read
             .fetch_add(meta.wire_size as u64, Relaxed);
         let block = Arc::new(KeySeqBlock::decode(
@@ -387,7 +529,7 @@ impl Leaf {
             return Ok((0, 0));
         }
         let mut bytes = vec![0; meta.wire_size];
-        self.file.file.read_exact_at(&mut bytes, meta.offset)?;
+        self.file.read_exact(&mut bytes, meta.offset)?;
         codec::structure_bytes(&bytes, meta.raw_size, meta.max_rep, self.file.levels)
     }
 
@@ -404,18 +546,109 @@ impl Leaf {
                 meta.kind,
             )));
         }
-        let key = (self.file.cache.id, 0, meta.offset);
-        let cache = self.file.cache.shared.as_deref();
-        if let Some(CachedBlock::Schemaless(decoded)) =
-            cache.and_then(|cache| cache.get(key, origin))
-        {
+        if let Some(decoded) = self.cached_column(meta, origin) {
             return Ok(decoded);
         }
         let mut bytes = vec![0; meta.wire_size];
-        self.file.file.read_exact_at(&mut bytes, meta.offset)?;
+        self.file.read_exact(&mut bytes, meta.offset)?;
+        self.decode_column(col, &bytes, origin)
+    }
+
+    /// Read selected columns into the decoded cache in physical file order.
+    pub fn prefetch_columns(&self, cols: &[ColumnId], origin: ReadOrigin) -> Result<()> {
+        self.load_columns(cols.to_vec(), origin)?;
+        Ok(())
+    }
+
+    /// Return the requested non-empty columns, once each, in column ID order.
+    pub fn read_columns(&self, cols: &[ColumnId]) -> Result<Vec<(ColumnId, Arc<Column>)>> {
+        Ok(self
+            .load_columns(cols.to_vec(), ReadOrigin::Query)?
+            .into_iter()
+            .map(|(id, col)| (id, Arc::new(col.boxed())))
+            .collect())
+    }
+
+    pub(crate) fn load_columns(
+        &self,
+        mut cols: Vec<ColumnId>,
+        origin: ReadOrigin,
+    ) -> Result<Vec<(ColumnId, Arc<TypedColumn>)>> {
+        if cols.iter().any(|&id| id >= self.zero.columns.len()) {
+            return Err(Error::InvalidConfig("unknown AMAX column"));
+        }
+        let directory = &self.zero.columns;
+        cols.sort_unstable_by_key(|&id| (directory[id].offset, id));
+        cols.dedup();
+        let mut columns = Vec::with_capacity(cols.len());
+        cols.retain(|&id| {
+            let meta = &directory[id];
+            if meta.wire_size == 0 {
+                return false;
+            }
+            if let Some(column) = self.cached_column(meta, origin) {
+                columns.push((id, column));
+                return false;
+            }
+            true
+        });
+
+        const MAX_COALESCED_BYTES: u64 = 1 << 20;
+        let page = NonZeroU64::new(self.physical_page_size() as u64);
+        let mut remaining = cols.as_slice();
+        while let Some((&first, tail)) = remaining.split_first() {
+            let start = directory[first].offset;
+            let mut end = start + directory[first].wire_size as u64;
+            let mut count = 1;
+            if let Some(page) = page {
+                let page = page.get();
+                for &id in tail {
+                    let meta = &directory[id];
+                    let next_end = meta.offset + meta.wire_size as u64;
+                    if meta.offset / page > (end - 1) / page + 1
+                        || next_end - start > MAX_COALESCED_BYTES
+                    {
+                        break;
+                    }
+                    count += 1;
+                    end = next_end;
+                }
+            }
+            let mut bytes = vec![0; (end - start) as usize];
+            self.file.read_exact(&mut bytes, start)?;
+            let (span, rest) = remaining.split_at(count);
+            for &id in span {
+                let meta = &directory[id];
+                let at = (meta.offset - start) as usize;
+                columns.push((
+                    id,
+                    self.decode_column(id, &bytes[at..at + meta.wire_size], origin)?,
+                ));
+            }
+            remaining = rest;
+        }
+        columns.sort_unstable_by_key(|&(id, _)| id);
+        Ok(columns)
+    }
+
+    fn cached_column(&self, meta: &ColumnMeta, origin: ReadOrigin) -> Option<Arc<TypedColumn>> {
+        let key = (self.file.cache.id, 0, meta.offset);
+        match self.file.cache.shared.as_ref()?.get(key, origin) {
+            Some(CachedBlock::Schemaless(column)) => Some(column),
+            _ => None,
+        }
+    }
+
+    fn decode_column(
+        &self,
+        col: ColumnId,
+        bytes: &[u8],
+        origin: ReadOrigin,
+    ) -> Result<Arc<TypedColumn>> {
+        let meta = &self.zero.columns[col];
         self.bytes_read[col].fetch_add(meta.wire_size as u64, Relaxed);
         let decoded = Arc::new(codec::decode(
-            &bytes,
+            bytes,
             DecodePage {
                 rows: self.zero.row_count,
                 max_def: meta.max_def,
@@ -427,7 +660,8 @@ impl Leaf {
                 levels: self.file.levels,
             },
         )?);
-        if let Some(cache) = cache {
+        if let Some(cache) = &self.file.cache.shared {
+            let key = (self.file.cache.id, 0, meta.offset);
             cache.record_read(Some(key), origin, meta.wire_size as u64);
             cache.insert(
                 key,
@@ -459,7 +693,7 @@ impl Leaf {
             return Ok(Some(bucket));
         }
         let mut bytes = vec![0; meta.wire_size];
-        self.file.file.read_exact_at(&mut bytes, meta.offset)?;
+        self.file.read_exact(&mut bytes, meta.offset)?;
         self.shared_bytes_read[id].fetch_add(meta.wire_size as u64, Relaxed);
         let bucket = Arc::new(SharedBucket::decode(
             &bytes,
@@ -494,12 +728,14 @@ impl Table {
         let file = File::open(path)?;
         let bytes = file.metadata()?.len();
         let mut header = [0; HEADER as usize];
-        file.read_exact_at(&mut header, 0)?;
+        let reads = FileReads::default();
+        reads.read_exact(&file, &mut header, 0)?;
         let version = match &header[..8] {
             b"ASTRSC01" => Version::V1,
             b"ASTRSC02" => Version::V2,
             b"ASTRSC03" => Version::V3,
             b"ASTRSC04" => Version::V4,
+            b"ASTRSC05" => Version::V5,
             _ => return Err(corrupt("AMAX file magic")),
         };
         if u64::from_le_bytes(header[8..].try_into().unwrap()) != bytes {
@@ -507,6 +743,7 @@ impl Table {
         }
         let file = Arc::new(TableFile {
             file,
+            reads,
             cache: CacheTree::new(cache, false)?,
             levels: version.level_encoding(),
         });
@@ -514,12 +751,18 @@ impl Table {
         let mut first_pos = 0;
         let mut leaves: Vec<Leaf> = Vec::new();
         while offset < bytes {
-            let (zero, next) = read_zero(&file.file, offset, bytes, first_pos, version)?;
+            let (zero, next) = read_zero(&file, offset, bytes, first_pos, version)?;
             if leaves
                 .last()
                 .is_some_and(|prev| prev.zero.max_key() >= zero.min_key())
             {
                 return Err(corrupt("unordered AMAX leaf keys"));
+            }
+            if leaves
+                .last()
+                .is_some_and(|prev| prev.physical_page_size() != zero.physical_page_size)
+            {
+                return Err(corrupt("inconsistent AMAX physical page size"));
             }
             first_pos += zero.row_count as u64;
             offset = next;
@@ -574,6 +817,42 @@ impl Table {
         self.bytes
     }
 
+    /// The on-disk page size, or zero for an unpacked, legacy or empty table.
+    pub fn physical_page_size(&self) -> usize {
+        self.leaves.first().map_or(0, Leaf::physical_page_size)
+    }
+
+    pub fn padding_bytes(&self) -> u64 {
+        self.leaves.iter().map(Leaf::padding_bytes).sum()
+    }
+
+    pub fn total_column_physical_pages(&self) -> usize {
+        self.leaves
+            .iter()
+            .map(Leaf::total_column_physical_pages)
+            .sum()
+    }
+
+    pub fn cross_page_split_columns(&self) -> usize {
+        self.leaves.iter().map(Leaf::cross_page_split_columns).sum()
+    }
+
+    /// Counts every positioned read attempt, including short reads and retries.
+    pub fn pread_count(&self) -> u64 {
+        self.file.reads.calls.load(Relaxed)
+    }
+
+    /// Bytes returned to userspace by positioned reads.
+    pub fn pread_bytes(&self) -> u64 {
+        self.file.reads.bytes.load(Relaxed)
+    }
+
+    /// Reset the positioned-read call and byte counters together.
+    pub fn reset_pread_count(&self) {
+        self.file.reads.calls.store(0, Relaxed);
+        self.file.reads.bytes.store(0, Relaxed);
+    }
+
     /// Approximate resident table metadata, excluding decoded blocks and
     /// filesystem caching, allocator overhead and unused B-tree node storage.
     pub fn metadata_bytes_estimate(&self) -> usize {
@@ -606,7 +885,14 @@ pub struct TableWriter {
     rows: u64,
     bytes: u64,
     options: TableOptions,
+    version: Version,
     failed: bool,
+}
+
+struct StagedPage {
+    pointer: usize,
+    padding: usize,
+    bytes: Box<[u8]>,
 }
 
 impl TableWriter {
@@ -635,6 +921,18 @@ impl TableWriter {
                 "AMAX max_leaf_rows must be in 1..=65535",
             ));
         }
+        if !PackingOptions::valid_page_size(options.packing.physical_page_size)
+            || !(0.0..=1.0).contains(&options.packing.empty_page_tolerance)
+        {
+            return Err(Error::InvalidConfig("invalid AMAX packing options"));
+        }
+        let (version, magic) = match options.level_encoding {
+            LevelEncoding::RepCoords => (Version::V3, b"ASTRSC03"),
+            LevelEncoding::ArrayDelimiter if options.legacy_array_delimiter => {
+                (Version::V4, b"ASTRSC04")
+            }
+            LevelEncoding::ArrayDelimiter => (Version::V5, b"ASTRSC05"),
+        };
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = path.as_ref();
         let parent = parent(path);
@@ -658,11 +956,8 @@ impl TableWriter {
             rows: 0,
             bytes: HEADER,
             options,
+            version,
             failed: false,
-        };
-        let magic = match options.level_encoding {
-            LevelEncoding::RepCoords => b"ASTRSC03",
-            LevelEncoding::ArrayDelimiter => b"ASTRSC04",
         };
         writer.file().write_all(magic)?;
         writer.file().write_all(&0u64.to_le_bytes())?;
@@ -723,7 +1018,17 @@ impl TableWriter {
                 "AMAX rows must be strictly sorted within and across leaves",
             ));
         }
-        let mut zero = Vec::new();
+        let v5 = self.version == Version::V5;
+        let mut zero = if v5 {
+            vec![0; PACKING_HEADER]
+        } else {
+            Vec::new()
+        };
+        let cache = self.options.write_cache.clone();
+        let mut lease = cache
+            .as_ref()
+            .map(|cache| cache.confiscate(0))
+            .transpose()?;
         zero.extend_from_slice(&self.rows.to_le_bytes());
         put_u32(&mut zero, rows.len())?;
         let live_rows = rows.iter().filter(|row| row.live).count();
@@ -768,7 +1073,7 @@ impl TableWriter {
                 if wire_size > MAX_WIRE_PAGE {
                     return Err(Error::RecordTooLarge(MAX_WIRE_PAGE));
                 }
-                pages.push(encoded.bytes);
+                pages.push(self.stage_page(zero.len(), encoded.bytes, lease.as_mut())?);
                 (wire_size, encoded.raw_size, encoded.encoding as u8)
             };
             let mut min = [0xff; 8];
@@ -786,6 +1091,7 @@ impl TableWriter {
             zero.extend_from_slice(&max);
             offset += wire as u64;
         }
+        let typed_pages = pages.len();
         let mut overflow_index = OverflowIndex::default();
         for descriptor in &shredded.shared {
             overflow_index.insert(descriptor.path.iter().map(StepRef::from));
@@ -796,6 +1102,7 @@ impl TableWriter {
             overflow_index.encode(&mut zero);
         }
         for bucket in buckets {
+            let pointer = zero.len();
             zero.extend_from_slice(&offset.to_le_bytes());
             if let Some(bucket) = bucket {
                 if bucket.bytes.len() > MAX_WIRE_PAGE {
@@ -805,7 +1112,7 @@ impl TableWriter {
                 put_u32(&mut zero, bucket.raw_size)?;
                 put_u32(&mut zero, bucket.distinct_paths)?;
                 offset += bucket.bytes.len() as u64;
-                pages.push(bucket.bytes);
+                pages.push(self.stage_page(pointer, bucket.bytes, lease.as_mut())?);
             } else {
                 zero.extend_from_slice(&[0; 12]);
             }
@@ -815,8 +1122,7 @@ impl TableWriter {
             return Err(Error::RecordTooLarge(MAX_PAGE_ZERO));
         }
         let key_wire = frame(&key_raw);
-        // KeySeqBlock is the first block after the meta header. Column and
-        // bucket offsets remain relative to the start of column data.
+        let key_pointer = zero.len();
         zero.extend_from_slice(&0u64.to_le_bytes());
         put_u32(&mut zero, key_wire.len())?;
         put_u32(&mut zero, key_raw.len())?;
@@ -824,19 +1130,86 @@ impl TableWriter {
         if zero_raw_size > MAX_PAGE_ZERO {
             return Err(Error::RecordTooLarge(MAX_PAGE_ZERO));
         }
-        let zero = frame(&zero);
+        let key_page = self.stage_page(key_pointer, key_wire, lease.as_mut())?;
+        let (zero, payload_bytes, leading_key) = if v5 {
+            // The fixed-length CRC frame makes absolute file alignment
+            // independent of the directory offsets we are about to fill in.
+            let data = self.bytes + 8 + (zero_raw_size + FRAME_OVERHEAD) as u64;
+            let packing = self.options.packing;
+            if packing.physical_page_size != 0 {
+                // Stable ties preserve ascending column ID.
+                pages[..typed_pages].sort_by_key(|page| std::cmp::Reverse(page.bytes.len()));
+            }
+            pages.push(key_page);
+            let mut cursor = data;
+            let mut padding = 0;
+            for (i, page) in pages.iter_mut().enumerate() {
+                if i < typed_pages {
+                    page.padding = packing.padding(cursor, page.bytes.len());
+                    padding += page.padding as u64;
+                    cursor += page.padding as u64;
+                }
+                zero[page.pointer..page.pointer + 8]
+                    .copy_from_slice(&(cursor - data).to_le_bytes());
+                cursor += page.bytes.len() as u64;
+            }
+            let payload_bytes = cursor - data;
+            zero[..4].copy_from_slice(&(packing.physical_page_size as u32).to_le_bytes());
+            zero[4..12].copy_from_slice(&payload_bytes.to_le_bytes());
+            zero[12..PACKING_HEADER].copy_from_slice(&padding.to_le_bytes());
+            (frame_uncompressed(&zero), payload_bytes, None)
+        } else {
+            // V3/V4 store keys first and use offsets relative to column data.
+            let payload_bytes = offset + key_page.bytes.len() as u64;
+            (frame(&zero), payload_bytes, Some(key_page))
+        };
         self.file().write_all(&(zero.len() as u32).to_le_bytes())?;
         self.file()
             .write_all(&(zero_raw_size as u32).to_le_bytes())?;
         self.file().write_all(&zero)?;
-        self.file().write_all(&key_wire)?;
-        for bytes in pages {
-            self.file().write_all(&bytes)?;
+        if let Some(page) = leading_key {
+            self.file().write_all(&page.bytes)?;
         }
+        const ZEROS: [u8; 4096] = [0; 4096];
+        for page in pages {
+            let mut padding = page.padding;
+            while padding != 0 {
+                let chunk = padding.min(ZEROS.len());
+                self.file().write_all(&ZEROS[..chunk])?;
+                padding -= chunk;
+            }
+            self.file().write_all(&page.bytes)?;
+        }
+        if lease.is_some() {
+            self.file().flush()?;
+        }
+        drop(lease);
         self.rows += rows.len() as u64;
-        self.bytes += 8 + zero.len() as u64 + key_wire.len() as u64 + offset;
+        self.bytes += 8 + zero.len() as u64 + payload_bytes;
         self.last_key = rows.last().map(|r| r.key.clone());
         Ok(())
+    }
+
+    fn stage_page(
+        &self,
+        pointer: usize,
+        bytes: Vec<u8>,
+        lease: Option<&mut ConfiscatedLease<'_>>,
+    ) -> Result<StagedPage> {
+        if let Some(lease) = lease
+            && bytes.len() > self.options.scratch_threshold_bytes
+        {
+            let page = match self.options.packing.physical_page_size {
+                0 => 4096,
+                size => size,
+            };
+            lease.grow(bytes.len().next_multiple_of(page))?;
+        }
+        Ok(StagedPage {
+            pointer,
+            padding: 0,
+            bytes: bytes.into_boxed_slice(),
+        })
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -871,7 +1244,7 @@ fn parent(path: &Path) -> &Path {
 }
 
 fn read_zero(
-    file: &File,
+    file: &TableFile,
     offset: u64,
     end: u64,
     pos: u64,
@@ -882,7 +1255,7 @@ fn read_zero(
         return Err(corrupt("truncated AMAX Page Zero length"));
     }
     let mut prefix = [0; 8];
-    file.read_exact_at(&mut prefix[..prefix_len], offset)?;
+    file.read_exact(&mut prefix[..prefix_len], offset)?;
     let start = offset + prefix_len as u64;
     let mut sizes = Input(&prefix[..prefix_len]);
     let wire_size = sizes.u32()?;
@@ -896,7 +1269,7 @@ fn read_zero(
         return Err(corrupt("AMAX Page Zero length"));
     }
     let mut wire = vec![0; wire_size];
-    file.read_exact_at(&mut wire, start)?;
+    file.read_exact(&mut wire, start)?;
     let data = start + wire_size as u64;
     let header_bytes = prefix_len + wire_size;
     if version.has_key_block() {
@@ -920,29 +1293,50 @@ fn decode_zero(
     header_bytes: usize,
 ) -> Result<(PageZero, u64)> {
     let legacy = version == Version::V1;
-    let (body, key_block, data) = if version.has_key_block() {
-        let (body, directory) = body
+    let packed_format = version == Version::V5;
+    let mut layout = Input(body);
+    let (physical_page_size, payload_end, padding_bytes) = if packed_format {
+        let page = layout.u32()?;
+        let bytes = layout.u64()?;
+        let padding = layout.u64()?;
+        if !PackingOptions::valid_page_size(page)
+            || bytes > end - data
+            || padding > bytes
+            || (page == 0 && padding != 0)
+        {
+            return Err(corrupt("AMAX packing metadata"));
+        }
+        (page, data + bytes, padding)
+    } else {
+        (0, end, 0)
+    };
+    let (body, key_block, column_data) = if version.has_key_block() {
+        let (body, directory) = layout
+            .0
             .split_last_chunk::<16>()
             .ok_or_else(|| corrupt("missing AMAX key block directory"))?;
         let mut directory = Input(directory);
         let relative = directory.u64()?;
         let wire_size = directory.u32()?;
         let raw_size = directory.u32()?;
-        if relative != 0
-            || !(FRAME_OVERHEAD..=MAX_PAGE_ZERO + FRAME_OVERHEAD).contains(&wire_size)
+        if !(FRAME_OVERHEAD..=MAX_PAGE_ZERO + FRAME_OVERHEAD).contains(&wire_size)
             || !(1..=MAX_PAGE_ZERO).contains(&raw_size)
-            || wire_size as u64 > end - data
         {
             return Err(corrupt("AMAX key block metadata"));
         }
         let block = KeySeqMeta {
-            offset: data,
+            offset: slice_offset(data, data, payload_end, packed_format, relative, wire_size)?,
             wire_size,
             raw_size,
         };
-        (body, Some(block), data + wire_size as u64)
+        let columns = if packed_format {
+            data
+        } else {
+            data + wire_size as u64
+        };
+        (body, Some(block), columns)
     } else {
-        (body, None, data)
+        (layout.0, None, data)
     };
     let mut input = Input(body);
     let first_pos = input.u64()?;
@@ -977,7 +1371,6 @@ fn decode_zero(
     };
     let mut schema = SchemaTree::default();
     let columns = input.u32()?;
-    const DIRECTORY_ENTRY: usize = 40;
     let directory_len = columns + usize::from(legacy);
     if directory_len > input.0.len() / DIRECTORY_ENTRY {
         return Err(corrupt("AMAX column count"));
@@ -996,7 +1389,7 @@ fn decode_zero(
         OverflowIndex::default()
     };
     let mut directory = Vec::with_capacity(directory_len);
-    let mut next = data;
+    let mut next = column_data;
     for id in 0..directory_len {
         let relative = input.u64()?;
         let wire_size = input.u32()?;
@@ -1031,14 +1424,20 @@ fn decode_zero(
         if kind != expected.map(|c| c.kind)
             || max_def != expected.map_or(1, |c| c.max_def)
             || max_rep != expected.map_or(0, |c| c.max_rep)
-            || relative != next - data
             || (max_rep == 0 && present_count > count)
-            || wire_size as u64 > end - next
         {
             return Err(corrupt("AMAX column metadata"));
         }
+        let offset = slice_offset(
+            column_data,
+            next,
+            payload_end,
+            packed_format,
+            relative,
+            wire_size,
+        )?;
         directory.push(ColumnMeta {
-            offset: next,
+            offset,
             wire_size,
             raw_size,
             kind,
@@ -1049,7 +1448,7 @@ fn decode_zero(
             min_prefix,
             max_prefix,
         });
-        next += wire_size as u64;
+        next = offset + wire_size as u64;
     }
     let mut shared_buckets = Vec::new();
     if !legacy {
@@ -1073,16 +1472,24 @@ fn decode_zero(
                             && raw_size <= MAX_BUCKET_RAW
                             && (1..=raw_size / 4).contains(&distinct_paths)
                     };
-                    if !valid || relative != next - data || wire_size as u64 > end - next {
+                    if !valid {
                         return Err(corrupt("AMAX Shared Data bucket metadata"));
                     }
+                    let offset = slice_offset(
+                        column_data,
+                        next,
+                        payload_end,
+                        packed_format,
+                        relative,
+                        wire_size,
+                    )?;
                     shared_buckets.push(SharedBucketMeta {
-                        offset: next,
+                        offset,
                         wire_size,
                         raw_size,
                         distinct_paths,
                     });
-                    next += wire_size as u64;
+                    next = offset + wire_size as u64;
                 }
                 if shared_buckets.iter().all(|bucket| bucket.wire_size == 0) {
                     return Err(corrupt("empty AMAX Shared Data directory"));
@@ -1092,6 +1499,37 @@ fn decode_zero(
         }
     }
     input.finish()?;
+    if packed_format {
+        let key = match &keys {
+            Keys::Block(key) => key,
+            Keys::Inline(_) => unreachable!(),
+        };
+        let mut ranges = directory
+            .iter()
+            .map(|col| (col.offset, col.wire_size))
+            .chain(
+                shared_buckets
+                    .iter()
+                    .map(|bucket| (bucket.offset, bucket.wire_size)),
+            )
+            .chain([(key.offset, key.wire_size)])
+            .filter(|&(_, size)| size != 0)
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        let mut occupied = 0;
+        next = data;
+        for (offset, size) in ranges {
+            if offset < next {
+                return Err(corrupt("overlapping AMAX payload slices"));
+            }
+            next = offset + size as u64;
+            occupied += size as u64;
+        }
+        if payload_end - data - occupied != padding_bytes {
+            return Err(corrupt("AMAX payload padding size"));
+        }
+        next = payload_end;
+    }
     let wire_size = header_bytes
         + match &keys {
             Keys::Inline(_) => 0,
@@ -1111,9 +1549,28 @@ fn decode_zero(
             wire_size,
             shared_buckets,
             overflow_index,
+            physical_page_size,
+            padding_bytes,
         },
         next,
     ))
+}
+
+fn slice_offset(
+    data: u64,
+    next: u64,
+    end: u64,
+    packed_format: bool,
+    relative: u64,
+    size: usize,
+) -> Result<u64> {
+    if !packed_format && relative != next - data {
+        return Err(corrupt("nonsequential AMAX payload slice"));
+    }
+    if relative > end - data || size as u64 > end - data - relative {
+        return Err(corrupt("AMAX payload slice outside leaf"));
+    }
+    Ok(data + relative)
 }
 
 fn read_live_bits(input: &mut Input<'_>, count: usize, live_rows: usize) -> Result<Vec<u64>> {
@@ -1178,4 +1635,41 @@ fn read_inline_keys(
         live_bits = Vec::new();
     }
     Ok((Keys::Inline(rows), live_rows, live_bits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_io_error_releases_staged_leaf_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("unpublished");
+        let cache = Arc::new(BlockCache::new(1 << 20, 16));
+        let mut writer = TableWriter::create_with_options(
+            &target,
+            TableOptions {
+                write_cache: Some(Arc::clone(&cache)),
+                scratch_threshold_bytes: 0,
+                ..TableOptions::default()
+            },
+        )
+        .unwrap();
+        // The encoded leaf still goes through staging, but the first write
+        // fails with an OS error on the read-only file descriptor.
+        writer.file = Some(BufWriter::with_capacity(
+            1,
+            File::open(&writer.temp).unwrap(),
+        ));
+        let doc = Document {
+            key: vec![1],
+            seq: 1,
+            value: Some(JsonValue::Int64(1)),
+        };
+        assert!(matches!(writer.append(&[doc]), Err(Error::Io(_))));
+        assert!(cache.peak_confiscated_bytes() > 0);
+        assert_eq!(cache.confiscated_bytes(), 0);
+        assert!(writer.finish().is_err());
+        assert!(!target.exists());
+    }
 }

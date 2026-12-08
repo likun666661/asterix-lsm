@@ -27,7 +27,7 @@ pub use codec::{Encoding, LevelEncoding};
 pub use distinct::ExactStringSet;
 pub use format::{
     ColumnMeta, DEFAULT_MAX_LEAF_ROWS, Leaf, LookupHit, MAX_LEAF_ROWS_LIMIT, MutableBitmap,
-    PageZero, RowMeta, SharedBucketMeta, Table, TableOptions, TableWriter,
+    PackingOptions, PageZero, RowMeta, SharedBucketMeta, Table, TableOptions, TableWriter,
 };
 pub use json::{JsonTextOperations, JsonValue, json_text_operations};
 pub use key_seq::RESTART_INTERVAL;

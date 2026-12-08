@@ -637,7 +637,7 @@ fn cross_run_compaction_promotes_and_demotes_surviving_paths() {
 }
 
 #[test]
-fn four_generations_support_point_reads_vector_queries_and_migration() {
+fn five_generations_support_point_reads_vector_queries_and_migration() {
     // V1 comes from ce5244e. V2 was produced by the pre-Stage 6.7 writer
     // compacting the V1 fixture with max_dynamic_paths = 2.
     let dir = tempfile::tempdir().unwrap();
@@ -664,7 +664,7 @@ fn four_generations_support_point_reads_vector_queries_and_migration() {
             magic == b"ASTRSC02"
         );
         compact(&[&old], &new, 2).unwrap();
-        assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC04");
+        assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC05");
         let new = Table::open(new, None).unwrap();
         for table in [&old, &new] {
             let leaf = &table.leaves()[0];
@@ -714,39 +714,61 @@ fn four_generations_support_point_reads_vector_queries_and_migration() {
     writer.finish().unwrap();
     assert_eq!(&std::fs::read(&legacy).unwrap(), fixture);
 
-    let old = dir.path().join("ASTRSC03");
-    std::fs::write(&old, fixture).unwrap();
-    let old = Table::open(old, None).unwrap();
-    let new = dir.path().join("ASTRSC04");
-    compact(&[&old], &new, 64).unwrap();
-    assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC04");
-    let new = Table::open(new, None).unwrap();
-    for table in [&old, &new] {
-        let leaf = &table.leaves()[0];
-        assert!(leaf.zero.key_seq_block_bytes() > 0);
-        leaf.reset_read_stats();
-        let a = [PathStep::field("a"), PathStep::Each];
-        let b = [PathStep::field("b"), PathStep::Each, PathStep::Each];
-        assert_eq!(leaf.count_variant(&a, VariantTag::Object).unwrap(), 4);
-        assert_eq!(leaf.count_rows_containing_str(&a, "y", None).unwrap(), 1);
-        assert_eq!(leaf.filter_int64(&b, Some(2), Some(3)).unwrap(), [0, 1]);
-        assert_eq!(leaf.key_seq_bytes_read(), 0);
-        for (ordinal, doc) in docs.iter().enumerate() {
-            assert_eq!(
-                table.lookup_key(&doc.key).unwrap(),
-                Some((
-                    0,
-                    LookupHit {
-                        ordinal,
-                        seq: doc.seq,
-                        live: doc.value.is_some()
-                    }
-                ))
-            );
-            match (table.get_document(&doc.key).unwrap(), &doc.value) {
-                (Some(actual), Some(expected)) => assert!(actual.semantic_eq(expected)),
-                (None, None) => {}
-                pair => panic!("{pair:?}"),
+    // ASTRSC04 was frozen by the original AD writer before the V5 change.
+    let ad = include_bytes!("fixtures/astrsc04.amax");
+    let legacy_ad = dir.path().join("legacy-ad-writer");
+    let mut writer = TableWriter::create_with_options(
+        &legacy_ad,
+        TableOptions {
+            max_dynamic_paths: 64,
+            legacy_array_delimiter: true,
+            ..TableOptions::default()
+        },
+    )
+    .unwrap();
+    writer.append(&docs).unwrap();
+    writer.finish().unwrap();
+    assert_eq!(&std::fs::read(&legacy_ad).unwrap(), ad);
+
+    for (name, fixture) in [
+        ("ASTRSC03", fixture.as_slice()),
+        ("ASTRSC04", ad.as_slice()),
+    ] {
+        assert_eq!(&fixture[..8], name.as_bytes());
+        let old = dir.path().join(name);
+        std::fs::write(&old, fixture).unwrap();
+        let old = Table::open(old, None).unwrap();
+        let new = dir.path().join(format!("{name}-migrated"));
+        compact(&[&old], &new, 64).unwrap();
+        assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC05");
+        let new = Table::open(new, None).unwrap();
+        for table in [&old, &new] {
+            let leaf = &table.leaves()[0];
+            assert!(leaf.zero.key_seq_block_bytes() > 0);
+            leaf.reset_read_stats();
+            let a = [PathStep::field("a"), PathStep::Each];
+            let b = [PathStep::field("b"), PathStep::Each, PathStep::Each];
+            assert_eq!(leaf.count_variant(&a, VariantTag::Object).unwrap(), 4);
+            assert_eq!(leaf.count_rows_containing_str(&a, "y", None).unwrap(), 1);
+            assert_eq!(leaf.filter_int64(&b, Some(2), Some(3)).unwrap(), [0, 1]);
+            assert_eq!(leaf.key_seq_bytes_read(), 0);
+            for (ordinal, doc) in docs.iter().enumerate() {
+                assert_eq!(
+                    table.lookup_key(&doc.key).unwrap(),
+                    Some((
+                        0,
+                        LookupHit {
+                            ordinal,
+                            seq: doc.seq,
+                            live: doc.value.is_some()
+                        }
+                    ))
+                );
+                match (table.get_document(&doc.key).unwrap(), &doc.value) {
+                    (Some(actual), Some(expected)) => assert!(actual.semantic_eq(expected)),
+                    (None, None) => {}
+                    pair => panic!("{pair:?}"),
+                }
             }
         }
     }
@@ -1309,7 +1331,7 @@ fn tunable_leaf_granularity_preserves_documents_and_vectors() {
             ..TableOptions::default()
         };
         assert!(matches!(
-            TableWriter::create_with_options(&path, options),
+            TableWriter::create_with_options(&path, options.clone()),
             Err(crate::Error::InvalidConfig(_))
         ));
         assert!(matches!(
@@ -1365,7 +1387,9 @@ fn analytical_scans_do_not_read_key_seq_blocks() {
     );
 
     // A corrupt key block cannot affect open or a scan, but must fail lookup.
-    let key_offset = 16 + leaf.zero.meta_header_bytes() as u64;
+    let (_, header, data) = v5_header(&path);
+    let directory = header.last_chunk::<16>().unwrap();
+    let key_offset = data + u64::from_le_bytes(directory[..8].try_into().unwrap());
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1423,7 +1447,7 @@ fn ad_nested_arrays_empty_rows_sparse_unions_and_all_depths() {
         )])),
     });
     write(&path, &docs, 128);
-    assert_eq!(&std::fs::read(&path).unwrap()[..8], b"ASTRSC04");
+    assert_eq!(&std::fs::read(&path).unwrap()[..8], b"ASTRSC05");
     let table = Table::open(path, None).unwrap();
     let leaf = &table.leaves()[0];
     let u = [field("u"), PathStep::Each];
@@ -1851,4 +1875,394 @@ fn reconcile_four_components_match_compaction_for_queries_and_documents() {
         );
         assert_value(actual.value, value);
     }
+}
+
+fn v5_header(path: &Path) -> (Vec<u8>, Vec<u8>, u64) {
+    let file = std::fs::read(path).unwrap();
+    assert_eq!(&file[..8], b"ASTRSC05");
+    let wire = u32::from_le_bytes(file[16..20].try_into().unwrap()) as usize;
+    let raw = u32::from_le_bytes(file[20..24].try_into().unwrap()) as usize;
+    let end = 24 + wire;
+    let header = super::wire::unframe(&file[24..end], raw).unwrap();
+    (file, header, end as u64)
+}
+
+fn noisy_string(len: usize, mut state: u32) -> String {
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            char::from(32 + (state % 95) as u8)
+        })
+        .collect()
+}
+
+#[test]
+fn megapage_tolerance_has_exact_layout_and_rejects_overlapping_slices() {
+    const PAGE: usize = 4096;
+    let temp = tempfile::tempdir().unwrap();
+    for (physical_page_size, empty_page_tolerance) in [
+        (2048, 0.25),
+        (8193, 0.25),
+        (2 << 20, 0.25),
+        (PAGE, f64::NAN),
+        (PAGE, 1.01),
+    ] {
+        let invalid = TableOptions {
+            packing: PackingOptions {
+                physical_page_size,
+                empty_page_tolerance,
+            },
+            ..TableOptions::default()
+        };
+        assert!(matches!(
+            TableWriter::create_with_options(temp.path().join("invalid"), invalid),
+            Err(crate::Error::InvalidConfig(_))
+        ));
+    }
+    let docs = [Document {
+        key: b"a".to_vec(),
+        seq: 7,
+        value: Some(JsonValue::Object(
+            [900, 4900, 3700, 3700, 2000, 1000, 500, 250, 200, 100]
+                .into_iter()
+                .enumerate()
+                .map(|(i, len)| {
+                    (
+                        format!("field{i}"),
+                        JsonValue::Str(noisy_string(len, 50 + i as u32)),
+                    )
+                })
+                .collect(),
+        )),
+    }];
+    let mut measurements = Vec::new();
+    for tolerance in [0.0, 0.25, 1.0] {
+        let path = temp.path().join(format!("packing-{tolerance}"));
+        let mut writer = TableWriter::create_with_options(
+            &path,
+            TableOptions {
+                packing: PackingOptions {
+                    physical_page_size: PAGE,
+                    empty_page_tolerance: tolerance,
+                },
+                max_dynamic_paths: 7,
+                ..TableOptions::default()
+            },
+        )
+        .unwrap();
+        writer.append(&docs).unwrap();
+        writer.finish().unwrap();
+
+        let table = Table::open(&path, None).unwrap();
+        let leaf = &table.leaves()[0];
+        let (file, raw, data) = v5_header(&path);
+        let mut columns: Vec<_> = leaf
+            .zero
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| col.wire_size > 0)
+            .collect();
+        columns.sort_unstable_by_key(|&(_, col)| col.offset);
+        let mut expected_order = columns.clone();
+        expected_order.sort_unstable_by_key(|&(id, col)| (std::cmp::Reverse(col.wire_size), id));
+        assert_eq!(
+            columns.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            expected_order.iter().map(|&(id, _)| id).collect::<Vec<_>>()
+        );
+        assert!(
+            columns
+                .windows(2)
+                .any(|pair| pair[0].1.wire_size == pair[1].1.wire_size)
+        );
+        assert!(columns[0].1.wire_size > PAGE);
+        let mut cursor = data;
+        let mut padding = 0;
+        for &(id, col) in &columns {
+            let available = (PAGE - cursor as usize % PAGE) % PAGE;
+            let limit = (PAGE as f64 * tolerance) as usize;
+            let aligned = available != 0 && available <= limit && available < col.wire_size;
+            let gap = if aligned { available as u64 } else { 0 };
+            assert_eq!(
+                col.offset,
+                cursor + gap,
+                "tolerance {tolerance}, column {id}"
+            );
+            assert!(
+                file[cursor as usize..col.offset as usize]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            padding += gap;
+            assert_eq!(
+                leaf.column_physical_pages(id),
+                (col.offset as usize % PAGE + col.wire_size).div_ceil(PAGE)
+            );
+            cursor = col.offset + col.wire_size as u64;
+        }
+        assert_eq!(table.padding_bytes(), padding);
+        assert_eq!(table.physical_page_size(), PAGE);
+        assert!(
+            table
+                .get_document(b"a")
+                .unwrap()
+                .unwrap()
+                .semantic_eq(docs[0].value.as_ref().unwrap())
+        );
+        measurements.push((padding, table.cross_page_split_columns(), file.len()));
+
+        if tolerance == 0.25 {
+            use super::wire::{Input, frame_uncompressed};
+            let mut input = Input(&raw[20..]);
+            input.u64().unwrap(); // first row
+            input.u32().unwrap(); // row count
+            input.u32().unwrap(); // live rows
+            input.bytes().unwrap();
+            input.bytes().unwrap();
+            let n = input.u32().unwrap();
+            for _ in 0..n {
+                input.path().unwrap();
+                input.byte().unwrap();
+            }
+            let directory = raw.len() - input.0.len();
+            let shared = leaf
+                .zero
+                .shared_buckets
+                .iter()
+                .find(|bucket| bucket.wire_size != 0)
+                .unwrap();
+            let (a, first) = columns[0];
+            let (b, _) = columns[1];
+            let (small, _) = columns
+                .iter()
+                .rfind(|(_, col)| col.wire_size as u64 <= file.len() as u64 - shared.offset)
+                .unwrap();
+            let corrupt = [
+                (directory + b * 40, first.offset - data + 1, "overlapping"),
+                (directory + small * 40, shared.offset - data, "overlapping"),
+                (raw.len() - 16, first.offset - data, "overlapping"),
+                (directory + a * 40, u64::MAX, "outside leaf"),
+            ];
+            for (i, (at, relative, message)) in corrupt.into_iter().enumerate() {
+                let mut modified = raw.clone();
+                modified[at..at + 8].copy_from_slice(&relative.to_le_bytes());
+                let mut invalid_file = file.clone();
+                invalid_file[24..data as usize].copy_from_slice(&frame_uncompressed(&modified));
+                let bad = temp.path().join(format!("bad-{i}"));
+                std::fs::write(&bad, invalid_file).unwrap();
+                let error = Table::open(&bad, None)
+                    .err()
+                    .expect("corrupt header opened");
+                assert!(
+                    matches!(&error, crate::Error::Corruption(msg) if msg.contains(message)),
+                    "corruption {i}: {error}"
+                );
+            }
+        }
+    }
+    let [
+        (p0, splits0, bytes0),
+        (p25, _, _),
+        (p100, splits100, bytes100),
+    ] = measurements[..]
+    else {
+        unreachable!();
+    };
+    assert_eq!(p0, 0);
+    assert!(p25 > 0 && p100 > p25);
+    assert!(splits0 > 0);
+    assert_eq!(splits100, 0);
+    assert_eq!(bytes100 - bytes0, p100 as usize);
+}
+
+#[test]
+fn sparse_multicolumn_prefetch_and_assembly_coalesce_exact_spans() {
+    use crate::ReadOrigin;
+
+    let temp = tempfile::tempdir().unwrap();
+    let docs: Vec<_> = (0..50u32)
+        .map(|i| Document {
+            key: i.to_be_bytes().to_vec(),
+            seq: u64::from(i) + 1,
+            value: Some(JsonValue::Object(vec![(
+                format!("sparse_{i:02}"),
+                JsonValue::Str(noisy_string(55, i + 1)),
+            )])),
+        })
+        .collect();
+    let mut calls = Vec::new();
+    for size in [0, 16384] {
+        let path = temp.path().join(format!("sparse-{size}"));
+        let mut writer = TableWriter::create_with_options(
+            &path,
+            TableOptions {
+                packing: PackingOptions {
+                    physical_page_size: size,
+                    ..PackingOptions::default()
+                },
+                ..TableOptions::default()
+            },
+        )
+        .unwrap();
+        writer.append(&docs).unwrap();
+        writer.finish().unwrap();
+        let cache = Arc::new(BlockCache::new(1 << 20, 16));
+        let table = Table::open(&path, Some(cache)).unwrap();
+        let leaf = &table.leaves()[0];
+        let cols: Vec<_> = (0..leaf.zero.columns.len()).rev().collect();
+        assert_eq!(cols.len(), 51);
+
+        table.reset_pread_count();
+        for &id in &cols {
+            leaf.read_column(id).unwrap();
+        }
+        assert_eq!(table.pread_count(), cols.len() as u64);
+        table.clear_cache();
+        table.reset_pread_count();
+
+        let mut repeated = cols.clone();
+        repeated.extend_from_slice(&cols[..3]);
+        leaf.prefetch_columns(&repeated, ReadOrigin::Query).unwrap();
+        let preads = table.pread_count();
+        calls.push(preads);
+        if size != 0 {
+            let first = leaf
+                .zero
+                .columns
+                .iter()
+                .map(|meta| meta.offset)
+                .min()
+                .unwrap();
+            let end = leaf
+                .zero
+                .columns
+                .iter()
+                .map(|meta| meta.offset + meta.wire_size as u64)
+                .max()
+                .unwrap();
+            assert_eq!(first / size as u64, (end - 1) / size as u64);
+            assert_eq!((preads, table.pread_bytes()), (1, end - first));
+        }
+        leaf.prefetch_columns(&cols, ReadOrigin::Query).unwrap();
+        assert_eq!(table.pread_count(), preads, "all columns are cached");
+
+        // Assembly uses each decoded frame once even without an external cache.
+        let cold = Table::open(&path, None).unwrap();
+        cold.reset_pread_count();
+        let rows: Vec<_> = (0..docs.len()).collect();
+        let assembled = cold.leaves()[0].assemble(&rows).unwrap();
+        assert_eq!(cold.pread_count(), preads);
+        for (actual, expected) in assembled.into_iter().zip(&docs) {
+            assert!(
+                actual
+                    .unwrap()
+                    .semantic_eq(expected.value.as_ref().unwrap())
+            );
+        }
+    }
+    assert!(calls[0] >= 5 * calls[1], "{calls:?}");
+}
+
+#[test]
+fn shared_cache_confiscation_bounds_concurrent_reads_and_releases_failed_leaves() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use crate::{Error, ReadOrigin, cache::CachedBlock};
+
+    const CAPACITY: usize = 1 << 20;
+    let cache = Arc::new(BlockCache::with_ghost(CAPACITY, 16, 64 << 10));
+    let block = CachedBlock::Column(Arc::new(vec![0; 4096]));
+    for offset in 0..2048 {
+        cache.insert((1, 0, offset), block.clone(), 4096);
+    }
+    assert!(cache.used_bytes() > CAPACITY * 9 / 10);
+
+    let observed = Barrier::new(3);
+    let dir = tempfile::tempdir().unwrap();
+    let docs: Vec<_> = (0..12u32)
+        .map(|row| Document {
+            key: row.to_be_bytes().to_vec(),
+            seq: u64::from(row) + 1,
+            value: Some(JsonValue::Object(vec![(
+                "text".into(),
+                JsonValue::Str(noisy_string(60_000, row + 1)),
+            )])),
+        })
+        .collect();
+    let options = TableOptions {
+        write_cache: Some(Arc::clone(&cache)),
+        ..TableOptions::default()
+    };
+
+    thread::scope(|scope| {
+        let mut lease = cache.confiscate(512 << 10).unwrap();
+        lease.grow(128 << 10).unwrap();
+        for reader in [2, 3] {
+            let cache = &cache;
+            let observed = &observed;
+            let block = block.clone();
+            scope.spawn(move || {
+                // Observe the active writer lease before allowing it to drop.
+                let (used, reserved, capacity) = cache.budget_usage();
+                observed.wait();
+                assert_eq!((reserved, capacity), (640 << 10, CAPACITY));
+                assert!(used + reserved <= capacity);
+                for offset in 0..4096 {
+                    let key = (reader, 0, offset % 2048);
+                    if cache.get(key, ReadOrigin::Query).is_none() {
+                        cache.insert(key, block.clone(), 4096);
+                    }
+                    let (used, reserved, capacity) = cache.budget_usage();
+                    assert_eq!(capacity, CAPACITY);
+                    assert!(used + reserved <= capacity);
+                }
+            });
+        }
+        observed.wait();
+        assert!(matches!(lease.grow(512 << 10), Err(Error::Exhausted)));
+        assert_eq!(cache.confiscated_bytes(), 640 << 10);
+        drop(lease);
+        assert_eq!(cache.confiscated_bytes(), 0);
+
+        let path = dir.path().join("written");
+        let mut writer = TableWriter::create_with_options(&path, options.clone()).unwrap();
+        writer.append(&docs).unwrap();
+        assert_eq!(cache.confiscated_bytes(), 0);
+        assert!(cache.peak_confiscated_bytes() >= 640 << 10);
+        assert!(cache.confiscation_evictions() > 0);
+        writer.finish().unwrap();
+        assert!(Table::open(path, None).is_ok());
+
+        // The first column has already reserved capacity by the time
+        // the second, much larger one runs out of space.
+        let oversized = Document {
+            key: b"overflow".to_vec(),
+            seq: 1,
+            value: Some(JsonValue::Object(vec![
+                ("a".into(), JsonValue::Str(noisy_string(9000, 37))),
+                (
+                    "z".into(),
+                    JsonValue::Str(noisy_string(CAPACITY + 100_000, 41)),
+                ),
+            ])),
+        };
+        let failed = dir.path().join("failed");
+        let mut writer = TableWriter::create_with_options(&failed, options).unwrap();
+        let before = cache.confiscation_count();
+        let abort = writer.append(&[oversized]);
+        assert_eq!(cache.confiscation_count(), before + 1);
+        assert_eq!(cache.confiscated_bytes(), 0);
+        assert!(writer.finish().is_err());
+        assert!(!failed.exists());
+        assert!(matches!(abort, Err(Error::Exhausted)));
+    });
+    assert!(matches!(
+        cache.confiscate(CAPACITY + 1),
+        Err(Error::Exhausted)
+    ));
+    assert_eq!(cache.confiscated_bytes(), 0);
+    assert!(cache.used_bytes() <= CAPACITY);
 }

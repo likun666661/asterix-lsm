@@ -41,45 +41,43 @@ impl Leaf {
         if rows.iter().any(|&row| row >= self.zero.row_count) {
             return Err(Error::InvalidConfig("AMAX row ordinal outside leaf"));
         }
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut output = vec![None; rows.len()];
-        for (col, descriptor) in self.zero.schema.columns().iter().enumerate() {
-            if self.zero.columns[col].present_count == 0 || rows.is_empty() {
-                continue;
-            }
-            let column = self.read(col, origin)?;
-            for (value, &row) in output.iter_mut().zip(rows) {
-                for (coords, cell) in column.row(row) {
-                    place(value, &descriptor.path, coords, cell.to_json()?)?;
-                }
-            }
-        }
-        if let Some(overflow) = self.zero.legacy_overflow().filter(|_| !rows.is_empty()) {
-            let column = self.read(overflow, origin)?;
-            for (value, &row) in output.iter_mut().zip(rows) {
-                for (_, cell) in column.row(row) {
-                    for_each_patch(cell.overflow()?, |path, coords, patch| {
-                        place(value, path, coords, patch.value()?)
-                    })?;
-                }
-            }
-        }
-        if !rows.is_empty() {
-            self.visit_shared(&[], origin, |path, kind, column| {
+        let cols = (0..self.zero.columns.len()).collect();
+        for (col, column) in self.load_columns(cols, origin)? {
+            if let Some(descriptor) = self.zero.schema.columns().get(col) {
                 for (value, &row) in output.iter_mut().zip(rows) {
                     for (coords, cell) in column.row(row) {
-                        if kind.is_some() {
-                            place(value, path, coords, cell.to_json()?)?;
-                        } else {
-                            let root = value
-                                .as_mut()
-                                .ok_or_else(|| corrupt("AMAX missing document root"))?;
-                            append_duplicates(root, path, coords, cell, path.len())?;
-                        }
+                        place(value, &descriptor.path, coords, cell.to_json()?)?;
                     }
                 }
-                Ok(())
-            })?;
+            } else {
+                for (value, &row) in output.iter_mut().zip(rows) {
+                    for (_, cell) in column.row(row) {
+                        for_each_patch(cell.overflow()?, |path, coords, patch| {
+                            place(value, path, coords, patch.value()?)
+                        })?;
+                    }
+                }
+            }
         }
+        self.visit_shared(&[], origin, |path, kind, column| {
+            for (value, &row) in output.iter_mut().zip(rows) {
+                for (coords, cell) in column.row(row) {
+                    if kind.is_some() {
+                        place(value, path, coords, cell.to_json()?)?;
+                    } else {
+                        let root = value
+                            .as_mut()
+                            .ok_or_else(|| corrupt("AMAX missing document root"))?;
+                        append_duplicates(root, path, coords, cell, path.len())?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
         if rows
             .iter()
             .zip(&output)
@@ -96,11 +94,14 @@ impl Leaf {
             .iter()
             .filter(|step| matches!(step, PathStep::Each))
             .count();
-        for (col, descriptor) in self.zero.schema.columns().iter().enumerate() {
-            if !descriptor.path.starts_with(path) || self.zero.columns[col].present_count == 0 {
-                continue;
-            }
-            let column = self.read(col, ReadOrigin::Query)?;
+        let descriptors = self.zero.schema.columns();
+        let cols = descriptors
+            .iter()
+            .enumerate()
+            .filter_map(|(id, descriptor)| descriptor.path.starts_with(path).then_some(id))
+            .collect();
+        for (col, column) in self.load_columns(cols, ReadOrigin::Query)? {
+            let descriptor = &descriptors[col];
             for (row, output) in output.iter_mut().enumerate() {
                 for (coords, cell) in column.row(row) {
                     place_projected(

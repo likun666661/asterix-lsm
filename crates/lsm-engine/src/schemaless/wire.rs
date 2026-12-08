@@ -7,8 +7,16 @@ pub(crate) fn frame(raw: &[u8]) -> Vec<u8> {
     let compressed = lz4_flex::block::compress(raw);
     let use_lz4 = compressed.len() < raw.len();
     let payload = if use_lz4 { &compressed } else { raw };
+    frame_payload(payload, u8::from(use_lz4))
+}
+
+pub(crate) fn frame_uncompressed(raw: &[u8]) -> Vec<u8> {
+    frame_payload(raw, 0)
+}
+
+fn frame_payload(payload: &[u8], codec: u8) -> Vec<u8> {
     let mut frame = Vec::with_capacity(FRAME_OVERHEAD + payload.len());
-    frame.push(u8::from(use_lz4));
+    frame.push(codec);
     frame.extend_from_slice(payload);
     frame.extend_from_slice(&crc32fast::hash(&frame).to_le_bytes());
     frame

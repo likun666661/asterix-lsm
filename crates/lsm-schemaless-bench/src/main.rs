@@ -1,6 +1,7 @@
 mod poison;
 mod query;
 mod raw_path;
+mod stage610;
 mod stage67;
 mod stage68;
 mod stage69;
@@ -32,7 +33,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [phase, source, work] = args.as_slice() else {
         return Err(
-            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68|stage69} SOURCE WORK"
+            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68|stage69|stage610} SOURCE WORK"
                 .into(),
         );
     };
@@ -50,6 +51,7 @@ fn main() -> Result<()> {
         Some("stage67") => stage67::run(source, work),
         Some("stage68") => stage68::run(source, work),
         Some("stage69") => stage69::run(source, work),
+        Some("stage610") => stage610::run(source, work),
         _ => Err("unknown Stage 6 benchmark phase".into()),
     }
 }
@@ -98,11 +100,27 @@ fn flush_with_levels(source: &Path, work: &Path, level_encoding: LevelEncoding) 
                 value: live.then_some(value),
             });
             if chunk.len() == 65_536 {
-                flush_run(&root, &mut chunk, seq, level_encoding)?;
+                flush_run(
+                    &root,
+                    &mut chunk,
+                    seq,
+                    TableOptions {
+                        level_encoding,
+                        ..TableOptions::default()
+                    },
+                )?;
             }
         }
         if !chunk.is_empty() {
-            flush_run(&root, &mut chunk, seq, level_encoding)?;
+            flush_run(
+                &root,
+                &mut chunk,
+                seq,
+                TableOptions {
+                    level_encoding,
+                    ..TableOptions::default()
+                },
+            )?;
         }
         if !historical && seq != NATIVE as u64 {
             return Err(format!("expected {NATIVE} native records, read {seq}").into());
@@ -124,17 +142,12 @@ fn flush_run(
     root: &Path,
     chunk: &mut Vec<Document>,
     seq: u64,
-    level_encoding: LevelEncoding,
+    options: TableOptions,
 ) -> Result<()> {
     chunk.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(b.seq.cmp(&a.seq)));
     chunk.dedup_by(|a, b| a.key == b.key);
-    let mut writer = TableWriter::create_with_options(
-        root.join(format!("{seq:010}.amax")),
-        TableOptions {
-            level_encoding,
-            ..TableOptions::default()
-        },
-    )?;
+    let mut writer =
+        TableWriter::create_with_options(root.join(format!("{seq:010}.amax")), options)?;
     writer.append(chunk)?;
     writer.finish()?;
     chunk.clear();

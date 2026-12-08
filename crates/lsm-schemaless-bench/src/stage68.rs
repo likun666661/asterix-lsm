@@ -353,6 +353,7 @@ impl Trial {
             &path,
             TableOptions {
                 level_encoding,
+                legacy_array_delimiter: true,
                 max_leaf_rows: size,
                 ..TableOptions::default()
             },

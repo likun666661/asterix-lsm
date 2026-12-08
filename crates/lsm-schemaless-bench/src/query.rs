@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use lsm_engine::ColumnarScanOptions;
 use lsm_engine::schemaless::{
-    ComponentStack, ExactStringSet, PathStep, ReconcileMode, ReconcileStats, Table, VariantTag,
+    ComponentStack, ExactStringSet, Leaf, PathStep, ReconcileMode, ReconcileStats, Table,
+    VariantTag,
 };
 use lsm_jsonbench::{BlueskyDataset, RAW_JSON};
 use serde_json::{Value, json};
@@ -98,11 +99,19 @@ pub(crate) struct LeafSkips {
 }
 
 pub(crate) fn amax(table: &Table, query: usize, path: &[PathStep]) -> Result<(Answer, LeafSkips)> {
+    amax_leaves(table.leaves(), query, path)
+}
+
+pub(crate) fn amax_leaves<'a>(
+    leaves: impl IntoIterator<Item = &'a Leaf>,
+    query: usize,
+    path: &[PathStep],
+) -> Result<(Answer, LeafSkips)> {
     let mut result = Aggregate::default();
     let mut distinct = ExactStringSet::default();
     let time = [PathStep::field("time_us")];
     let mut skipped = LeafSkips::default();
-    for leaf in table.leaves() {
+    for leaf in leaves {
         match query {
             0 | 4 | 5 => {
                 leaf.aggregate_str_counts(path, query == 0, None, &mut |key, count| {

@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use lsm_engine::BlockCache;
 use lsm_engine::schemaless::{
-    ComponentStack, Document, JsonValue, LevelEncoding, MemComponent, ReconcileMode,
-    ReconcileStats, Table, TableOptions, TableWriter, compact_with_options,
+    ComponentStack, Document, JsonValue, LevelEncoding, MemComponent, PackingOptions,
+    ReconcileMode, ReconcileStats, Table, TableOptions, TableWriter, compact_with_options,
 };
 use serde::Serialize;
 
@@ -20,6 +20,13 @@ const OPTIONS: TableOptions = TableOptions {
     max_dynamic_paths: lsm_engine::schemaless::DEFAULT_MAX_DYNAMIC_PATHS,
     path_policy: lsm_engine::schemaless::PathPolicy::FrequencyRanked,
     level_encoding: LevelEncoding::ArrayDelimiter,
+    packing: PackingOptions {
+        physical_page_size: 0,
+        empty_page_tolerance: 0.0,
+    },
+    write_cache: None,
+    scratch_threshold_bytes: 4096,
+    legacy_array_delimiter: true,
 };
 const SWEEP_ROWS: usize = 50_000;
 const SWEEP_LEAVES: usize = SWEEP_ROWS.div_ceil(OPTIONS.max_leaf_rows);
@@ -61,7 +68,7 @@ fn bluesky(source: &Path, work: &Path) -> Result<()> {
             value: (row.operation != "delete").then_some(value),
         });
         if chunk.len() == 65_536 || seq == NATIVE as u64 {
-            flush_run(&root, &mut chunk, seq, OPTIONS.level_encoding)?;
+            flush_run(&root, &mut chunk, seq, OPTIONS)?;
             tables.push(open(&root.join(format!("{seq:010}.amax")), &cache)?);
         }
     }
