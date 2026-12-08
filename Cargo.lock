@@ -250,7 +250,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "flatbuffers",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "zstd",
 ]
 
@@ -2158,6 +2158,7 @@ dependencies = [
  "crc32fast",
  "fst",
  "lru 0.16.4",
+ "lz4_flex 0.11.7",
  "parking_lot 0.12.5",
  "proptest",
  "roaring",
@@ -2211,6 +2212,12 @@ dependencies = [
  "tempfile",
  "tokio",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
 
 [[package]]
 name = "lz4_flex"
@@ -3031,7 +3038,7 @@ dependencies = [
  "levenshtein_automata",
  "log",
  "lru 0.18.5",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "measure_time",
  "memmap2",
  "once_cell",

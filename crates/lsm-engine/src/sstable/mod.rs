@@ -22,14 +22,15 @@ use crate::io::{BackgroundWriter, Bandwidth};
 use crate::lookup::{self, LookupStats};
 use crate::memtable::Entry;
 use crate::{EngineConfig, Error, Result};
-use pax::{PaxTable, STRIPE_TARGET_BYTES, Stripe};
+use pax::{PaxTable, PaxVersion, STRIPE_TARGET_BYTES, Stripe};
 
 pub(crate) mod block;
 pub(crate) mod pax;
 pub(crate) mod pax_pages;
 
 const MAGIC: &[u8; 8] = b"ASTRLS01";
-const PAX_MAGIC: &[u8; 8] = b"ASTRPX01";
+const PAX_MAGIC_V1: &[u8; 8] = b"ASTRPX01";
+const PAX_MAGIC_V2: &[u8; 8] = b"ASTRPX02";
 const FOOTER_LEN: usize = 3 * 16 + MAGIC.len() + 4;
 
 pub(crate) fn path(dir: &Path, id: u64) -> PathBuf {
@@ -383,7 +384,11 @@ impl<'a> Builder<'a> {
         index_handle.encode(&mut footer);
         bloom_handle.encode(&mut footer);
         meta_handle.encode(&mut footer);
-        footer.extend_from_slice(if self.pax.is_some() { PAX_MAGIC } else { MAGIC });
+        footer.extend_from_slice(if self.pax.is_some() {
+            PAX_MAGIC_V2
+        } else {
+            MAGIC
+        });
         footer.extend_from_slice(&crc32fast::hash(&footer).to_le_bytes());
         self.writer.write(&footer)?;
         self.meta.size = self.writer.finish()?;
@@ -406,9 +411,17 @@ impl<'a> Builder<'a> {
 }
 
 fn write_block(writer: &mut BackgroundWriter<'_>, payload: &[u8]) -> Result<Handle> {
+    write_block_parts(writer, &[payload])
+}
+
+fn write_block_parts(writer: &mut BackgroundWriter<'_>, parts: &[&[u8]]) -> Result<Handle> {
     let offset = writer.offset;
-    writer.write(payload)?;
-    writer.write(&crc32fast::hash(payload).to_le_bytes())?;
+    let mut crc = crc32fast::Hasher::new();
+    for part in parts {
+        writer.write(part)?;
+        crc.update(part);
+    }
+    writer.write(&crc.finalize().to_le_bytes())?;
     Ok(Handle {
         offset,
         size: writer.offset - offset,
@@ -487,9 +500,14 @@ impl Table {
         let index = Handle::decode(&mut footer)?;
         let bloom = Handle::decode(&mut footer)?;
         let meta = Handle::decode(&mut footer)?;
-        let magic = footer.take(MAGIC.len())?;
-        if (magic != MAGIC && magic != PAX_MAGIC)
-            || footer.u32()? != crc32fast::hash(&bytes[..FOOTER_LEN - 4])
+        let magic: &[u8; MAGIC.len()] = footer.take(MAGIC.len())?.try_into().unwrap();
+        let pax_version = match magic {
+            MAGIC => None,
+            PAX_MAGIC_V1 => Some(PaxVersion::V1),
+            PAX_MAGIC_V2 => Some(PaxVersion::V2),
+            _ => return Err(corrupt("invalid table magic")),
+        };
+        if footer.u32()? != crc32fast::hash(&bytes[..FOOTER_LEN - 4])
             || index.end()? != bloom.offset
             || bloom.end()? != meta.offset
             || meta.end()? != footer_offset
@@ -526,7 +544,7 @@ impl Table {
         let mut input = Decoder::new(&bytes);
         let mut offset = 0;
         let mut pax = None;
-        if magic == PAX_MAGIC {
+        if let Some(version) = pax_version {
             let schema = schema.ok_or(Error::InvalidConfig(
                 "PAX SSTable requires its columnar schema",
             ))?;
@@ -538,7 +556,8 @@ impl Table {
             let mut stripes = Vec::new();
             let mut pos = 0u32;
             while offset < index.offset {
-                let stripe = Stripe::decode(&mut input, schema, pos, &mut offset, index.offset)?;
+                let stripe =
+                    Stripe::decode(&mut input, schema, version, pos, &mut offset, index.offset)?;
                 if entries
                     .last()
                     .map_or(stripe.min_key != meta.min_key, |last| {
@@ -563,6 +582,7 @@ impl Table {
             pax = Some(PaxTable {
                 schema: schema.clone(),
                 stripes,
+                version,
             });
         }
         while offset < index.offset {

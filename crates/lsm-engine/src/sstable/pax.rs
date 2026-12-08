@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use roaring::RoaringBitmap;
 
-use super::{Handle, Table, pax_pages::Pages, read_block, write_block};
+use super::{
+    Handle, Table, checked_payload, pax_pages::Pages, read_block, read_span, write_block,
+    write_block_parts,
+};
 use crate::cache::{BlockCache, CachedBlock, ReadOrigin};
 use crate::columnar::{
     ColumnChunk, ColumnType, ColumnarSchema, LookupProjection, PRIMARY_KEY_COLUMN, SEQUENCE_COLUMN,
@@ -11,12 +14,75 @@ use crate::columnar::{
 };
 use crate::error::corrupt;
 use crate::filter::Zone;
-use crate::format::{Decoder, put_bytes};
+use crate::format::{Decoder, MAX_RECORD, put_bytes};
 use crate::io::BackgroundWriter;
 use crate::memtable::Entry;
 use crate::{ColumnarBatch, ColumnarScanOptions, ColumnarScanStats, LookupStats, Result};
 
 pub(super) const STRIPE_TARGET_BYTES: usize = 8 << 20;
+// Leave room for lz4_flex 0.11's run-length arithmetic even on 32-bit targets.
+const MAX_LZ4_WIRE_BYTES: usize = 15 << 20;
+const RAW_CODEC: u8 = 0;
+const LZ4_CODEC: u8 = 1;
+const LZ4_HEADER_BYTES: usize = 5;
+
+#[derive(Clone, Copy)]
+pub(super) enum PaxVersion {
+    V1,
+    V2,
+}
+
+pub(super) fn write_bytes_block(writer: &mut BackgroundWriter<'_>, raw: &[u8]) -> Result<Handle> {
+    let savings_limit = if raw.len() <= MAX_RECORD {
+        raw.len() * 7 / 8
+    } else {
+        0
+    };
+    if savings_limit > LZ4_HEADER_BYTES {
+        let compressed = lz4_flex::block::compress(raw);
+        if compressed.len() <= MAX_LZ4_WIRE_BYTES
+            && LZ4_HEADER_BYTES + compressed.len() <= savings_limit
+        {
+            let mut header = [0; LZ4_HEADER_BYTES];
+            header[0] = LZ4_CODEC;
+            header[1..].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+            return write_block_parts(writer, &[&header, &compressed]);
+        }
+    }
+    write_block_parts(writer, &[&[RAW_CODEC], raw])
+}
+
+pub(super) fn decode_bytes_block(wire: &[u8], offset: u64, version: PaxVersion) -> Result<Vec<u8>> {
+    let payload = checked_payload(wire, offset)?;
+    if matches!(version, PaxVersion::V1) {
+        return Ok(payload.to_vec());
+    }
+    match payload.split_first() {
+        Some((&RAW_CODEC, raw)) => Ok(raw.to_vec()),
+        Some((&LZ4_CODEC, block)) => {
+            let (len, compressed) = block
+                .split_first_chunk::<4>()
+                .ok_or_else(|| corrupt("short PAX LZ4 header"))?;
+            let raw_len = u32::from_le_bytes(*len) as usize;
+            if !(4..=MAX_RECORD).contains(&raw_len) {
+                return Err(corrupt("invalid PAX LZ4 decoded length"));
+            }
+            if compressed.len() > MAX_LZ4_WIRE_BYTES {
+                return Err(corrupt("PAX LZ4 block exceeds the encoded size limit"));
+            }
+            let mut decoded = vec![0; raw_len];
+            let written =
+                lz4_flex::block::decompress_into(compressed, &mut decoded).map_err(|error| {
+                    corrupt(format!("invalid PAX LZ4 block at byte {offset}: {error}"))
+                })?;
+            if written != raw_len {
+                return Err(corrupt("PAX LZ4 decoded length mismatch"));
+            }
+            Ok(decoded)
+        }
+        _ => Err(corrupt("invalid PAX Bytes codec")),
+    }
+}
 
 pub(crate) enum PaxSelection<'a> {
     Live(&'a [u64]),
@@ -27,6 +93,7 @@ pub(crate) enum PaxSelection<'a> {
 pub(crate) struct PaxTable {
     pub(super) schema: ColumnarSchema,
     pub(super) stripes: Vec<Stripe>,
+    pub(super) version: PaxVersion,
 }
 
 pub(super) struct Stripe {
@@ -137,7 +204,11 @@ impl Stripe {
                     bytes
                 }
             };
-            handles.push(write_block(writer, &bytes)?);
+            handles.push(if *kind == ColumnType::Bytes {
+                write_bytes_block(writer, &bytes)?
+            } else {
+                write_block(writer, &bytes)?
+            });
         }
         Ok(Self {
             min_key: entries.first().unwrap().key.clone(),
@@ -198,6 +269,7 @@ impl Stripe {
     pub(super) fn decode(
         input: &mut Decoder<'_>,
         schema: &ColumnarSchema,
+        version: PaxVersion,
         first_pos: u32,
         offset: &mut u64,
         end: u64,
@@ -266,7 +338,7 @@ impl Stripe {
                         zones[i] = Zone::Bounds(lo, hi);
                     }
                     2 if *kind == ColumnType::Bytes => {
-                        pages[i] = Some(Pages::decode(input, rows, handles[i + 2])?);
+                        pages[i] = Some(Pages::decode(input, rows, handles[i + 2], version)?);
                     }
                     _ => return Err(corrupt("invalid PAX column encoding tag")),
                 }
@@ -330,35 +402,34 @@ impl Table {
         let pax = self.pax.as_ref().unwrap();
         let kind = pax.schema.column_type(column).unwrap();
         let handle = stripe.handles[Stripe::slot(column)];
-        let key = self.cache_key(handle.offset);
         if let Some(Some(pages)) = stripe.pages.get(column) {
-            return pages.read(
-                &self.file,
-                cache.map(|(cache, origin)| (cache, key, origin, &self.cache_tree.reads)),
-                selection,
-                fetched,
-            );
+            return pages.read(self, pax.version, cache, selection, fetched);
         }
-        let bytes = if let Some(CachedBlock::Column(bytes)) =
+        let key = self.cache_key(handle.offset);
+        let dictionary = stripe.dictionaries.get(column).cloned().flatten();
+        if let Some(CachedBlock::Column(bytes)) =
             cache.and_then(|(cache, origin)| cache.get(key, origin))
         {
             fetched(0);
-            bytes
+            return ColumnChunk::decode(kind, stripe.rows, bytes, dictionary);
+        }
+        let bytes = if column != PRIMARY_KEY_COLUMN
+            && kind == ColumnType::Bytes
+            && matches!(pax.version, PaxVersion::V2)
+        {
+            let wire = read_span(&self.file, handle)?;
+            decode_bytes_block(&wire, handle.offset, pax.version)?
         } else {
-            let bytes = Arc::new(read_block(&self.file, handle)?);
-            fetched(handle.size);
-            if let Some((cache, origin)) = cache {
-                self.record_page_read(Some(cache), key, origin, handle.size, false);
-                cache.insert(key, CachedBlock::Column(Arc::clone(&bytes)), handle.size);
-            }
-            bytes
+            read_block(&self.file, handle)?
         };
-        ColumnChunk::decode(
-            kind,
-            stripe.rows,
-            bytes,
-            stripe.dictionaries.get(column).cloned().flatten(),
-        )
+        let bytes = Arc::new(bytes);
+        let chunk = ColumnChunk::decode(kind, stripe.rows, Arc::clone(&bytes), dictionary)?;
+        fetched(handle.size);
+        if let Some((cache, origin)) = cache {
+            self.record_page_read(Some(cache), key, origin, handle.size, false);
+            cache.insert(key, CachedBlock::Column(bytes), handle.size);
+        }
+        Ok(chunk)
     }
 
     fn pax_keys(
@@ -484,6 +555,20 @@ impl Table {
             )?);
         }
         let seqs = state.seqs.as_ref().unwrap();
+        let mut read_value = |column: usize, saved: &mut Option<ColumnChunk>| {
+            let cache = Some((cache, ReadOrigin::Query));
+            if stripe.pages[column].is_some() {
+                return self.read_pax_column(stripe, column, cache, Some(&[row as u32]), |bytes| {
+                    fetched(column, bytes)
+                });
+            }
+            if let Some(chunk) = saved {
+                return Ok(chunk.clone());
+            }
+            let chunk = self.pax_chunk(stripe, column, cache, |bytes| fetched(column, bytes))?;
+            *saved = Some(chunk.clone());
+            Ok(chunk)
+        };
         if let Some(projection) = projection {
             let mut value = Vec::new();
             let seq = seqs.sequence(row);
@@ -496,17 +581,9 @@ impl Table {
                     match column {
                         PRIMARY_KEY_COLUMN => put_bytes(&mut value, key),
                         SEQUENCE_COLUMN => put_bytes(&mut value, &seq.to_le_bytes()),
-                        i => {
-                            let chunk = &mut state.values[i];
-                            if chunk.is_none() {
-                                *chunk = Some(self.pax_chunk(
-                                    stripe,
-                                    i,
-                                    Some((cache, ReadOrigin::Query)),
-                                    |bytes| fetched(i, bytes),
-                                )?);
-                            }
-                            put_bytes(&mut value, chunk.as_ref().unwrap().value(row));
+                        column => {
+                            let chunk = read_value(column, &mut state.values[column])?;
+                            put_bytes(&mut value, chunk.value(row));
                         }
                     }
                 }
@@ -518,27 +595,22 @@ impl Table {
                 filter: None,
             }));
         }
-        if stripe.is_live(row) {
-            for (i, chunk) in state.values.iter_mut().enumerate() {
-                if chunk.is_none() {
-                    *chunk = Some(self.pax_chunk(
-                        stripe,
-                        i,
-                        Some((cache, ReadOrigin::Query)),
-                        |bytes| fetched(i, bytes),
-                    )?);
-                }
-            }
-        }
+        let values = if stripe.is_live(row) {
+            state
+                .values
+                .iter_mut()
+                .enumerate()
+                .map(|(column, saved)| read_value(column, saved))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         self.pax_entry(
             stripe,
             row,
             &state.keys,
             seqs,
-            state
-                .values
-                .iter()
-                .map(|chunk| chunk.as_ref().unwrap().value(row)),
+            values.iter().map(|chunk| chunk.value(row)),
         )
         .map(Some)
     }
@@ -765,3 +837,7 @@ fn lower_bound(rows: usize, mut before: impl FnMut(usize) -> bool) -> usize {
     }
     lo
 }
+
+#[cfg(test)]
+#[path = "pax_tests.rs"]
+mod tests;

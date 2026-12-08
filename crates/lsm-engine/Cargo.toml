@@ -9,6 +9,7 @@ crc32fast = "1.4"
 fst = "0.4"
 roaring = "0.11"
 lru = "0.16"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 parking_lot = "0.12"
 thiserror = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

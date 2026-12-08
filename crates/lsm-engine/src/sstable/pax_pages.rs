@@ -1,20 +1,21 @@
 //! Time-clustered pages inside a wide Bytes chunk. The stripe remains in key
 //! order. Its ordinal map locates each value in the contiguous column slab.
 
-use std::fs::File;
 use std::sync::Arc;
 
-use super::{Handle, checked_payload, read_span, write_block};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-use crate::cache::{BlockCache, BlockKey, CachedBlock, ReadOrigin};
+use super::{
+    Handle, Table,
+    pax::{PaxVersion, decode_bytes_block, write_bytes_block},
+    read_span,
+};
+use crate::cache::{BlockCache, CachedBlock, ReadOrigin};
 use crate::columnar::{ColumnChunk, pack_bytes};
 use crate::error::corrupt;
 use crate::format::Decoder;
 use crate::io::BackgroundWriter;
 use crate::{ColumnType, Result};
 
-const PAGE_BYTES: usize = 32 << 10;
+const PAGE_BYTES: usize = 16 << 10;
 
 #[derive(Clone, Copy)]
 struct Page {
@@ -55,7 +56,7 @@ impl Pages {
             }
             let bytes = pack_bytes(order[start..end].iter().map(|&row| fields[row]))?;
             pages.push(Page {
-                handle: write_block(writer, &bytes)?,
+                handle: write_bytes_block(writer, &bytes)?,
                 rows: end - start,
             });
             start = end;
@@ -83,7 +84,12 @@ impl Pages {
         }
     }
 
-    pub(super) fn decode(input: &mut Decoder<'_>, rows: usize, chunk: Handle) -> Result<Self> {
+    pub(super) fn decode(
+        input: &mut Decoder<'_>,
+        rows: usize,
+        chunk: Handle,
+        version: PaxVersion,
+    ) -> Result<Self> {
         let count = input.u32()? as usize;
         if !(1..=rows).contains(&count) {
             return Err(corrupt("invalid PAX page count"));
@@ -98,7 +104,11 @@ impl Pages {
                 offset,
                 size: input.u64()?,
             };
-            if !(1..=rows).contains(&page_rows) || handle.size < (page_rows as u64 + 2) * 4 {
+            let min_size = match version {
+                PaxVersion::V1 => (page_rows as u64 + 2) * 4,
+                PaxVersion::V2 => 5,
+            };
+            if !(1..=rows - total).contains(&page_rows) || handle.size < min_size {
                 return Err(corrupt("invalid PAX page handle"));
             }
             offset = handle.end()?;
@@ -132,52 +142,72 @@ impl Pages {
 
     pub(super) fn read(
         &self,
-        file: &File,
-        cache: Option<(&BlockCache, BlockKey, ReadOrigin, &AtomicU64)>,
+        table: &Table,
+        version: PaxVersion,
+        cache: Option<(&BlockCache, ReadOrigin)>,
         selection: Option<&[u32]>,
         mut fetched: impl FnMut(u64),
     ) -> Result<ColumnChunk> {
-        let mut chunks = vec![None; self.pages.len()];
-        // A cache entry holds the full contiguous chunk. Uncached scans pin
-        // only the runs of adjacent pages containing selected rows.
-        if let Some((cache, key, origin, reads)) = cache {
-            let span = self.span(0, self.pages.len())?;
-            let bytes = if let Some(CachedBlock::Column(bytes)) = cache.get(key, origin) {
-                fetched(0);
-                bytes
-            } else {
-                let bytes = Arc::new(read_span(file, span)?);
-                fetched(span.size);
-                cache.record_read(Some(key), origin, span.size);
-                if origin == ReadOrigin::Query {
-                    reads.fetch_add(1, Relaxed);
-                }
-                cache.insert(key, CachedBlock::Column(Arc::clone(&bytes)), span.size);
-                bytes
-            };
-            self.decode_run(&mut chunks, 0, self.pages.len(), bytes)?;
-        } else {
-            let mut needed = vec![selection.is_none(); chunks.len()];
-            if let Some(selection) = selection {
-                for &row in selection {
-                    needed[locate(self.positions[row as usize]).0] = true;
-                }
-            }
-            let mut start = 0;
-            while let Some(first) = needed[start..].iter().position(|&needed| needed) {
-                start += first;
-                let end = needed[start..]
-                    .iter()
-                    .position(|&needed| !needed)
-                    .map_or(needed.len(), |last| start + last);
-                let span = self.span(start, end)?;
-                let bytes = Arc::new(read_span(file, span)?);
-                fetched(span.size);
-                self.decode_run(&mut chunks, start, end, bytes)?;
-                start = end;
+        let mut missing = vec![selection.is_none(); self.pages.len()];
+        if let Some(selection) = selection {
+            for &row in selection {
+                missing[locate(self.positions[row as usize]).0] = true;
             }
         }
+        let mut chunks = vec![None; self.pages.len()];
+        if let Some((cache, origin)) = cache {
+            for ((page, missing), chunk) in self.pages.iter().zip(&mut missing).zip(&mut chunks) {
+                if !*missing {
+                    continue;
+                }
+                let key = table.cache_key(page.handle.offset);
+                let Some(CachedBlock::Column(bytes)) = cache.get(key, origin) else {
+                    continue;
+                };
+                *chunk = Some(ColumnChunk::decode(
+                    ColumnType::Bytes,
+                    page.rows,
+                    bytes,
+                    None,
+                )?);
+                *missing = false;
+                fetched(0);
+            }
+        }
+        let mut start = 0;
+        while let Some(first) = missing[start..].iter().position(|&miss| miss) {
+            start += first;
+            let end = missing[start..]
+                .iter()
+                .position(|&miss| !miss)
+                .map_or(missing.len(), |last| start + last);
+            let bytes = read_span(&table.file, self.span(start, end)?)?;
+            let mut wire = bytes.as_slice();
+            for (page, chunk) in self.pages[start..end].iter().zip(&mut chunks[start..end]) {
+                let (block, rest) = wire.split_at(page.handle.size as usize);
+                wire = rest;
+                let decoded = Arc::new(decode_bytes_block(block, page.handle.offset, version)?);
+                *chunk = Some(ColumnChunk::decode(
+                    ColumnType::Bytes,
+                    page.rows,
+                    Arc::clone(&decoded),
+                    None,
+                )?);
+                fetched(page.handle.size);
+                if let Some((cache, origin)) = cache {
+                    let key = table.cache_key(page.handle.offset);
+                    table.record_page_read(Some(cache), key, origin, page.handle.size, false);
+                    cache.insert(key, CachedBlock::Column(decoded), page.handle.size);
+                }
+            }
+            start = end;
+        }
         Ok(ColumnChunk::paged(Arc::clone(&self.positions), chunks))
+    }
+
+    #[cfg(test)]
+    pub(super) fn handle_for_row(&self, row: usize) -> Handle {
+        self.pages[locate(self.positions[row]).0].handle
     }
 
     fn span(&self, start: usize, end: usize) -> Result<Handle> {
@@ -186,29 +216,6 @@ impl Pages {
             offset,
             size: self.pages[end - 1].handle.end()? - offset,
         })
-    }
-
-    fn decode_run(
-        &self,
-        chunks: &mut [Option<ColumnChunk>],
-        start: usize,
-        end: usize,
-        bytes: Arc<Vec<u8>>,
-    ) -> Result<()> {
-        let offset = self.pages[start].handle.offset;
-        for (chunk, page) in chunks[start..end].iter_mut().zip(&self.pages[start..end]) {
-            let start = (page.handle.offset - offset) as usize;
-            let end = start + page.handle.size as usize;
-            checked_payload(&bytes[start..end], page.handle.offset)?;
-            *chunk = Some(ColumnChunk::decode_slice(
-                ColumnType::Bytes,
-                page.rows,
-                Arc::clone(&bytes),
-                start..end - 4,
-                None,
-            )?);
-        }
-        Ok(())
     }
 }
 
