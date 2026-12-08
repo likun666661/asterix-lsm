@@ -386,14 +386,63 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 13. 复现命令
+## 13. Stage 6.12 实证：最终态 `ASTRSC05` 全量多核（`1 / 2 / 4 / 8` 线程）E2E 大决战 — vs. `DuckDB 2.0.1` & `Tantivy 0.27.0`（Fig. 42–43）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](../SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [Stage 6.12 Raw Report](stage6.12-multicore-e2e-raw-report.md) · [Footprint & Ingest CSV](stage6.12-footprint-ingest.csv) · [Intra-Query CSV](stage6.12-intra-query.csv) · [Concurrent QPS CSV](stage6.12-concurrent-qps.csv) · [Mixed HTAP CSV](stage6.12-mixed-htap.csv)
+
+在 6 项 PVLDB 2022 优化全部合龙至 **`ASTRSC05`** 后，我们在 **`crates/lsm-engine/src/schemaless/parallel.rs`** 与 **`snapshot.rs`** 中以**零新增外部依赖**（纯标准库 `std::thread::scope` + `AtomicUsize` 动态 Leaf 工作窃取 + 无锁 `Arc<ComponentStack>` 快照）补齐了多核并行执行与并发 HTAP 能力，并在全量 **Bluesky 1M + 50k 改删（`943,687` 活文档，零抽样）** 上，把最终态 **`ASTRSC05-4K` / `ASTRSC05-15K`** 正面怼上 **`DuckDB 2.0.1`（`JSON` & 无损带索引 `Struct`）** 与 **`Tantivy 0.27.0`（原生动态 `JSON` 字段，`MultiSeg` & `1Seg`）**，跑满四套多核 E2E 基准（**1,008/1,008 单查询 100% 精确等价**、**2,965 万次并发服务请求含 930 万次全量 JSON 点查校验**、**10 秒 `4R+1W` 混合 HTAP 零丢数与 `0 B` 缓存借页泄漏**）。
+
+![Stage 6.12 (Part 1): Footprint, 8T Ingest & 8T Intra-Query Showdown](figures/fig42_stage6_12_multicore_e2e_ingest_and_intra.png)
+
+### 13.1 Suite 0：落盘体积 & `1T / 8T` 全量构建吞吐（`943,687` 活文档）
+
+| 引擎 | 稳态落盘体积 | `1T` 构建耗时（吞吐） | **`8T` 构建耗时（吞吐）** | `open()` 耗时 | 相对 `ASTRSC05-15K` |
+| :--- | ---: | :---: | :---: | ---: | :--- |
+| **`ASTRSC05-15K`**（无模式） | **`176.95 MB`** | `2.63 s` (`359k/s`) | **`1.38 s` (`682,300 docs/s`)** | `4.43 ms` | **体积最小 + 8T 写入最快！** |
+| **`ASTRSC05-4K`**（无模式） | **`181.50 MB`** | `2.64 s` (`358k/s`) | **`1.43 s` (`661,158 docs/s`)** | `14.14 ms` | 体积 #2，写入 #2 |
+| `DuckDB-2.0.1-JSON` | `345.78 MB` | `3.58 s` (`264k/s`) | `2.33 s` (`404,339 docs/s`) | `6.24 ms` | 体积大 `1.95×`，8T 慢 `1.69×` |
+| `Tantivy-0.27.0-JSON-1Seg` | `489.25 MB` | `26.51 s` (`36k/s`) | `18.56 s` (`50,839 docs/s`) | `0.25 ms` | 体积大 `2.76×`，8T 慢 `13.4×` |
+| `DuckDB-2.0.1-Struct`（含原始 JSON + ART PK 索引） | `538.46 MB` | `8.68 s` (`109k/s`) | `7.25 s` (`130,079 docs/s`) | `6.75 ms` | 体积大 `3.04×`，8T 慢 `5.25×` |
+| `Tantivy-0.27.0-JSON-MultiSeg` | `559.68 MB` | `13.76 s` (`69k/s`) | `5.60 s` (`168,571 docs/s`) | `41.90 ms` | 体积大 `3.16×`，8T 慢 `4.05×` |
+
+### 13.2 Suite A：`1 / 2 / 4 / 8` 线程单查询扩展（`8T` 热读中位数 `ms`，1,008/1,008 精确等价）
+
+| 查询 | **`ASTRSC05-15K` (1T → 8T, 加速比)** | `Tantivy-MultiSeg` (8T) | `Tantivy-1Seg` (8T) | `DuckDB-Struct` (8T) | `DuckDB-JSON` (8T) | 8T 胜负点评 |
+| :--- | :---: | ---: | ---: | ---: | ---: | :--- |
+| **`SQ1`** `GROUP BY coll` | **`1.52 -> 0.372 ms` (`4.09×`)** | `0.228 ms` | **`0.026 ms`** | `1.101 ms` | `55.40 ms` | **AMAX 胜 Duck-Struct `2.96×` / Duck-JSON `149×`** |
+| **`SQ2`** `DISTINCT did` | `17.93 -> 11.34 ms` (`1.58×`) | `22.17 ms` | **`0.017 ms`** | `2.567 ms` | `60.92 ms` | **AMAX 胜 Tantivy-MS `1.96×` & Duck-JSON `5.4×`**；Duck-Struct 赢并行去重 |
+| **`SQ3`** `time_us + text<>''` | **`0.93 -> 0.262 ms` (`3.54×`)** | `0.467 ms` | `0.742 ms` | `1.953 ms` | `68.38 ms` | **AMAX 全场 #1！横扫 Tantivy-MS `1.78×`、1Seg `2.83×`、Duck-Struct `7.45×`！** |
+| **`SQ4`** `langs[]='en'` | **`1.84 -> 0.415 ms` (`4.45×`)** | `0.027 ms` | **`0.009 ms`** | `1.816 ms` | `55.53 ms` | **AMAX 胜 Duck-Struct `4.38×`**；Tantivy 靠倒排词频直出 |
+| **`SQ5`** `embed.$type` | **`1.10 -> 0.286 ms` (`3.83×`)** | `0.151 ms` | **`0.023 ms`** | `1.106 ms` | `56.80 ms` | **AMAX 胜 Duck-Struct `3.87×` / Duck-JSON `199×`** |
+| **`SQ6`** `facets[][]` 2D 数组 | **`1.08 -> 0.265 ms` (`4.06×`)** | `0.106 ms` | **`0.073 ms`** | `5.203 ms` | `58.31 ms` | **AMAX 碾压 Duck-Struct `19.6×` / Duck-JSON `220×`！** |
+| **`SQ7`** `Union subject` | **`0.007 ms` (1T) / `0.097 ms` (8T)** | `0.147 ms` | `0.022 ms` | `27.11 ms` | `101.95 ms` | **1T `0.007 ms` 全场 #1（快 Duck-Struct `3,873×`！）**；8T 线程派发开销反向放大 |
+
+![Stage 6.12 (Part 2): 8-Client Concurrent Serving QPS & 10 s Mixed HTAP Stress](figures/fig43_stage6_12_concurrent_serving_and_htap.png)
+
+### 13.3 Suite B（`8` 并发客户端服务 QPS，2,965 万次校验） & Suite C（10 秒 `4R+1W` 混合 HTAP）
+
+| 并发负载（`8` 客户端，5 s 持续） | **`ASTRSC05-15K`** (`8C / 1C`) | **`ASTRSC05-4K`** | `Tantivy-MultiSeg` | `Tantivy-1Seg` | `DuckDB-Struct` | `DuckDB-JSON` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`SQ1`** `GROUP BY` | **`3,544 QPS`** (`5.40×`) | `3,337` (`5.27×`) | `14,319` (`4.15×`) | **`291,137`** (`3.64×`) | `2,433` (`5.86×`) | `17.6` (`4.19×`) |
+| **`SQ3`** `range + text<>''` | **`7,304 QPS` (`5.42×`) — 全场 #1！** | `5,503` (`4.56×`) | `2,723` (`5.13×`) | `6,405` (`4.73×`) | `839` (`4.88×`) | `14.4` (`3.79×`) |
+| **`SQ6`** `2D facets` | **`4,439 QPS`** (`4.77×`) | `4,443` (`4.99×`) | `22,301` (`4.18×`) | **`50,894`** (`2.95×`) | `360` (`4.65×`) | `16.0` (`4.21×`) |
+| **`SQ7`** `Union` | **`810,177 QPS` (`5.20×`) — 全场 #1！** | `205,388` (`5.29×`) | `15,704` (`3.73×`) | `284,716` (`3.54×`) | `36.4` (`3.79×`) | `9.6` (`4.36×`) |
+| **`PointLookup`**（全 JSON 点查） | `869` (`5.12×`) | `3,383` (`5.11×`) | `330,391` (`5.25×`) | **`377,311`** (`4.55×`) | `17,970`（4C `36.6k` → 8C 塌缩 `-50%`！） | `18,355`（8C 塌缩） |
+
+- **Suite C（10 秒 `4` 并发读 + `1` 持续 `1k-doc` 落盘写，重启全量核验无丢数）**：
+  - **`ASTRSC05-15K` / `4K`**：持续落盘写入 **`44,900` / `44,700 mutations/s`**（`449` / `447` 次 WAL-fsync 提交，**`P50 10.3 / 10.6 ms`**，`56` 次共享借页 Flush 后 **`confiscated_after_bytes == 0`**）——比 **`Tantivy-JSON-MultiSeg`（`2,700 mutations/s`，仅 `27` 次提交，`P50 361.3 ms`）写入快 `16.6×`、提交中位延迟低 `35.0×`！**
+  - **诚实暴露下一瓶颈**：由于 10 秒内 AMAX 高速刷出了 **56 个未合并的重叠 L0 Run**（尚未挂后台 L0→L1 自动 Compaction 线程），`LazyBatched` 混合读 QPS 被 56 路归并拉低至 **`36.1 / 33.6 QPS`（`P50 112–116 ms`）**，而仅提交 27 次且开着后台自动 Merge 的 `Tantivy-MultiSeg` 保持 **`703.4 QPS`（`P50 5.70 ms`）**。这与 Stage 5.5→5.6 完全同理——给无模式 `ComponentStack` 加上**后台异步 L0→L1 Compaction 线程**（把活跃 Run 压在 `<= 4` 个）即可同时拿到 `45k/s` 写入与数千 QPS 并发混合读！
+
+---
+
+## 14. 复现命令
 
 ```bash
-# 1. 运行全部 95 个测试与严格 Clippy 检查
+# 1. 运行全部 97 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.11 压测与消融
+# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.12 压测、消融与多核 E2E 大决战
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 rust_work=bench-data/stage6-work
@@ -411,9 +460,11 @@ target/release/lsm-schemaless-bench stage68 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage69 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage610 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage611 "$source_data" "$rust_work"
+target/release/lsm-schemaless-bench stage612 "$source_data" "$rust_work"
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_12_e2e.py --source "$source_data" --work "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6–6.11 十张 300 DPI 高清论文配图 (fig32-fig41)
+# 3. 重新生成 Stage 6–6.12 十二张 300 DPI 高清论文配图 (fig32-fig43)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
@@ -422,4 +473,5 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_8_array_delimiter_figu
 uv run --with matplotlib --with numpy scripts/plot_stage6_9_lazy_skip_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_10_megapage_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_11_pki_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_12_e2e_figures.py
 ```
