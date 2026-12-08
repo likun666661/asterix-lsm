@@ -299,14 +299,58 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 11. 复现命令
+## 11. Stage 6.10 实证：`ASTRSC05` 物理页级 Megapage 打包 + 共享 `BlockCache` 借页写列（对应原文 §4.2–4.3，Fig. 40）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](../SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [Stage 6.10 Raw Report](stage6.10-megapage-confiscation-raw-report.md) · [Tolerance Sweep CSV](stage6.10-megapage-tolerance.csv) · [Multi-Col IOPS CSV](stage6.10-multicol-iops.csv) · [Page Confiscation CSV](stage6.10-page-confiscation.csv)
+
+针对原文 §4.2–4.3 的两大底层物理页与内存池优化，我们在**零新增外部依赖**且保持 **`ASTRSC01`–`ASTRSC05` 五代完整向下兼容**的前提下，实现了：
+1. **`ASTRSC05` 物理页对齐 Megapage 打包（`empty_page_tolerance`）**：在 `PageZero` 头部持久化 `megapage_page_size` 与 `empty_page_tolerance_bps`；Leaf 落盘时按列页长度**从大到小排序**（大列优先独占连续物理页、小稀疏列紧凑拼接共享物理页，单页尾部剩余空间若 `<= page_size * tol` 则零填充跳至下一页边界以消除跨页撕裂），并配套**区间合并多列 `pread`**（`prefetch_columns` / `assemble_document` / `assemble_all` 自动将落入相同或邻近物理页的多个列合并为一次 `pread`）；
+2. **共享 `BlockCache` 借页写列（Page Confiscation）**：Flush / Compaction 写每个 Leaf 时通过 RAII `ConfiscationLease` 向只读 `BlockCache` 动态借用暂存页缓冲（驱逐冷只读页而不是静态预留 50% 写内存池），Leaf 刷盘或发生 I/O 异常/unwind 时 **100% 立即归还**（`confiscated_after_bytes == 0`）。
+
+![Stage 6.10: ASTRSC05 Physical Megapage Packing & Shared BlockCache Page Confiscation](figures/fig40_stage6_10_megapage_confiscation.png)
+
+### 11.1 Exp A & Exp B：`empty_page_tolerance` 帕累托曲线与多列 `pread` 坍塌（Bluesky 1M，`943,687` 活文档全量 `semantic_eq`）
+
+| 布局配置（`4,096` 行/Leaf） | 文件体积 | 填充字节（占比） | 列页总数 | 跨页额外分裂 | 相对未打包分裂降幅 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `unpacked` / `tol=0.00` (`16 KiB`) | `183.97 MB` | `0.00 MB` (`0.00%`) | `45,776` | `2,493` | `0.0%`（基线） |
+| `packed` (`16 KiB`, `tol=0.10`) | `184.55 MB` | `+0.58 MB` (`0.31%`) | `44,820` | `1,537` | **`-38.3%`** |
+| **`packed` (`16 KiB`, `tol=0.25`, 默认)** | **`186.03 MB`** | **`+2.06 MB` (`1.11%`)** | **`44,378`** | **`1,095`** | **`-56.1%`（15K 下 `+0.63%` 换 `-63.9%`！）** |
+| `packed` (`16 KiB`, `tol=0.50`) | `190.70 MB` | `+6.73 MB` (`3.53%`) | `43,838` | `555` | `-77.7%` |
+| `packed` (`16 KiB`, `tol=1.00`) | `206.64 MB` | `+22.67 MB` (`10.97%`) | `43,283` | **`0`** | **`-100.0%`**（零跨页） |
+
+| 稀疏多列/组装负载（`4K` Leaf，`16 KiB, tol=0.25`） | `Unpacked` `pread` | **`Packed` `pread`** | `pread` 缩减倍数 | `Unpacked -> Packed` 读字节 | 本地热 OS Cache 耗时 |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **`5-col` 稀疏投影** | `1,210` | **`705`** | **`1.72×`** (`-41.7%`) | `14.03 -> 14.95 MB` | `53.3 -> 54.8 ms` |
+| **`10-col` 稀疏投影** | `2,420` | **`614`** | **`3.94×`** (`-74.6%`) | `16.29 -> 21.75 MB` | `78.1 -> 80.0 ms` |
+| **`15-col` 稀疏投影** | `3,630` | **`554`** | **`6.55×`** (`-84.7%`) | `17.63 -> 25.38 MB` (`+44%`) | `103.9 -> 104.0 ms` |
+| **`1,000` 次单文档组装点查** | `148,969` | **`2,000`** | **`74.5×`** (`-98.7%`) | `749.1 -> 757.2 MB` (`+1.1%`) | `2,038 -> 2,074 ms` |
+| **`Full Assembly` (`943,687` 篇全组装)** | `35,793` | **`242`**（每 Leaf `1` 次！） | **`147.9×`** (`-99.3%`) | `163.5 -> 165.5 MB` (`+1.2%`) | `1,533.6 -> 1,593.9 ms` |
+
+- **诚实系统工程权衡**：
+  - 在本机 macOS 热 OS 页缓存 + 本地 NVMe 环境下，因单次 `pread` 延迟仅微秒级、而跨列合并读取会多读少量间隙字节（如 `15-col` `+44%`），端到端耗时基本持平（`+0%` 到 `+4%`；`SQ1–SQ7` 全部 546 组与 DuckDB STRUCT 100% 精确一致，15K 下 `Packed` 轻微更优，4K 下冷 `SQ2` 因页布局微增 `+13.0%`）；
+  - **但在 `O_DIRECT` 高队列 NVMe 或云对象存储（S3/GCS 单次 Range GET `5–20 ms` RTT）场景下**，把全量组装从 `35,793` 次请求压成 `242` 次（**`147.9×`**）、把 1,000 次点查从 `148,969` 次压成 `2,000` 次（**`74.5×`**），是决定性的架构红利！
+
+### 11.2 Exp C：共享 `BlockCache` 借页写列（Page Confiscation） vs 静态 50/50 独立写缓冲
+
+| 总内存预算 | 写操作（峰值借页 `0.86–0.89 MiB`） | `Dedicated 50/50` 稳态读命中率（Miss） | **`Shared Confiscation` 稳态读命中率（Miss）** | 写期驱逐页数 | 写后借页残留 | 写耗时（Ded → Shr） |
+| :--- | :--- | :---: | :---: | ---: | ---: | :---: |
+| **`4 MiB`** | `Flush` / `Compact` | `17.9%` (`276`) / `12.5%` (`294`) | **`20.5%` (`267`) / `26.8%` (`246`)** | `8` / `10` | **`0 B`** | `1.52 -> 1.58 s` / `1.76 -> 1.80 s` |
+| **`8 MiB`** | **`Flush` / `Compact`** | `20.5%` (`267`) / `26.8%` (`246`) | **`85.7%` (`48`, `4.18×`!) / `69.6%` (`102`, `2.60×`!)** | **`1` / `1`** | **`0 B`** | `1.56 -> 1.62 s` / **`2.08 -> 1.82 s`** |
+| **`16 MiB`** | **`Flush` / `Compact`** | `85.7%` (`48`) / `69.6%` (`102`) | **`100.0%` (`0` Miss!) / `100.0%` (`0` Miss!)** | **`0` / `0`** | **`0 B`** | **`1.56 -> 1.50 s` / `2.10 -> 1.79 s`** |
+
+- **核心结论**：在同等 `8 MiB` 总预算下，取消静态 50/50 写缓冲池、让 Flush/Compaction 按需向只读 `BlockCache` 借用 `< 0.9 MiB` 暂存页，直接把热读命中率从 **`20.5%` 暴力拉升到 `85.7%`（`4.18×`，仅驱逐 `1` 个读页）**；在 `16 MiB` 下直接达到 **`100.0%` 零 Miss、零驱逐**，且所有 6 组实验写后 **`confiscated_after_bytes == 0`**（100% 无泄漏归还），Compaction 甚至因读侧命中反提速 **`-12.5%` 至 `-14.6%`**！
+
+---
+
+## 12. 复现命令
 
 ```bash
-# 1. 运行全部 84 个测试与严格 Clippy 检查
+# 1. 运行全部 89 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.9 压测与消融
+# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.10 压测与消融
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 rust_work=bench-data/stage6-work
@@ -322,13 +366,15 @@ target/release/lsm-schemaless-bench poison "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage67 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage68 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage69 "$source_data" "$rust_work"
+target/release/lsm-schemaless-bench stage610 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6–6.9 八张 300 DPI 高清论文配图 (fig32-fig39)
+# 3. 重新生成 Stage 6–6.10 九张 300 DPI 高清论文配图 (fig32-fig40)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_7_page_zero_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_8_array_delimiter_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_9_lazy_skip_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_10_megapage_figures.py
 ```
