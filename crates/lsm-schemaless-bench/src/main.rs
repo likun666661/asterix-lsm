@@ -2,6 +2,7 @@ mod poison;
 mod query;
 mod raw_path;
 mod stage610;
+mod stage611;
 mod stage67;
 mod stage68;
 mod stage69;
@@ -33,7 +34,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [phase, source, work] = args.as_slice() else {
         return Err(
-            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68|stage69|stage610} SOURCE WORK"
+            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68|stage69|stage610|stage611} SOURCE WORK"
                 .into(),
         );
     };
@@ -52,6 +53,7 @@ fn main() -> Result<()> {
         Some("stage68") => stage68::run(source, work),
         Some("stage69") => stage69::run(source, work),
         Some("stage610") => stage610::run(source, work),
+        Some("stage611") => stage611::run(source, work),
         _ => Err("unknown Stage 6 benchmark phase".into()),
     }
 }

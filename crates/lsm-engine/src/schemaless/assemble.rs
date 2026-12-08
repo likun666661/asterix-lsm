@@ -46,23 +46,8 @@ impl Leaf {
         }
         let mut output = vec![None; rows.len()];
         let cols = (0..self.zero.columns.len()).collect();
-        for (col, column) in self.load_columns(cols, origin)? {
-            if let Some(descriptor) = self.zero.schema.columns().get(col) {
-                for (value, &row) in output.iter_mut().zip(rows) {
-                    for (coords, cell) in column.row(row) {
-                        place(value, &descriptor.path, coords, cell.to_json()?)?;
-                    }
-                }
-            } else {
-                for (value, &row) in output.iter_mut().zip(rows) {
-                    for (_, cell) in column.row(row) {
-                        for_each_patch(cell.overflow()?, |path, coords, patch| {
-                            place(value, path, coords, patch.value()?)
-                        })?;
-                    }
-                }
-            }
-        }
+        let columns = self.load_columns(cols, origin)?;
+        self.assemble_columns(&columns, rows, &mut output)?;
         self.visit_shared(&[], origin, |path, kind, column| {
             for (value, &row) in output.iter_mut().zip(rows) {
                 for (coords, cell) in column.row(row) {
@@ -86,6 +71,32 @@ impl Leaf {
             return Err(corrupt("AMAX document/live mask mismatch"));
         }
         Ok(output)
+    }
+
+    pub(crate) fn assemble_columns(
+        &self,
+        columns: &[(usize, Arc<TypedColumn>)],
+        rows: &[usize],
+        output: &mut [Option<JsonValue>],
+    ) -> Result<()> {
+        for (col, column) in columns {
+            if let Some(descriptor) = self.zero.schema.columns().get(*col) {
+                for (value, &row) in output.iter_mut().zip(rows) {
+                    for (coords, cell) in column.row(row) {
+                        place(value, &descriptor.path, coords, cell.to_json()?)?;
+                    }
+                }
+            } else {
+                for (value, &row) in output.iter_mut().zip(rows) {
+                    for (_, cell) in column.row(row) {
+                        for_each_patch(cell.overflow()?, |path, coords, patch| {
+                            place(value, path, coords, patch.value()?)
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn project(&self, path: &[PathStep]) -> Result<Projection> {

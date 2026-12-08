@@ -1,11 +1,131 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use super::shared::bucket_for;
 use super::typed::{CellRef, TypedValues};
-use super::{ExactStringSet, Leaf, PathStep, VariantTag};
-use crate::{Error, Result};
+use super::{ExactStringSet, JsonValue, Leaf, PathStep, VariantTag};
+use crate::{Error, ReadOrigin, Result};
 
 impl Leaf {
+    /// Count live rows with any non-null value at each path. Empty arrays and
+    /// objects count at their own paths. An Each step matches array elements.
+    pub fn count_non_null_selected(
+        &self,
+        paths: &[&[PathStep]],
+        selected: Option<&[u16]>,
+    ) -> Result<Vec<usize>> {
+        let selected = self.checked_selection(selected)?;
+        let mut rows = self
+            .live_ordinals(selected.as_deref())
+            .filter(|&row| self.is_live(row))
+            .peekable();
+        let mut counts = vec![0; paths.len()];
+        if paths.is_empty() || rows.peek().is_none() {
+            return Ok(counts);
+        }
+        let typed: Vec<Vec<_>> = paths
+            .iter()
+            .map(|path| {
+                self.zero
+                    .schema
+                    .variants(path)
+                    .filter_map(|(kind, id)| (kind != VariantTag::Null).then_some(id))
+                    .collect()
+            })
+            .collect();
+        let legacy = self.zero.legacy_overflow().filter(|_| {
+            paths
+                .iter()
+                .any(|path| self.zero.overflow_index.may_affect(path, false))
+        });
+        let ids = if legacy.is_some() {
+            // ASTRSC01 patches can replace an ancestor with an entire JSON
+            // subtree. Keep the typed context for reconstructing those rows.
+            (0..self.zero.columns.len()).collect()
+        } else {
+            typed.iter().flatten().copied().collect()
+        };
+        // Use the same coalesced prefetch as prefetch_columns, retaining the
+        // decoded pages even when there is no cache or its budget is smaller.
+        let columns = self.load_columns(ids, ReadOrigin::Query)?;
+        let get = |id| {
+            columns
+                .binary_search_by_key(&id, |&(id, _)| id)
+                .ok()
+                .map(|index| &columns[index].1)
+        };
+        let legacy = legacy.and_then(get);
+        let mut shared = HashMap::new();
+        let mut projected = Vec::with_capacity(paths.len());
+        for (&path, ids) in paths.iter().zip(typed) {
+            let mut variants: Vec<_> = ids.into_iter().filter_map(get).cloned().collect();
+            if self.zero.shared_bucket_count() != 0 && self.zero.overflow_may_affect_value(path) {
+                let bucket = match shared.entry(bucket_for(path)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let bucket = self.read_bucket(*entry.key(), ReadOrigin::Query)?;
+                        entry.insert(bucket)
+                    }
+                };
+                if let Some(bucket) = bucket {
+                    for kind in VariantTag::ALL
+                        .into_iter()
+                        .filter(|&kind| kind != VariantTag::Null)
+                    {
+                        if self.zero.typed_variant(path, kind).is_none()
+                            && let Some(column) = bucket.lookup(path, kind)?
+                        {
+                            variants.push(Arc::new(column));
+                        }
+                    }
+                }
+            }
+            projected.push(variants);
+        }
+        for row in rows {
+            if legacy.is_some_and(|column| !column.range(row).is_empty()) {
+                let mut doc = [None];
+                self.assemble_columns(&columns, &[row], &mut doc)?;
+                if let Some(doc) = &doc[0] {
+                    for (count, path) in counts.iter_mut().zip(paths) {
+                        *count += usize::from(non_null_at(doc, path));
+                    }
+                }
+            } else {
+                for (count, variants) in counts.iter_mut().zip(&projected) {
+                    *count +=
+                        usize::from(variants.iter().any(|column| !column.range(row).is_empty()));
+                }
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Read a scalar integer from one live row. A missing field, other JSON
+    /// variant, or deleted row returns None.
+    pub fn read_int64_row(&self, path: &[PathStep], ordinal: usize) -> Result<Option<i64>> {
+        if path.contains(&PathStep::Each) {
+            return Err(Error::InvalidConfig(
+                "AMAX integer row read requires a scalar path",
+            ));
+        }
+        if ordinal >= self.zero.row_count {
+            return Err(Error::InvalidConfig("AMAX row ordinal outside leaf"));
+        }
+        if !self.is_live(ordinal) {
+            return Ok(None);
+        }
+        let columns = self.variant_columns(path, VariantTag::Int64)?;
+        let mut value = None;
+        columns.visit_row(ordinal, |_, cell| {
+            if let CellRef::Int64(integer) = cell {
+                value = Some(integer);
+            }
+        })?;
+        Ok(value)
+    }
+
     /// Return sorted live row ordinals with at least one integer in the
     /// inclusive range. An absent bound leaves that side of the range open.
     pub fn filter_int64(
@@ -374,5 +494,17 @@ impl Leaf {
                     .map(usize::from),
             )
             .filter(|&row| self.zero.all_live() || self.zero.is_live(row))
+    }
+}
+
+fn non_null_at(value: &JsonValue, path: &[PathStep]) -> bool {
+    match path.split_first() {
+        None => !matches!(value, JsonValue::Null),
+        Some((PathStep::Field(name), tail)) => value
+            .field(name)
+            .is_some_and(|value| non_null_at(value, tail)),
+        Some((PathStep::Each, tail)) => {
+            matches!(value, JsonValue::Array(items) if items.iter().any(|value| non_null_at(value, tail)))
+        }
     }
 }

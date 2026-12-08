@@ -2266,3 +2266,527 @@ fn shared_cache_confiscation_bounds_concurrent_reads_and_releases_failed_leaves(
     assert_eq!(cache.confiscated_bytes(), 0);
     assert!(cache.used_bytes() <= CAPACITY);
 }
+
+#[test]
+fn sorted_key_batch_matches_point_lookups_at_restart_boundaries() {
+    use super::key_seq::KeySeqBlock;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.amax");
+    let docs: Vec<_> = (0..1003)
+        .map(|i| Document {
+            key: format!("prefix/{:04}", 2 * i).into_bytes(),
+            seq: [u64::MAX, 0, 1 << 63, 192, 191][i % 5],
+            value: Some(JsonValue::Null),
+        })
+        .collect();
+    write(&path, &docs, 8);
+    let table = Table::open(path, None).unwrap();
+    let leaf = &table.leaves()[0];
+    let rows = leaf.rows().unwrap();
+    let block = KeySeqBlock::decode(KeySeqBlock::encode(&rows).unwrap(), &leaf.zero).unwrap();
+    let all: Vec<_> = (0..2008)
+        .map(|i| format!("prefix/{i:04}").into_bytes())
+        .collect();
+    let key = |i: usize| all[i].as_slice();
+
+    let mut dense = vec![b"".as_slice(), b"before"];
+    for k in &all {
+        dense.extend([k.as_slice(), k.as_slice(), k.as_slice()]);
+    }
+    dense.push(b"z");
+    let batches = [
+        vec![],
+        vec![b"".as_slice(), b"0", b"z"],
+        vec![
+            key(30),
+            key(31),
+            key(32),
+            key(32),
+            key(33),
+            key(62),
+            key(64),
+        ],
+        vec![
+            key(31),
+            key(95),
+            key(96),
+            key(513),
+            key(1664),
+            key(1984),
+            key(2004),
+            key(2005),
+        ],
+        vec![key(2004), key(2004), key(2005), key(2007)],
+        dense,
+    ];
+    for keys in batches {
+        let point: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(input, key)| {
+                block
+                    .lookup(key, rows.len())
+                    .unwrap()
+                    .map(|(row, seq)| (input, row, seq))
+            })
+            .collect();
+        assert_eq!(block.lookup_sorted_batch(&keys, rows.len()).unwrap(), point);
+        let point: Vec<_> = point
+            .into_iter()
+            .map(|(i, ordinal, seq)| {
+                (
+                    i,
+                    LookupHit {
+                        ordinal,
+                        seq,
+                        live: true,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(leaf.lookup_sorted_keys(&keys).unwrap(), point);
+    }
+}
+
+fn assembled_non_null(value: &JsonValue, path: &[PathStep]) -> bool {
+    match path.split_first() {
+        None => value != &JsonValue::Null,
+        Some((PathStep::Field(name), tail)) => value
+            .field(name)
+            .is_some_and(|child| assembled_non_null(child, tail)),
+        Some((PathStep::Each, tail)) => match value {
+            JsonValue::Array(items) => items.iter().any(|child| assembled_non_null(child, tail)),
+            _ => false,
+        },
+    }
+}
+
+fn assert_non_null_oracle(leaf: &Leaf, paths: &[&[PathStep]], bitmap_deletes: &[usize]) {
+    let ordinals: Vec<_> = (0..leaf.zero.row_count).collect();
+    let docs = leaf.assemble(&ordinals).unwrap();
+    let selected = [0, 0, (leaf.zero.row_count - 1) as u16, 0];
+    for rows in [None, Some(&selected[..]), Some(&[][..])] {
+        let expected: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                docs.iter()
+                    .enumerate()
+                    .filter(|(row, doc)| {
+                        rows.is_none_or(|rows| rows.contains(&(*row as u16)))
+                            && !bitmap_deletes.contains(row)
+                            && doc
+                                .as_ref()
+                                .is_some_and(|value| assembled_non_null(value, path))
+                    })
+                    .count()
+            })
+            .collect();
+        assert_eq!(leaf.count_non_null_selected(paths, rows).unwrap(), expected);
+    }
+}
+
+#[test]
+fn non_null_counts_match_assembly_for_union_arrays_spills_and_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = [
+        document(
+            0,
+            1,
+            Some(
+                r#"{"flat":"","u":{},"arr":[null,{"n":0}],"grid":[[null,true],[],[{"n":null}]],"spill":{"value":2},"dup":null,"dup":1}"#,
+            ),
+        ),
+        document(
+            1,
+            2,
+            Some(
+                r#"{"flat":null,"u":[],"arr":[],"grid":[[null],[]],"spill":{"value":null},"dup":[]}"#,
+            ),
+        ),
+        document(
+            2,
+            3,
+            Some(
+                r#"{"flat":false,"u":"text","arr":[false,null],"grid":[[{"n":0}]],"spill":{"value":3}}"#,
+            ),
+        ),
+        document(
+            3,
+            4,
+            Some(
+                r#"{"u":null,"arr":[null],"grid":[[null]],"spill":{"value":123456789012345678901.1234}}"#,
+            ),
+        ),
+        document(
+            4,
+            5,
+            Some(r#"{"flat":0,"u":4.5,"arr":[{}],"grid":[null,[[]]],"spill":{"value":-12}}"#),
+        ),
+        document(5, 6, None),
+        document(6, 7, Some("null")),
+    ];
+    let paths: &[&[PathStep]] = &[
+        &[],
+        &[field("flat")],
+        &[field("u")],
+        &[field("arr")],
+        &[field("arr"), PathStep::Each],
+        &[field("arr"), PathStep::Each, field("n")],
+        &[field("grid"), PathStep::Each],
+        &[field("grid"), PathStep::Each, PathStep::Each],
+        &[field("grid"), PathStep::Each, PathStep::Each, field("n")],
+        &[field("spill"), field("value")],
+        &[field("dup")],
+        &[field("unknown")],
+        &[field("u")],
+    ];
+    for limit in [0, 6, 64] {
+        let path = dir.path().join(limit.to_string());
+        write(&path, &docs, limit);
+        let table = Table::open(path, None).unwrap();
+        let leaf = &table.leaves()[0];
+        assert_eq!(
+            leaf.zero
+                .typed_variant(paths[9], VariantTag::Int64)
+                .is_some(),
+            limit == 64
+        );
+        table.reset_pread_count();
+        assert_eq!(
+            leaf.count_non_null_selected(paths, Some(&[])).unwrap(),
+            vec![0; paths.len()]
+        );
+        assert_eq!(table.pread_count(), 0);
+        assert!(leaf.count_non_null_selected(paths, Some(&[7])).is_err());
+        assert_non_null_oracle(leaf, paths, &[]);
+        table.bitmap().mark_deleted(0).unwrap();
+        table.bitmap().mark_deleted(4).unwrap();
+        assert_non_null_oracle(leaf, paths, &[0, 4]);
+        assert_eq!(leaf.read_int64_row(paths[9], 2).unwrap(), Some(3));
+        assert_eq!(leaf.read_int64_row(paths[9], 4).unwrap(), None);
+        assert_eq!(leaf.read_int64_row(paths[9], 5).unwrap(), None);
+        assert_eq!(leaf.read_int64_row(paths[9], 3).unwrap(), None);
+        assert!(leaf.read_int64_row(paths[9], 7).is_err());
+        assert!(leaf.read_int64_row(paths[4], 2).is_err());
+    }
+}
+
+#[test]
+fn non_null_counts_and_sorted_keys_work_on_legacy_fixtures() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("v1", include_bytes!("fixtures/astrsc01.amax").as_slice()),
+        ("v2", include_bytes!("fixtures/astrsc02.amax").as_slice()),
+        ("v3", include_bytes!("fixtures/astrsc03.amax").as_slice()),
+        ("v4", include_bytes!("fixtures/astrsc04.amax").as_slice()),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let table = Table::open(path, None).unwrap();
+        let leaf = &table.leaves()[0];
+        let paths: &[&[PathStep]] = &[
+            &[],
+            &[field("kept")],
+            &[field("spill")],
+            &[field("spill"), field("x")],
+            &[field("spill"), field("list"), PathStep::Each],
+            &[field("absent")],
+            &[field("a"), PathStep::Each],
+            &[field("b"), PathStep::Each, PathStep::Each],
+        ];
+        assert_non_null_oracle(leaf, paths, &[]);
+        let rows = leaf.rows().unwrap();
+        let keys: Vec<_> = [b"".as_slice()]
+            .into_iter()
+            .chain(rows.iter().flat_map(|row| [row.key.as_slice(); 2]))
+            .chain([b"z".as_slice()])
+            .collect();
+        let expected = |deleted| {
+            keys.iter()
+                .enumerate()
+                .filter_map(|(i, key)| {
+                    leaf.lookup_key(key)
+                        .unwrap()
+                        .filter(|hit| hit.live && Some(hit.ordinal) != deleted)
+                        .map(|hit| (i, hit))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(leaf.lookup_sorted_keys(&keys).unwrap(), expected(None));
+        table.bitmap().mark_deleted(0).unwrap();
+        assert_eq!(leaf.lookup_sorted_keys(&keys).unwrap(), expected(Some(0)));
+        assert_non_null_oracle(leaf, paths, &[0]);
+    }
+}
+
+#[test]
+fn non_null_projection_coalesces_once_without_a_cache_and_reads_only_selected_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("packed.amax");
+    let docs: Vec<_> = (0..260)
+        .map(|n| {
+            document(
+                n,
+                1,
+                Some(r#"{"a":1,"b":true,"c":"","irrelevant":[0,1,2]}"#),
+            )
+        })
+        .collect();
+    write(&path, &docs, 32);
+    let table = Table::open(path, None).unwrap();
+    let leaf = &table.leaves()[0];
+    table.reset_pread_count();
+    let a = [field("a")];
+    let b = [field("b")];
+    let c = [field("c")];
+    assert_eq!(
+        leaf.count_non_null_selected(&[&a, &b, &c, &a], Some(&[12, 9, 12]))
+            .unwrap(),
+        [2, 2, 2, 2]
+    );
+    assert_eq!(table.pread_count(), 1);
+    assert!(leaf.zero.columns.iter().enumerate().all(|(id, _)| {
+        let descriptor = &leaf.zero.schema.columns()[id];
+        (leaf.column_bytes_read(id) > 0)
+            == [&a[..], &b[..], &c[..]].contains(&descriptor.path.as_slice())
+    }));
+    table.reset_pread_count();
+    leaf.reset_read_stats();
+    assert_eq!(leaf.read_int64_row(&a, 100).unwrap(), Some(1));
+    assert_eq!(table.pread_count(), 1);
+    assert_eq!(
+        (0..leaf.zero.columns.len())
+            .filter(|&id| leaf.column_bytes_read(id) > 0)
+            .collect::<Vec<_>>(),
+        [leaf.zero.typed_variant(&a, VariantTag::Int64).unwrap()]
+    );
+}
+
+#[test]
+fn secondary_query_strategies_agree_and_sorted_lookup_skips_untouched_leaves() {
+    use super::index::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("primary.amax");
+    let docs = [
+        document(0, 1, Some(r#"{"t":3,"x":false,"y":[]}"#)),
+        document(2, 2, Some(r#"{"t":0,"x":[],"y":[""]}"#)),
+        document(4, 3, Some(r#"{"t":80,"x":null}"#)),
+        document(6, 4, Some(r#"{"t":90,"y":[false]}"#)),
+        document(8, 5, Some(r#"{"t":-1,"x":{"r":1},"y":[null]}"#)),
+        document(10, 6, Some(r#"{"t":2,"x":"bitmap"}"#)),
+        document(12, 7, None),
+        document(14, 8, Some(r#"{"t":3,"y":[]}"#)),
+    ];
+    let mut writer = TableWriter::create_with_options(
+        &path,
+        TableOptions {
+            max_leaf_rows: 2,
+            max_dynamic_paths: 4,
+            ..TableOptions::default()
+        },
+    )
+    .unwrap();
+    writer.append(&docs).unwrap();
+    writer.finish().unwrap();
+    let table = Table::open(path, Some(Arc::new(BlockCache::new(1 << 20, 1)))).unwrap();
+    table.bitmap().mark_deleted(5).unwrap();
+    let time = [field("t")];
+    let index = Int64SecondaryIndex::open(dir.path().join("secondary")).unwrap();
+    for (doc, time) in docs.iter().zip([3, 0, 80, 90, -1, 2, 3, 3]) {
+        index.insert(time, &doc.key).unwrap();
+    }
+    index.compact().unwrap();
+    let ordered = index.range_scan_pks(-1, 3).unwrap();
+    let expected: Vec<_> = [4, 1, 5, 0, 6, 7].map(|i| docs[i].key.clone()).into();
+    assert_eq!(ordered, expected);
+
+    let gap = 3u32.to_be_bytes();
+    let probes = [
+        docs[0].key.as_slice(),
+        docs[0].key.as_slice(),
+        &gap,
+        &docs[4].key,
+        &docs[5].key,
+    ];
+    let hits = table.lookup_sorted_keys(&probes).unwrap();
+    assert_eq!(
+        hits.iter()
+            .map(|(i, hits)| (*i, hits.len()))
+            .collect::<Vec<_>>(),
+        [(0, 2), (2, 1)]
+    );
+    assert_eq!(table.leaves()[1].key_seq_bytes_read(), 0);
+
+    let x = [field("x")];
+    let y = [field("y")];
+    let each = [field("y"), PathStep::Each];
+    let selected: &[&[PathStep]] = &[&x, &y, &each];
+    for projection in [
+        IndexProjection::NonNull(selected),
+        IndexProjection::FullDocument,
+    ] {
+        let scan = query_full_scan(&table, &time, -1, 3, projection).unwrap();
+        table.clear_cache();
+        let naive = query_naive_unsorted(&table, &index, projection, -1, 3).unwrap();
+        if matches!(projection, IndexProjection::FullDocument) {
+            assert_eq!(
+                naive
+                    .documents
+                    .iter()
+                    .map(|(row, _)| *row)
+                    .collect::<Vec<_>>(),
+                [4, 1, 0, 7]
+            );
+        }
+        for leaf in table.leaves() {
+            leaf.reset_read_stats();
+        }
+        table.clear_cache();
+        let sorted = query_sorted_batched(&table, &index, projection, -1, 3).unwrap();
+        assert_eq!(sorted.matched_rows, 4);
+        assert_eq!(sorted.matched_rows, scan.matched_rows);
+        assert_eq!(sorted.matched_rows, naive.matched_rows);
+        assert_eq!(sorted.counts, scan.counts);
+        assert_eq!(sorted.counts, naive.counts);
+        let mut naive_docs = naive.documents;
+        naive_docs.sort_unstable_by_key(|(row, _)| *row);
+        assert_eq!(sorted.documents, scan.documents);
+        assert_eq!(sorted.documents, naive_docs);
+        assert_eq!(sorted.touched_leaves, 3);
+        if matches!(projection, IndexProjection::NonNull(_)) {
+            assert_eq!(sorted.counts, [3, 4, 1]);
+        }
+        for (i, leaf) in table.leaves().iter().enumerate() {
+            if i == 1 {
+                assert_eq!(leaf.key_seq_bytes_read(), 0);
+                assert!((0..leaf.zero.columns.len()).all(|id| leaf.column_bytes_read(id) == 0));
+                assert!(
+                    (0..leaf.zero.shared_bucket_count())
+                        .all(|id| leaf.shared_bucket_bytes_read(id) == 0)
+                );
+            } else {
+                assert_eq!(
+                    leaf.key_seq_bytes_read(),
+                    leaf.zero.key_seq_block_bytes() as u64
+                );
+            }
+        }
+    }
+    assert_eq!(
+        query_sorted_batched(&table, &index, IndexProjection::NonNull(selected), 40, 50)
+            .unwrap()
+            .amax_preads,
+        0
+    );
+}
+
+#[test]
+fn pki_upserts_match_antimatter_and_persist_exact_secondary_postings() {
+    use super::index::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.amax");
+    let docs = [
+        document(0, 1, Some(r#"{"t":-9223372036854775808,"other":"wide"}"#)),
+        document(2, 2, None),
+        document(4, 3, Some(r#"{"t":-4}"#)),
+        document(6, 4, Some(r#"{"t":9223372036854775807}"#)),
+        document(8, 5, Some(r#"{"t":"not indexed"}"#)),
+    ];
+    write(&path, &docs, 32);
+    let table = Table::open(path, None).unwrap();
+    table.bitmap().mark_deleted(2).unwrap();
+    let time = [field("t")];
+    let pk = |i: usize| docs[i].key.as_slice();
+    let fresh = 1u32.to_be_bytes();
+    let upserts = [
+        (pk(0), 7),
+        (&fresh, 0),
+        (pk(1), -1),
+        (pk(0), 9),
+        (pk(2), -2),
+        (pk(3), 9),
+        (pk(4), 3),
+        (&fresh, 2),
+    ];
+    for with_pki in [false, true] {
+        let index_path = dir.path().join(format!("secondary-{with_pki}"));
+        let pki_path = dir.path().join(format!("pki-{with_pki}"));
+        let index = Int64SecondaryIndex::open(&index_path).unwrap();
+        index
+            .insert_batch(&[(i64::MIN, pk(0)), (i64::MAX, pk(3)), (i64::MAX, b"")])
+            .unwrap();
+        assert_eq!(index.range_scan_pks(i64::MIN, i64::MIN).unwrap(), [pk(0)]);
+        assert_eq!(
+            index.range_scan_pks(i64::MAX, i64::MAX).unwrap(),
+            [b"".as_slice(), pk(3)]
+        );
+        assert!(index.range_scan_pks(1, -1).unwrap().is_empty());
+        index.delete(i64::MAX, b"").unwrap();
+        index.flush().unwrap();
+        let pki = PrimaryKeyIndex::open(&pki_path).unwrap();
+        pki.put_batch(&[pk(0), pk(1), pk(2), pk(3), pk(4)]).unwrap();
+        pki.put(b"discard").unwrap();
+        pki.delete(b"discard").unwrap();
+        assert!(!pki.contains(b"discard").unwrap());
+        pki.flush().unwrap();
+        for retry in [false, true] {
+            let result =
+                maintain_int64_upserts(&table, &index, with_pki.then_some(&pki), &time, &upserts)
+                    .unwrap();
+            assert_eq!(
+                result.anti_matter,
+                [
+                    (i64::MIN, pk(0).to_vec()),
+                    (7, pk(0).to_vec()),
+                    (i64::MAX, pk(3).to_vec()),
+                    (0, fresh.to_vec())
+                ]
+            );
+            assert_eq!(result.stats.ops, 8);
+            assert_eq!(result.stats.fresh_inserts, 3);
+            assert_eq!(result.stats.updates_found, 5);
+            assert_eq!(result.stats.anti_matter_emitted, 4);
+            assert_eq!(result.stats.pki_probes, if with_pki { 8 } else { 0 });
+            assert_eq!(
+                result.stats.amax_key_lookups,
+                if with_pki && !retry { 6 } else { 8 }
+            );
+            assert_eq!(
+                table.leaves()[0].column_bytes_read(
+                    table.leaves()[0]
+                        .zero
+                        .typed_variant(&[field("other")], VariantTag::Str)
+                        .unwrap()
+                ),
+                0
+            );
+        }
+        index.compact().unwrap();
+        pki.compact().unwrap();
+        assert!(index.disk_bytes() > 0);
+        assert!(pki.disk_bytes() > 0);
+        drop(index);
+        drop(pki);
+        let index = Int64SecondaryIndex::open(index_path).unwrap();
+        let pki = PrimaryKeyIndex::open(pki_path).unwrap();
+        let mut postings = Vec::new();
+        index
+            .visit_range(i64::MIN, i64::MAX, |time, pk| postings.push((time, pk)))
+            .unwrap();
+        assert_eq!(
+            postings,
+            [
+                (-2, pk(2).to_vec()),
+                (-1, pk(1).to_vec()),
+                (2, fresh.to_vec()),
+                (3, pk(4).to_vec()),
+                (9, pk(0).to_vec()),
+                (9, pk(3).to_vec())
+            ]
+        );
+        assert_eq!(pki.contains(&fresh).unwrap(), with_pki);
+    }
+}

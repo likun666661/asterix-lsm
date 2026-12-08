@@ -9,6 +9,7 @@ mod codec;
 mod distinct;
 mod execute;
 mod format;
+pub mod index;
 mod json;
 pub(crate) mod key_seq;
 mod merge;

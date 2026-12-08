@@ -51,7 +51,7 @@ pub struct BatchWrite<'a> {
 
 pub type CompactionFilter = dyn Fn(&[(Vec<u8>, Vec<u8>)]) -> Result<Vec<bool>> + Send + Sync;
 
-const MAX_KEY: usize = 64 << 10;
+pub(crate) const MAX_KEY: usize = 64 << 10;
 
 struct Frozen {
     wal_id: u64,
@@ -1796,6 +1796,18 @@ impl DB {
 
     pub fn clear_block_cache(&self) {
         self.inner.cache.clear_tree(self.inner.cache_tree.id);
+    }
+
+    pub(crate) fn sstable_bytes(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .version
+            .levels
+            .iter()
+            .flatten()
+            .map(|table| table.meta.size)
+            .sum()
     }
 
     /// No component overlapping this key has writes committed after `sequence`.

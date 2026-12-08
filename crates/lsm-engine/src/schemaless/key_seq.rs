@@ -193,6 +193,92 @@ impl KeySeqBlock {
         Ok(None)
     }
 
+    /// Merge ascending probes with the key and sequence streams inside each
+    /// selected group. Duplicate probes reuse the current decoded row.
+    pub(crate) fn lookup_sorted_batch(
+        &self,
+        keys: &[&[u8]],
+        count: usize,
+    ) -> Result<Vec<(usize, usize, u64)>> {
+        let mut probes = keys.iter().copied().enumerate().peekable();
+        let mut next_group = 0;
+        let mut hits = Vec::new();
+        let mut decoded = Vec::new();
+        while let Some(&(_, key)) = probes.peek() {
+            next_group = self.restart_upper_bound(next_group, key)?;
+            let Some(group) = next_group.checked_sub(1) else {
+                probes.next();
+                continue;
+            };
+            let start = group * RESTART_INTERVAL;
+            let end = count.min(start + RESTART_INTERVAL);
+            let restart = self.restart(group);
+            let next_restart =
+                (next_group < self.restart_count()).then(|| self.restart(next_group));
+            let next_key = next_restart
+                .map(|_| self.restart_key(next_group))
+                .transpose()?;
+            let seq_end = next_restart.map_or(self.seqs.len(), |next| next.seq_offset);
+            let mut seqs =
+                Input(&self.raw[self.seqs.start + restart.seq_offset..self.seqs.start + seq_end]);
+            let mut stream = self.group_keys(group);
+            let mut seq = restart.seq;
+            let mut rows = start..end;
+            let mut current = None;
+            while let Some(&(input, key)) = probes.peek() {
+                if next_key.is_some_and(|bound| key >= bound) {
+                    break;
+                }
+                if current.is_none() || decoded.as_slice() < key {
+                    current = None;
+                    for ordinal in rows.by_ref() {
+                        decode_key(&mut stream, &mut decoded, ordinal == start)?;
+                        if ordinal != start {
+                            seq = decode_delta(&mut seqs, seq)?;
+                        }
+                        if decoded.as_slice() >= key {
+                            current = Some(ordinal);
+                            break;
+                        }
+                    }
+                }
+                if let Some(ordinal) = current
+                    && decoded == key
+                {
+                    hits.push((input, ordinal, seq));
+                }
+                probes.next();
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Gallop through later restart keys, then bisect the bounded window.
+    fn restart_upper_bound(&self, start: usize, key: &[u8]) -> Result<usize> {
+        let count = self.restart_count();
+        let mut lo = start;
+        let mut step = 1;
+        while lo < count && self.restart_key(lo)? <= key {
+            let end = (lo + step).min(count);
+            lo += 1;
+            if end == count || self.restart_key(end)? > key {
+                let mut hi = end;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.restart_key(mid)? <= key {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                break;
+            }
+            lo = end;
+            step *= 2;
+        }
+        Ok(lo)
+    }
+
     pub(crate) fn rows(&self, zero: &PageZero) -> Result<Vec<RowMeta>> {
         let mut rows = Vec::with_capacity(zero.row_count);
         let mut seqs = Input(&self.raw[self.seqs.clone()]);

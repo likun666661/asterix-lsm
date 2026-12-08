@@ -379,12 +379,20 @@ impl Drop for TableFile {
 pub struct Leaf {
     pub zero: PageZero,
     file: Arc<TableFile>,
+    bitmap: Arc<MutableBitmap>,
     bytes_read: Vec<AtomicU64>,
     shared_bytes_read: Vec<AtomicU64>,
     key_seq_bytes_read: AtomicU64,
 }
 
 impl Leaf {
+    pub(crate) fn is_live(&self, ordinal: usize) -> bool {
+        self.zero.is_live(ordinal)
+            && !self
+                .bitmap
+                .is_deleted(self.zero.first_pos as usize + ordinal)
+    }
+
     pub fn physical_page_size(&self) -> usize {
         self.zero.physical_page_size
     }
@@ -473,6 +481,51 @@ impl Leaf {
             seq,
             live: self.zero.is_live(ordinal),
         }))
+    }
+
+    /// Find live keys in ascending input order, including repeated probes.
+    pub fn lookup_sorted_keys(&self, sorted_keys: &[&[u8]]) -> Result<Vec<(usize, LookupHit)>> {
+        let start = sorted_keys.partition_point(|key| *key < self.zero.min_key());
+        let keys = &sorted_keys[start..];
+        let keys = &keys[..keys.partition_point(|key| *key <= self.zero.max_key())];
+        if keys.is_empty() || self.zero.live_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let matches = match &self.zero.keys {
+            Keys::Inline(rows) => {
+                let mut ordinal = 0;
+                let mut matches = Vec::new();
+                for (input, &key) in keys.iter().enumerate() {
+                    while rows
+                        .get(ordinal)
+                        .is_some_and(|row| row.key.as_slice() < key)
+                    {
+                        ordinal += 1;
+                    }
+                    if let Some(row) = rows.get(ordinal).filter(|row| row.key == key) {
+                        matches.push((input, ordinal, row.seq));
+                    }
+                }
+                matches
+            }
+            Keys::Block(meta) => self
+                .read_key_seq(meta, ReadOrigin::Query)?
+                .lookup_sorted_batch(keys, self.zero.row_count)?,
+        };
+        Ok(matches
+            .into_iter()
+            .filter(|&(_, ordinal, _)| self.is_live(ordinal))
+            .map(|(input, ordinal, seq)| {
+                (
+                    start + input,
+                    LookupHit {
+                        ordinal,
+                        seq,
+                        live: true,
+                    },
+                )
+            })
+            .collect())
     }
 
     /// Materialize the leaf's keys, sequences and liveness in physical order.
@@ -719,7 +772,7 @@ impl Leaf {
 pub struct Table {
     file: Arc<TableFile>,
     leaves: Vec<Leaf>,
-    bitmap: MutableBitmap,
+    bitmap: Arc<MutableBitmap>,
     bytes: u64,
 }
 
@@ -749,43 +802,47 @@ impl Table {
         });
         let mut offset = HEADER;
         let mut first_pos = 0;
-        let mut leaves: Vec<Leaf> = Vec::new();
+        let mut headers: Vec<PageZero> = Vec::new();
         while offset < bytes {
             let (zero, next) = read_zero(&file, offset, bytes, first_pos, version)?;
-            if leaves
+            if headers
                 .last()
-                .is_some_and(|prev| prev.zero.max_key() >= zero.min_key())
+                .is_some_and(|prev| prev.max_key() >= zero.min_key())
             {
                 return Err(corrupt("unordered AMAX leaf keys"));
             }
-            if leaves
+            if headers
                 .last()
-                .is_some_and(|prev| prev.physical_page_size() != zero.physical_page_size)
+                .is_some_and(|prev| prev.physical_page_size != zero.physical_page_size)
             {
                 return Err(corrupt("inconsistent AMAX physical page size"));
             }
             first_pos += zero.row_count as u64;
             offset = next;
-            let bytes_read = (0..zero.columns.len()).map(|_| AtomicU64::new(0)).collect();
-            let shared_bytes_read = (0..zero.shared_bucket_count())
-                .map(|_| AtomicU64::new(0))
-                .collect();
-            leaves.push(Leaf {
+            headers.push(zero);
+        }
+        let bitmap = Arc::new(MutableBitmap {
+            inner: DeleteBitmap::new(first_pos)?,
+            len: first_pos as usize,
+        });
+        let leaves = headers
+            .into_iter()
+            .map(|zero| Leaf {
+                bytes_read: (0..zero.columns.len()).map(|_| AtomicU64::new(0)).collect(),
+                shared_bytes_read: (0..zero.shared_bucket_count())
+                    .map(|_| AtomicU64::new(0))
+                    .collect(),
+                key_seq_bytes_read: AtomicU64::new(0),
                 zero,
                 file: Arc::clone(&file),
-                bytes_read,
-                shared_bytes_read,
-                key_seq_bytes_read: AtomicU64::new(0),
-            });
-        }
+                bitmap: Arc::clone(&bitmap),
+            })
+            .collect();
         Ok(Self {
             file,
             leaves,
             bytes,
-            bitmap: MutableBitmap {
-                inner: DeleteBitmap::new(first_pos)?,
-                len: first_pos as usize,
-            },
+            bitmap,
         })
     }
 
@@ -802,6 +859,48 @@ impl Table {
             return Ok(None);
         };
         Ok(leaf.lookup_key(key)?.map(|hit| (index, hit)))
+    }
+
+    /// Walk leaf fences and ascending probes together. Only a leaf whose
+    /// range contains at least one probe can read its key block.
+    pub fn lookup_sorted_keys(
+        &self,
+        sorted_keys: &[&[u8]],
+    ) -> Result<Vec<(usize, Vec<LookupHit>)>> {
+        let mut output = Vec::new();
+        self.visit_sorted_keys(sorted_keys, |index, hits| {
+            output.push((index, hits.into_iter().map(|(_, hit)| hit).collect()));
+            Ok(())
+        })?;
+        Ok(output)
+    }
+
+    pub(crate) fn visit_sorted_keys(
+        &self,
+        mut sorted_keys: &[&[u8]],
+        mut visit: impl FnMut(usize, Vec<(usize, LookupHit)>) -> Result<()>,
+    ) -> Result<()> {
+        for (index, leaf) in self.leaves.iter().enumerate() {
+            let mut end = 0;
+            while end < sorted_keys.len() && sorted_keys[end] < leaf.zero.min_key() {
+                end += 1;
+            }
+            let start = end;
+            while end < sorted_keys.len() && sorted_keys[end] <= leaf.zero.max_key() {
+                end += 1;
+            }
+            if start != end {
+                let hits = leaf.lookup_sorted_keys(&sorted_keys[start..end])?;
+                if !hits.is_empty() {
+                    visit(index, hits)?;
+                }
+            }
+            sorted_keys = &sorted_keys[end..];
+            if sorted_keys.is_empty() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn get_document(&self, key: &[u8]) -> Result<Option<JsonValue>> {
