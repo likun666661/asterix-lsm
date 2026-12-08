@@ -207,14 +207,51 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 8. 复现命令
+## 8. Stage 6.7 实证：`ASTRSC03` 惰性重启点 `KeySeqBlock` + 可调 Leaf 粒度权衡（对应原文 §4.2–4.3，Fig. 37）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](../SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [Stage 6.7 Raw Report](stage6.7-page-zero-delta-raw-report.md) · [Footprint CSV](stage6.7-leaf-granularity-footprint.csv) · [Queries CSV](stage6.7-leaf-granularity-queries.csv) · [Point Lookups CSV](stage6.7-leaf-granularity-point-lookups.csv)
+
+针对原文 §4.2–4.3 的 Page Zero 主键压缩与 Leaf 行数粒度权衡（以及我们之前在 `ASTRSC02` 上发现的 `29.81 MB` Page Zero 与 `Table::open()` 急切分配 989,399 个堆上 `Vec<u8>` 导致 `163.6 MB` 常驻元数据的痛点），我们在**零新增外部依赖**且同时保持 **`ASTRSC01` + 冻结 `ASTRSC02` 固件完全向下兼容**的前提下升级了 **`ASTRSC03`**：
+- **Page Zero 分离与按需加载（`key_seq.rs`）**：将 Page Zero 拆分为（1）LZ4 压缩的微型 **Meta Header**（`min_key`/`max_key`、位图化 `live_bits` 且全存活 Leaf 直接省略位图、`SchemaTree`、`ColumnMeta[]`），以及（2）独立的 LZ4 压缩 **16 行重启点 `KeySeqBlock`**（前缀压缩 PK + 独立 ZigZag Delta-Varint `seq`，仅在点查/Compaction 时按需经 `BlockCache` 加载）；纯分析扫描 **`SQ1`–`SQ7` 严格读取 `0 B` KeySeqBlock**；
+- **可调 Leaf 粒度（`TableOptions::max_leaf_rows: 1..=65,535`）**：在 Bluesky 1M（`943,687` 存活文档）上横扫 **`4,096` / `15,000`（原文默认）/ `32,768`** 三档粒度，全部三档均完成全量 `943,687` 文档 `semantic_eq` 无损验证与 2,000 次（1,000 存活 + 1,000 区间内缺失）点查校验。
+
+![Stage 6.7: ASTRSC03 Lazy Restart-Point KeySeqBlock & Tunable Leaf Granularity](figures/fig37_stage6_7_page_zero_and_leaf_tradeoff.png)
+
+### 8.1 体积、常驻元数据 RAM 与 Open 耗时对比（Bluesky 1M）
+
+| 格式与粒度 | Leaf 数 | Meta Header | KeySeqBlock | Page Zero 总计 | 总文件体积 | 常驻元数据 RAM 估算 | `Table::open()` | Compact 耗时 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ASTRSC02` (`4,096`, 急切 PK) | 242 | — | — | `29.81 MB` | `193.89 MB` | `163.61 MB` | `87.10 ms` | `3.10 s` |
+| **`ASTRSC03` (`4,096`, 惰性)** | 242 | `1.24 MB` | `17.54 MB` | **`18.78 MB` (`-37.0%`)** | **`182.86 MB`** | **`19.17 MB` (`-88.3%`)** | **`13.01 ms` (`6.7×`)** | `2.78 s` |
+| **`ASTRSC03` (`15,000`, 原文默认)** | 66 | `0.47 MB` | `17.50 MB` | **`17.96 MB` (`-39.7%`)** | **`180.07 MB`** | **`6.10 MB` (`-96.3%`)** | **`4.83 ms` (`18.0×`)** | **`2.49 s`** |
+| **`ASTRSC03` (`32,768`, 扫描向)** | 31 | `0.28 MB` | `17.48 MB` | **`17.76 MB` (`-40.4%`)** | **`179.21 MB`** | **`3.15 MB` (`-98.1%`)** | **`3.14 ms` (`27.7×`)** | `2.65 s` |
+| `DuckDB 2.0.1 STRUCT`（对照） | — | — | — | — | `197.41 MB` | — | — | — |
+
+- 总文件降至 **`179.21 MB`**（比静态拆列的 DuckDB 2.0.1 `STRUCT` 再小 **`-9.2%`**，比 FixedPAX 小 **`-46.7%`**），常驻元数据暴降 **`-88.3%` 至 `-98.1%`**，`Table::open()` 提速 **`6.7×` 至 `27.7×`**！
+
+### 8.2 分析查询（`SQ1`–`SQ7`）与点查（`lookup_key` / `get_document`）黄金权衡
+
+- **分析扫描再创新高（零 KeySeqBlock I/O）**：在 **`15,000` rows/leaf** 下，热读在 **`SQ1` (`1.786 ms` vs `2.379 ms`)、`SQ2` (`18.96 ms` vs `21.23 ms`)、`SQ3` (`2.326 ms` vs `2.334 ms`)、`SQ4` (`2.550 ms` vs `4.254 ms`)、`SQ6` (`1.454 ms` vs `12.52 ms`)、`SQ7` (`0.007 ms` vs `110.4 ms`, `32K` 下仅 `0.003 ms` = `3 µs`!)** 实现了对 DuckDB 2.0.1 `STRUCT` 的 **6 胜 1 微弱差（`SQ5` `1.44–1.57` vs `1.25 ms`）**！
+- **完美复现原文 §4.3 点查权衡曲线（2,000 次混合命中/缺失实测）**：
+
+| `max_leaf_rows` | `lookup_key` 冷中位 / P99 | `lookup_key` 热中位 / P99 | `get_document` 冷命中 / P99 | `get_document` 热命中 / P99 | 冷命中平均读字节 |
+| ---: | :---: | :---: | :---: | :---: | ---: |
+| **`4,096`（HTAP 甜点）** | **`18.92 / 94.17 µs`** | **`0.417 / 1.21 µs`** | **`2.56 / 7.42 ms`** | **`8.46 / 67.5 µs`** | `0.75 MB` |
+| **`15,000`（原文默认）** | `88.17 / 201.0 µs` | **`0.458 / 1.17 µs`** | `10.84 / 17.77 ms` | `19.85 / 69.6 µs` | `2.72 MB` |
+| **`32,768`（纯扫描向）** | `222.56 / 373.2 µs` | **`0.459 / 1.00 µs`** | `25.48 / 33.93 ms` | `26.92 / 67.9 µs` | `5.89 MB` |
+
+- **实战选型结论**：热缓存下重启点二分让三档粒度的 `lookup_key` 全部稳在 **`< 0.46 µs`**（亚微秒）；但冷缓存下大 Leaf 必须解压整块 `KeySeqBlock` 和全列重组，导致 `32K` 的冷点查比 `4K` 慢 **`10×–11.8×`**。因此：**混合 HTAP / 点查敏感场景首选 `4,096`**，**纯分析扫描 / 超低常驻内存场景首选 `15,000`–`32,768`**！
+
+---
+
+## 9. 复现命令
 
 ```bash
-# 1. 运行全部 75 个测试与严格 Clippy 检查
+# 1. 运行全部 78 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6 / 6.5 / 6.6 压测与消融
+# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6 / 6.5 / 6.6 / 6.7 压测与消融
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 rust_work=bench-data/stage6-work
@@ -227,10 +264,12 @@ done
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --phase measure
 target/release/lsm-schemaless-bench stress "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench poison "$source_data" "$rust_work"
+target/release/lsm-schemaless-bench stage67 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6 / 6.5 / 6.6 五张 300 DPI 高清论文配图 (fig32-fig36)
+# 3. 重新生成 Stage 6 / 6.5 / 6.6 / 6.7 六张 300 DPI 高清论文配图 (fig32-fig37)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_7_page_zero_figures.py
 ```
