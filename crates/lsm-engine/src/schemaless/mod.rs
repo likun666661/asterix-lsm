@@ -6,6 +6,8 @@
 
 mod assemble;
 mod codec;
+mod distinct;
+mod execute;
 mod format;
 mod json;
 mod merge;
@@ -13,10 +15,14 @@ mod overflow;
 mod schema;
 pub(crate) mod shared;
 mod shred;
+mod typed;
 mod wire;
+
+pub(crate) use typed::TypedColumn;
 
 pub use assemble::{Projection, ScalarProjection};
 pub use codec::Encoding;
+pub use distinct::ExactStringSet;
 pub use format::{
     ColumnMeta, Leaf, MAX_LEAF_ROWS, MutableBitmap, PageZero, RowMeta, SharedBucketMeta, Table,
     TableWriter,

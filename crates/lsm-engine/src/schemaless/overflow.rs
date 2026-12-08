@@ -1,7 +1,8 @@
 //! Bloom filters shared by both formats and ASTRSC01 overflow decoding.
 
+use super::typed::CellRef;
 use super::wire::Input;
-use super::{Cell, JsonValue, PathStep, VariantTag, schema::StepRef};
+use super::{JsonValue, PathStep, VariantTag, schema::StepRef};
 use crate::{Result, error::corrupt};
 
 const WORDS: usize = 256;
@@ -101,9 +102,9 @@ fn has(bits: &Bits, hash: u64) -> bool {
     positions(hash).all(|i| bits[i / 64] & (1 << (i % 64)) != 0)
 }
 
-pub(crate) fn for_each_patch(
-    bytes: &[u8],
-    mut apply: impl FnMut(&[PathStep], &[u32], Patch<'_>) -> Result<()>,
+pub(crate) fn for_each_patch<'a>(
+    bytes: &'a [u8],
+    mut apply: impl FnMut(&[PathStep], &[u32], Patch<'a>) -> Result<()>,
 ) -> Result<()> {
     let mut input = Input(bytes);
     let mut coords = Vec::new();
@@ -120,14 +121,14 @@ pub(crate) fn for_each_patch(
             Patch::Json(input.string()?)
         } else {
             Patch::Typed(match VariantTag::decode(tag)? {
-                VariantTag::Null => Cell::Null,
-                VariantTag::Bool => Cell::Bool(input.byte()? != 0),
-                VariantTag::Int64 => Cell::Int64(i64::from_le_bytes(input.fixed()?)),
-                VariantTag::Float64 => Cell::Float64(f64::from_le_bytes(input.fixed()?)),
-                VariantTag::Number => Cell::Number(input.string()?.into()),
-                VariantTag::Str => Cell::Str(input.string()?.into()),
-                VariantTag::Object => Cell::Object,
-                VariantTag::Array => Cell::Array(
+                VariantTag::Null => CellRef::Null,
+                VariantTag::Bool => CellRef::Bool(input.byte()? != 0),
+                VariantTag::Int64 => CellRef::Int64(i64::from_le_bytes(input.fixed()?)),
+                VariantTag::Float64 => CellRef::Float64(f64::from_le_bytes(input.fixed()?)),
+                VariantTag::Number => CellRef::Number(input.string()?),
+                VariantTag::Str => CellRef::Str(input.string()?),
+                VariantTag::Object => CellRef::Object,
+                VariantTag::Array => CellRef::Array(
                     u32::try_from(input.var()?).map_err(|_| corrupt("AMAX array length"))?,
                 ),
             })
@@ -139,7 +140,7 @@ pub(crate) fn for_each_patch(
 
 pub(crate) enum Patch<'a> {
     Json(&'a str),
-    Typed(Cell),
+    Typed(CellRef<'a>),
 }
 
 impl Patch<'_> {

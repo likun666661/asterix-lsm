@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use super::overflow::{Patch, for_each_patch};
 use super::shared::{SharedBucket, Stream, bucket_for, decode_duplicates};
+use super::typed::{CellRef, TypedColumn};
 use super::{Cell, Column, JsonValue, Leaf, PathStep, VariantTag};
 use crate::{Error, ReadOrigin, Result, error::corrupt};
 
@@ -16,7 +17,7 @@ impl Projection {
     }
 }
 
-/// A typed path variant. The common case holds a single shared decoded page.
+/// A materialized path variant for callers that need owned cells.
 pub struct ScalarProjection(Option<Arc<Column>>);
 
 impl ScalarProjection {
@@ -56,7 +57,7 @@ impl Leaf {
             let column = self.read(overflow, origin)?;
             for (value, &row) in output.iter_mut().zip(rows) {
                 for (_, cell) in column.row(row) {
-                    for_each_patch(overflow_bytes(cell)?, |path, coords, patch| {
+                    for_each_patch(cell.overflow()?, |path, coords, patch| {
                         place(value, path, coords, patch.value()?)
                     })?;
                 }
@@ -99,7 +100,7 @@ impl Leaf {
             if !descriptor.path.starts_with(path) || self.zero.columns[col].present_count == 0 {
                 continue;
             }
-            let column = self.read_column(col)?;
+            let column = self.read(col, ReadOrigin::Query)?;
             for (row, output) in output.iter_mut().enumerate() {
                 for (coords, cell) in column.row(row) {
                     place_projected(
@@ -123,21 +124,21 @@ impl Leaf {
             self.zero.overflow_may_affect_value(path)
         };
         if let Some(overflow) = self.zero.legacy_overflow().filter(|_| affected) {
-            let column = self.read_column(overflow)?;
+            let column = self.read(overflow, ReadOrigin::Query)?;
             for (row, output) in output.iter_mut().enumerate() {
                 for (_, cell) in column.row(row) {
-                    for_each_patch(overflow_bytes(cell)?, |spilled, coords, patch| {
+                    for_each_patch(cell.overflow()?, |spilled, coords, patch| {
                         if let Some(relative) = spilled.strip_prefix(path) {
                             place_projected(output, relative, coords, depth, patch.value()?)?;
                         } else if let Some(relative) = path.strip_prefix(spilled)
                             && let Patch::Json(text) = patch
                         {
                             visit(
-                                &JsonValue::parse(text)?,
+                                JsonValue::parse(text)?,
                                 relative,
                                 &mut coords.to_vec(),
                                 &mut |coords, value| {
-                                    output.insert(coords.to_vec(), value.clone());
+                                    output.insert(coords.to_vec(), value);
                                     Ok(())
                                 },
                             )?;
@@ -178,7 +179,7 @@ impl Leaf {
         &self,
         prefix: &[PathStep],
         origin: ReadOrigin,
-        mut visit: impl FnMut(&[PathStep], Option<VariantTag>, &Column) -> Result<()>,
+        mut visit: impl FnMut(&[PathStep], Option<VariantTag>, &TypedColumn) -> Result<()>,
     ) -> Result<()> {
         struct PathStream {
             path: Vec<PathStep>,
@@ -228,10 +229,14 @@ impl Leaf {
         if (col.is_none() || self.zero.legacy_overflow().is_some())
             && self.zero.overflow_may_affect_value(path)
         {
-            let projection = self.project_variant(path, kind)?;
-            return Ok((0..self.zero.rows.len())
-                .map(|row| projection.row(row).count())
-                .sum());
+            let columns = self.variant_columns(path, kind)?;
+            let mut count = 0;
+            for (row, meta) in self.zero.rows.iter().enumerate() {
+                if meta.live {
+                    columns.visit_row(row, |_, _| count += 1)?;
+                }
+            }
+            return Ok(count);
         }
         Ok(col.map_or(0, |col| self.zero.columns[col].present_count))
     }
@@ -239,77 +244,110 @@ impl Leaf {
     /// Project a single variant without reading sibling or descendant columns.
     /// Containers yield presence markers, and arrays carry their lengths.
     pub fn project_variant(&self, path: &[PathStep], kind: VariantTag) -> Result<ScalarProjection> {
-        let col = self.zero.typed_variant(path, kind);
-        let stored = col
-            .filter(|&col| self.zero.columns[col].present_count != 0)
-            .map(|col| self.read_column(col))
-            .transpose()?;
-        if self.zero.legacy_overflow().is_none() {
-            if col.is_some() || !self.zero.overflow_may_affect_value(path) {
-                return Ok(ScalarProjection(stored));
-            }
-            let column = self
-                .read_bucket(bucket_for(path), ReadOrigin::Query)?
-                .map(|bucket| bucket.lookup(path, kind))
-                .transpose()?
-                .flatten();
-            return Ok(ScalarProjection(column.map(Arc::new)));
+        let columns = self.variant_columns(path, kind)?;
+        if columns.legacy.is_none() {
+            return Ok(ScalarProjection(
+                columns.column.map(|column| Arc::new(column.boxed())),
+            ));
         }
-        if !self.zero.overflow_may_affect_value(path) {
-            return Ok(ScalarProjection(stored));
-        }
-        let depth = path
-            .iter()
-            .filter(|step| matches!(step, PathStep::Each))
-            .count();
-        let overflow = self.read_column(self.zero.legacy_overflow().unwrap())?;
+        let depth = path.iter().filter(|step| **step == PathStep::Each).count();
         let mut output = Column::new(depth as u8);
         for row in 0..self.zero.rows.len() {
-            let mut values: BTreeMap<Vec<u32>, Cell> = stored
-                .iter()
-                .flat_map(|column| {
-                    column
-                        .row(row)
-                        .map(|(coords, cell)| (coords.to_vec(), cell.clone()))
-                })
-                .collect();
-            for (_, cell) in overflow.row(row) {
-                for_each_patch(overflow_bytes(cell)?, |spilled, coords, patch| {
-                    if let Some(relative) = path.strip_prefix(spilled) {
-                        if relative.is_empty() {
-                            let value = patch.value()?;
-                            if VariantTag::of(&value) == kind {
-                                values.insert(coords.to_vec(), Cell::from_json(&value)?);
-                            }
-                        } else if let Patch::Json(text) = patch {
-                            visit(
-                                &JsonValue::parse(text)?,
-                                relative,
-                                &mut coords.to_vec(),
-                                &mut |coords, value| {
-                                    if VariantTag::of(value) == kind {
-                                        values.insert(coords.to_vec(), Cell::from_json(value)?);
-                                    }
-                                    Ok(())
-                                },
-                            )?;
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-            for (coords, cell) in values {
-                output.push(row, &coords, cell);
-            }
+            columns.visit_row(row, |coords, cell| output.push(row, coords, cell.boxed()))?;
         }
         Ok(ScalarProjection(Some(Arc::new(output))))
     }
+
+    pub(crate) fn variant_columns<'a>(
+        &self,
+        path: &'a [PathStep],
+        kind: VariantTag,
+    ) -> Result<VariantColumns<'a>> {
+        let id = self.zero.typed_variant(path, kind);
+        let mut column = id
+            .filter(|&col| self.zero.columns[col].present_count != 0)
+            .map(|col| self.read(col, ReadOrigin::Query))
+            .transpose()?;
+        let mut legacy = None;
+        if self.zero.overflow_may_affect_value(path) {
+            if let Some(overflow) = self.zero.legacy_overflow() {
+                legacy = Some(self.read(overflow, ReadOrigin::Query)?);
+            } else if id.is_none()
+                && let Some(bucket) = self.read_bucket(bucket_for(path), ReadOrigin::Query)?
+            {
+                // In ASTRSC02 each path/variant belongs to exactly one stream.
+                column = bucket.lookup(path, kind)?.map(Arc::new);
+            }
+        }
+        Ok(VariantColumns {
+            column,
+            legacy,
+            path,
+            kind,
+        })
+    }
 }
 
-pub(crate) fn overflow_bytes(cell: &Cell) -> Result<&[u8]> {
-    match cell {
-        Cell::Overflow(value) => Ok(value),
-        _ => Err(corrupt("AMAX overflow type")),
+pub(crate) struct VariantColumns<'a> {
+    pub column: Option<Arc<TypedColumn>>,
+    pub legacy: Option<Arc<TypedColumn>>,
+    path: &'a [PathStep],
+    kind: VariantTag,
+}
+
+impl VariantColumns<'_> {
+    pub fn visit_row(&self, row: usize, mut apply: impl FnMut(&[u32], CellRef<'_>)) -> Result<()> {
+        let typed = self.column.iter().flat_map(|col| col.row(row));
+        let Some(legacy) = self
+            .legacy
+            .as_ref()
+            .filter(|col| !col.range(row).is_empty())
+        else {
+            for (coords, cell) in typed {
+                apply(coords, cell);
+            }
+            return Ok(());
+        };
+
+        enum Value<'a> {
+            Typed(CellRef<'a>),
+            Json(JsonValue),
+        }
+        let mut values: BTreeMap<_, _> = typed
+            .map(|(coords, cell)| (coords.to_vec(), Value::Typed(cell)))
+            .collect();
+        for (_, cell) in legacy.row(row) {
+            for_each_patch(cell.overflow()?, |spilled, coords, patch| {
+                let Some(relative) = self.path.strip_prefix(spilled) else {
+                    return Ok(());
+                };
+                match patch {
+                    Patch::Typed(cell) if relative.is_empty() && cell.kind() == Some(self.kind) => {
+                        values.insert(coords.to_vec(), Value::Typed(cell));
+                    }
+                    Patch::Json(text) => visit(
+                        JsonValue::parse(text)?,
+                        relative,
+                        &mut coords.to_vec(),
+                        &mut |coords, value| {
+                            if VariantTag::of(&value) == self.kind {
+                                values.insert(coords.to_vec(), Value::Json(value));
+                            }
+                            Ok(())
+                        },
+                    )?,
+                    _ => {}
+                }
+                Ok(())
+            })?;
+        }
+        for (coords, cell) in values {
+            match cell {
+                Value::Typed(cell) => apply(&coords, cell),
+                Value::Json(value) => apply(&coords, CellRef::from_json(&value)?),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -350,13 +388,13 @@ fn append_duplicates(
     root: &mut JsonValue,
     path: &[PathStep],
     mut coords: &[u32],
-    cell: &Cell,
+    cell: CellRef<'_>,
     depth: usize,
 ) -> Result<()> {
     let JsonValue::Object(fields) = descend(root, path, &mut coords)? else {
         return Err(corrupt("AMAX missing duplicate member object"));
     };
-    fields.extend(decode_duplicates(cell, depth)?);
+    fields.extend(decode_duplicates(cell.overflow()?, depth)?);
     Ok(())
 }
 
@@ -411,27 +449,26 @@ fn array_slot<'a>(items: &'a mut [JsonValue], coords: &mut &[u32]) -> Result<&'a
 }
 
 fn visit(
-    value: &JsonValue,
+    value: JsonValue,
     path: &[PathStep],
     coords: &mut Vec<u32>,
-    apply: &mut impl FnMut(&[u32], &JsonValue) -> Result<()>,
+    apply: &mut impl FnMut(&[u32], JsonValue) -> Result<()>,
 ) -> Result<()> {
-    match path.split_first() {
-        None => apply(coords, value)?,
-        Some((PathStep::Field(name), rest)) => {
-            if let Some(child) = value.field(name) {
+    match (path.split_first(), value) {
+        (None, value) => apply(coords, value)?,
+        (Some((PathStep::Field(name), rest)), JsonValue::Object(fields)) => {
+            if let Some((_, child)) = fields.into_iter().find(|(key, _)| key == name.as_ref()) {
                 visit(child, rest, coords, apply)?;
             }
         }
-        Some((PathStep::Each, rest)) => {
-            if let JsonValue::Array(items) = value {
-                for (i, child) in items.iter().enumerate() {
-                    coords.push(i as u32);
-                    visit(child, rest, coords, apply)?;
-                    coords.pop();
-                }
+        (Some((PathStep::Each, rest)), JsonValue::Array(items)) => {
+            for (i, child) in items.into_iter().enumerate() {
+                coords.push(i as u32);
+                visit(child, rest, coords, apply)?;
+                coords.pop();
             }
         }
+        _ => {}
     }
     Ok(())
 }

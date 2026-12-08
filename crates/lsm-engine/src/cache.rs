@@ -46,7 +46,7 @@ pub enum ReadOrigin {
 pub(crate) enum CachedBlock {
     Row(Arc<DataBlock>),
     Column(Arc<Vec<u8>>),
-    Schemaless(Arc<crate::schemaless::Column>),
+    Schemaless(Arc<crate::schemaless::TypedColumn>),
     SharedData(Arc<crate::schemaless::shared::SharedBucket>),
 }
 

@@ -12,6 +12,7 @@ use super::overflow::OverflowIndex;
 use super::schema::StepRef;
 use super::shared::{self, MAX_BUCKET_RAW, SHARED_BUCKETS, SharedBucket};
 use super::shred::Shredded;
+use super::typed::TypedColumn;
 use super::wire::{Input, put_bytes, put_path, put_u32};
 use super::{Column, ColumnId, Document, PathPolicy, PathStep, SchemaTree, VariantTag};
 use crate::bitmap::DeleteBitmap;
@@ -200,18 +201,23 @@ impl Leaf {
         }
     }
 
+    /// Materialize a column as cells for callers of the boxed projection API.
     pub fn read_column(&self, col: ColumnId) -> Result<Arc<Column>> {
-        self.read(col, ReadOrigin::Query)
+        Ok(Arc::new(self.read(col, ReadOrigin::Query)?.boxed()))
     }
 
-    pub(crate) fn read(&self, col: ColumnId, origin: ReadOrigin) -> Result<Arc<Column>> {
+    pub(crate) fn read(&self, col: ColumnId, origin: ReadOrigin) -> Result<Arc<TypedColumn>> {
         let meta = self
             .zero
             .columns
             .get(col)
             .ok_or(Error::InvalidConfig("unknown AMAX column"))?;
         if meta.present_count == 0 {
-            return Ok(Arc::new(Column::new(meta.max_rep)));
+            return Ok(Arc::new(TypedColumn::empty(
+                self.zero.rows.len(),
+                meta.max_rep,
+                meta.kind,
+            )));
         }
         let key = (self.file.cache.id, 0, meta.offset);
         let cache = self.file.cache.shared.as_deref();

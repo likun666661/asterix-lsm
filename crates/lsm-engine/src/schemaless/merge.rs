@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::shared::{SharedBucket, Stream};
 use super::shred::{CandidateColumn, PathColumn, Shredded};
+use super::typed::TypedColumn;
 use super::{
     Column, Document, Leaf, MAX_LEAF_ROWS, PathPolicy, PathStep, RowMeta, Table, TableWriter,
 };
@@ -192,7 +193,7 @@ fn emit(
             let page = input.read(sources[*source], &output.path)?;
             for (dense, &(row, ordinal)) in selected[*source].iter().enumerate() {
                 let ordinal = if input.is_legacy() { dense } else { ordinal };
-                copy_row(&mut output.column, row, &page, ordinal);
+                page.copy_row(&mut output.column, row, ordinal);
             }
         } else {
             // Legacy sources store an ordinal translation only for migrated
@@ -214,7 +215,7 @@ fn emit(
                     let ordinal = dense
                         .as_ref()
                         .map_or(pick.ordinal, |dense| dense[pick.ordinal]);
-                    copy_row(&mut output.column, row, page, ordinal);
+                    page.copy_row(&mut output.column, row, ordinal);
                 }
             }
             pins.fill(None);
@@ -239,11 +240,13 @@ enum SourceColumn {
 }
 
 impl SourceColumn {
-    fn read(&self, leaf: &Leaf, path: &[PathStep]) -> Result<Arc<Column>> {
+    fn read(&self, leaf: &Leaf, path: &[PathStep]) -> Result<MergePage> {
         match self {
-            Self::Typed(id) => leaf.read(*id, ReadOrigin::Merge),
-            Self::Shared(bucket, stream) => Ok(Arc::new(bucket.column(stream, path)?)),
-            Self::Legacy(column) => Ok(Arc::clone(column)),
+            Self::Typed(id) => Ok(MergePage::Typed(leaf.read(*id, ReadOrigin::Merge)?)),
+            Self::Shared(bucket, stream) => {
+                Ok(MergePage::Typed(Arc::new(bucket.column(stream, path)?)))
+            }
+            Self::Legacy(column) => Ok(MergePage::Legacy(Arc::clone(column))),
         }
     }
 
@@ -252,9 +255,26 @@ impl SourceColumn {
     }
 }
 
-fn copy_row(output: &mut CandidateColumn, row: usize, input: &Column, ordinal: usize) {
-    for (coords, cell) in input.row(ordinal) {
-        output.push(row, coords, cell.clone());
+#[derive(Clone)]
+enum MergePage {
+    Typed(Arc<TypedColumn>),
+    Legacy(Arc<Column>),
+}
+
+impl MergePage {
+    fn copy_row(&self, output: &mut CandidateColumn, row: usize, ordinal: usize) {
+        match self {
+            Self::Typed(input) => {
+                for (coords, cell) in input.row(ordinal) {
+                    output.push(row, coords, cell.boxed());
+                }
+            }
+            Self::Legacy(input) => {
+                for (coords, cell) in input.row(ordinal) {
+                    output.push(row, coords, cell.clone());
+                }
+            }
+        }
     }
 }
 

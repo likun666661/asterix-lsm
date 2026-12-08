@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
+use super::typed::{DictBytes, FlatBytes, Layout, TypedColumn, TypedValues};
 use super::wire::{Input, put_bytes, put_var};
 use super::{Cell, Column, VariantTag};
 use crate::{Error, Result, error::corrupt};
@@ -320,6 +320,17 @@ impl<'a> RunReader<'a> {
         Ok(self.value)
     }
 
+    fn check_constant(mut self, mut count: usize, value: u8) -> Result<()> {
+        while count != 0 {
+            if self.next()? != value || self.left >= count {
+                return Err(corrupt("AMAX dense definition level"));
+            }
+            count -= self.left + 1;
+            self.left = 0;
+        }
+        self.finish()
+    }
+
     fn finish(self) -> Result<()> {
         if self.left != 0 {
             return Err(corrupt("incomplete AMAX run"));
@@ -376,7 +387,7 @@ pub(crate) struct DecodePage {
     pub raw_size: usize,
 }
 
-pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<Column> {
+pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<TypedColumn> {
     let (body, crc) = bytes
         .split_last_chunk::<4>()
         .ok_or_else(|| corrupt("short AMAX column"))?;
@@ -406,12 +417,25 @@ pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<Column> {
     let mut def = RunReader::new(&defs);
     let mut rep = reps.as_deref().map(RunReader::new);
     let mut coords = Input(coords.as_deref().unwrap_or_default());
-    let mut value = Values::new(&values, page.encoding, page.kind, page.count)?;
-    let mut column = Column::new(page.max_rep);
+    let dense = page.max_rep == 0 && page.count == page.rows;
+    let mut column = Layout::new(page.rows, page.max_rep, dense);
+    if dense {
+        if entries != page.rows {
+            return Err(corrupt("AMAX dense entry count"));
+        }
+        def.check_constant(entries, page.max_def)?;
+        return Ok(column.finish(decode_values(
+            &values,
+            page.encoding,
+            page.kind,
+            page.count,
+        )?));
+    }
     let mut previous = vec![0; usize::from(page.max_rep)];
     let mut current = previous.clone();
     let mut row = 0;
     let mut present = false;
+    let mut count = 0;
     for i in 0..entries {
         let definition = def.next()?;
         let repetition = rep.as_mut().map_or(Ok(0), RunReader::next)?;
@@ -440,11 +464,12 @@ pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<Column> {
         if repetition != 0 && (previous[shared] >= current[shared]) {
             return Err(corrupt("unordered AMAX coordinates"));
         }
-        column.push(row - 1, &current, value.next()?);
+        column.push(row - 1, &current);
+        count += 1;
         std::mem::swap(&mut previous, &mut current);
         present = true;
     }
-    if row != page.rows || column.values.len() != page.count {
+    if row != page.rows || count != page.count {
         return Err(corrupt("AMAX row or value count"));
     }
     def.finish()?;
@@ -452,103 +477,98 @@ pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<Column> {
         rep.finish()?;
     }
     coords.finish()?;
-    value.finish()?;
-    Ok(column)
+    Ok(column.finish(decode_values(
+        &values,
+        page.encoding,
+        page.kind,
+        page.count,
+    )?))
 }
 
-pub(crate) struct Values<'a> {
-    input: Input<'a>,
+pub(crate) fn decode_values(
+    bytes: &[u8],
     encoding: Encoding,
     kind: Option<VariantTag>,
-    dictionary: Vec<Arc<str>>,
-    last: i64,
-    bits: &'a [u8],
-    index: usize,
-    limit: usize,
-}
-
-impl<'a> Values<'a> {
-    pub(crate) fn new(
-        bytes: &'a [u8],
-        encoding: Encoding,
-        kind: Option<VariantTag>,
-        limit: usize,
-    ) -> Result<Self> {
-        let mut input = Input(bytes);
-        let dictionary = if encoding == Encoding::Dictionary {
-            let len = input.len()?;
-            if len == 0 || len > 256 {
-                return Err(corrupt("AMAX dictionary size"));
+    count: usize,
+) -> Result<TypedValues> {
+    let mut input = Input(bytes);
+    let min_bytes = match encoding {
+        Encoding::LevelsOnly => 0,
+        Encoding::Bits => count.div_ceil(8),
+        Encoding::Float => count * size_of::<f64>(),
+        _ => count,
+    };
+    if bytes.len() < min_bytes {
+        return Err(corrupt("AMAX value count"));
+    }
+    let values = match encoding {
+        Encoding::LevelsOnly => TypedValues::LevelsOnly(kind.unwrap()),
+        Encoding::Bits => TypedValues::Bool(input.take(min_bytes)?.to_vec()),
+        Encoding::Delta => {
+            let mut values = Vec::with_capacity(count);
+            let mut last = 0i64;
+            for _ in 0..count {
+                let n = input.var()?;
+                last = last.wrapping_add((n >> 1) as i64 ^ -((n & 1) as i64));
+                values.push(last);
             }
-            (0..len)
-                .map(|_| input.string().map(Arc::from))
-                .collect::<Result<_>>()?
-        } else {
-            Vec::new()
-        };
-        let bits = if encoding == Encoding::Bits {
-            input.take(limit.div_ceil(8))?
-        } else {
-            &[]
-        };
-        Ok(Self {
-            input,
-            encoding,
-            kind,
-            dictionary,
-            last: 0,
-            bits,
-            index: 0,
-            limit,
-        })
-    }
-
-    pub(crate) fn finish(self) -> Result<()> {
-        self.input.finish()
-    }
-
-    pub(crate) fn next(&mut self) -> Result<Cell> {
-        let i = self.index;
-        if i >= self.limit {
-            return Err(corrupt("AMAX value count"));
+            TypedValues::Int64(values)
         }
-        self.index += 1;
-        Ok(match self.encoding {
-            Encoding::LevelsOnly if self.kind == Some(VariantTag::Null) => Cell::Null,
-            Encoding::LevelsOnly => Cell::Object,
-            Encoding::Bits => Cell::Bool(self.bits[i / 8] & (1 << (i % 8)) != 0),
-            Encoding::Delta => {
-                let n = self.input.var()?;
-                self.last = self.last.wrapping_add((n >> 1) as i64 ^ -((n & 1) as i64));
-                Cell::Int64(self.last)
-            }
-            Encoding::Float => {
-                let value = f64::from_le_bytes(self.input.fixed()?);
+        Encoding::Float => {
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                let value = f64::from_le_bytes(input.fixed()?);
                 if !value.is_finite() {
                     return Err(corrupt("AMAX non-finite float"));
                 }
-                Cell::Float64(value)
+                values.push(value);
             }
-            Encoding::Strings | Encoding::Dictionary => {
-                let text = if self.encoding == Encoding::Dictionary {
-                    let code = usize::from(self.input.byte()?);
-                    self.dictionary
-                        .get(code)
-                        .cloned()
-                        .ok_or_else(|| corrupt("AMAX dictionary code"))?
+            TypedValues::Float64(values)
+        }
+        Encoding::Strings | Encoding::Overflow => {
+            let mut values = FlatBytes::new(count, bytes.len() - count);
+            for _ in 0..count {
+                let bytes = if encoding == Encoding::Overflow {
+                    input.bytes()?
                 } else {
-                    Arc::from(self.input.string()?)
+                    input.string()?.as_bytes()
                 };
-                if self.kind == Some(VariantTag::Number) {
-                    Cell::Number(text)
-                } else {
-                    Cell::Str(text)
-                }
+                values.push(bytes);
             }
-            Encoding::ArrayLengths => Cell::Array(
-                u32::try_from(self.input.var()?).map_err(|_| corrupt("AMAX array length"))?,
-            ),
-            Encoding::Overflow => Cell::Overflow(Arc::from(self.input.bytes()?)),
-        })
-    }
+            match (encoding, kind) {
+                (Encoding::Overflow, _) => TypedValues::LegacyOverflow(values),
+                (_, Some(VariantTag::Number)) => TypedValues::FlatNumbers(values),
+                _ => TypedValues::FlatStrings(values),
+            }
+        }
+        Encoding::Dictionary => {
+            let len = input.len()?;
+            if !(1..=256).contains(&len) || input.0.len() < len + count {
+                return Err(corrupt("AMAX dictionary size"));
+            }
+            let mut flat = FlatBytes::new(len, input.0.len() - len - count);
+            for _ in 0..len {
+                flat.push(input.string()?.as_bytes());
+            }
+            let codes = input.take(count)?;
+            if codes.iter().any(|&code| usize::from(code) >= len) {
+                return Err(corrupt("AMAX dictionary code"));
+            }
+            let dict = DictBytes::new(flat, codes.iter().copied().map(u32::from).collect());
+            if kind == Some(VariantTag::Number) {
+                TypedValues::DictNumbers(dict)
+            } else {
+                TypedValues::DictStrings(dict)
+            }
+        }
+        Encoding::ArrayLengths => {
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                values.push(u32::try_from(input.var()?).map_err(|_| corrupt("AMAX array length"))?);
+            }
+            TypedValues::ArrayLengths(values)
+        }
+    };
+    input.finish()?;
+    Ok(values)
 }

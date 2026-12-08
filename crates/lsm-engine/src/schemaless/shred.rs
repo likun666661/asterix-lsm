@@ -2,10 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::shared::encode_duplicates;
+use super::typed::CellRef;
 use super::{
     JsonValue, PathPolicy, PathStep, SchemaTree, VariantTag, json::MAX_DEPTH, schema::StepRef,
 };
-use crate::{Error, Result, error::corrupt};
+use crate::{Result, error::corrupt};
 
 /// A tombstone has a sequence number and no document. JSON null is a document.
 #[derive(Debug)]
@@ -33,41 +34,7 @@ pub enum Cell {
 
 impl Cell {
     pub(crate) fn from_json(value: &JsonValue) -> Result<Self> {
-        Ok(match value {
-            JsonValue::Null => Self::Null,
-            JsonValue::Bool(v) => Self::Bool(*v),
-            JsonValue::Int64(v) => Self::Int64(*v),
-            JsonValue::Float64(v) if v.is_finite() => Self::Float64(*v),
-            JsonValue::Float64(_) => return Err(corrupt("non-finite JSON float")),
-            JsonValue::Number(v) => Self::Number(Arc::from(v.as_str())),
-            JsonValue::Str(v) => Self::Str(Arc::from(v.as_str())),
-            JsonValue::Object(_) => Self::Object,
-            JsonValue::Array(v) => {
-                Self::Array(u32::try_from(v.len()).map_err(|_| Error::Exhausted)?)
-            }
-        })
-    }
-
-    pub(crate) fn to_json(&self) -> Result<JsonValue> {
-        Ok(match self {
-            Self::Null => JsonValue::Null,
-            Self::Bool(v) => JsonValue::Bool(*v),
-            Self::Int64(v) => JsonValue::Int64(*v),
-            Self::Float64(v) => JsonValue::Float64(*v),
-            Self::Number(v) => JsonValue::Number(v.to_string()),
-            Self::Str(v) => JsonValue::Str(v.to_string()),
-            Self::Object => JsonValue::Object(Vec::new()),
-            Self::Array(len) => {
-                let len = *len as usize;
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(len)
-                    .map_err(|_| Error::Exhausted)?;
-                values.resize(len, JsonValue::Null);
-                JsonValue::Array(values)
-            }
-            Self::Overflow(_) => return Err(corrupt("unexpected AMAX overflow cell")),
-        })
+        Ok(CellRef::from_json(value)?.boxed())
     }
 }
 
@@ -108,24 +75,8 @@ impl Column {
         (start..end).map(|i| (self.coords(i), &self.values[i]))
     }
 
-    pub(crate) fn coords(&self, i: usize) -> &[u32] {
+    fn coords(&self, i: usize) -> &[u32] {
         &self.coordinates[i * self.depth..(i + 1) * self.depth]
-    }
-
-    pub(crate) fn memory_size(&self) -> usize {
-        size_of::<Self>()
-            + self.offsets.capacity() * size_of::<usize>()
-            + self.coordinates.capacity() * size_of::<u32>()
-            + self.values.capacity() * size_of::<Cell>()
-            + self
-                .values
-                .iter()
-                .map(|cell| match cell {
-                    Cell::Str(v) | Cell::Number(v) => v.len(),
-                    Cell::Overflow(v) => v.len(),
-                    _ => 0,
-                })
-                .sum::<usize>()
     }
 }
 

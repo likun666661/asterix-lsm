@@ -7,11 +7,12 @@ use std::ops::Range;
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::codec::{self, Encoding, Values};
+use super::codec::{self, Encoding};
 use super::schema::StepRef;
 use super::shred::PathColumn;
+use super::typed::{Layout, TypedColumn};
 use super::wire::{Input, put_bytes, put_path, put_u32, put_var};
-use super::{Column, JsonValue, PathStep, VariantTag, json::MAX_DEPTH};
+use super::{JsonValue, PathStep, VariantTag, json::MAX_DEPTH};
 use crate::{Error, Result, error::corrupt};
 
 pub const SHARED_BUCKETS: usize = 64;
@@ -266,7 +267,7 @@ impl SharedBucket {
         (0..self.stream_count).map(|i| self.entry(i))
     }
 
-    pub fn lookup(&self, path: &[PathStep], kind: VariantTag) -> Result<Option<Column>> {
+    pub fn lookup(&self, path: &[PathStep], kind: VariantTag) -> Result<Option<TypedColumn>> {
         let bytes = canonical(path);
         let hash = xxh3_64(&bytes);
         let mut bounds = 0..self.stream_count;
@@ -289,7 +290,7 @@ impl SharedBucket {
         Ok(None)
     }
 
-    pub fn column(&self, stream: &Stream, path: &[PathStep]) -> Result<Column> {
+    pub fn column(&self, stream: &Stream, path: &[PathStep]) -> Result<TypedColumn> {
         let depth = path.iter().filter(|step| **step == PathStep::Each).count();
         let mut input = Input(&self.raw[stream.range.clone()]);
         let encoding = Encoding::decode(input.byte()?)?;
@@ -301,8 +302,8 @@ impl SharedBucket {
         if stream.entries > len / (depth + 1) {
             return Err(corrupt("AMAX Shared Data position count"));
         }
-        let mut values = Values::new(input.0, encoding, stream.kind, stream.entries)?;
-        let mut output = Column::new(depth as u8);
+        let dense = depth == 0 && stream.entries == self.rows;
+        let mut output = Layout::new(self.rows, depth as u8, dense);
         let mut row = 0usize;
         let mut coords = vec![0; depth];
         let mut previous = coords.clone();
@@ -321,15 +322,19 @@ impl SharedBucket {
                 return Err(corrupt("unordered AMAX Shared Data coordinates"));
             }
             present_rows += usize::from(index == 0 || delta != 0);
-            output.push(row, &coords, values.next()?);
+            output.push(row, &coords);
             std::mem::swap(&mut coords, &mut previous);
         }
         if stream.present_rows != present_rows {
             return Err(corrupt("AMAX Shared Data presence count"));
         }
         positions.finish()?;
-        values.finish()?;
-        Ok(output)
+        Ok(output.finish(codec::decode_values(
+            input.0,
+            encoding,
+            stream.kind,
+            stream.entries,
+        )?))
     }
 }
 
@@ -348,13 +353,7 @@ pub(crate) fn encode_duplicates(fields: &[(&String, &JsonValue)], depth: usize) 
     Ok(output)
 }
 
-pub(crate) fn decode_duplicates(
-    cell: &super::Cell,
-    depth: usize,
-) -> Result<Vec<(String, JsonValue)>> {
-    let super::Cell::Overflow(bytes) = cell else {
-        return Err(corrupt("AMAX duplicate member cell"));
-    };
+pub(crate) fn decode_duplicates(bytes: &[u8], depth: usize) -> Result<Vec<(String, JsonValue)>> {
     let mut input = Input(bytes);
     let mut fields = Vec::new();
     while !input.0.is_empty() {

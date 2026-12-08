@@ -628,3 +628,370 @@ fn astrsc01_fixture_remains_readable_and_migrates_to_astrsc02() {
         assert_eq!(x.row(0).collect::<Vec<_>>(), [&Cell::Int64(9)]);
     }
 }
+
+#[test]
+fn vector_primitives_match_projection_and_assembly() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs: Vec<_> = (0..320)
+        .map(|row| {
+            let text = if row == 17 {
+                "dead-only"
+            } else if row % 3 == 0 {
+                ""
+            } else if row % 3 == 1 {
+                "en"
+            } else {
+                "雪"
+            };
+            let sparse = match row % 4 {
+                0 => r#","sparse":"en""#,
+                1 => r#","sparse":null"#,
+                2 => r#","sparse":-2"#,
+                _ => "",
+            };
+            let source = format!(
+                r#"{{"s":{row},"dict":"{text}","flat":"text {row:04}","a":["{text}","{text}",null,5],"aa":[[],["{text}",{row}],["en","",5]]{sparse}}}"#
+            );
+            document(row, 1, Some(&source))
+        })
+        .collect();
+    let paths = [
+        vec![field("s")],
+        vec![field("dict")],
+        vec![field("flat")],
+        vec![field("sparse")],
+        vec![field("a"), PathStep::Each],
+        vec![field("aa"), PathStep::Each, PathStep::Each],
+        vec![field("absent")],
+    ];
+
+    // Retain physical values under two dead bits to exercise every execution
+    // path's live mask, including a dictionary entry seen only in a dead row.
+    let typed = dir.path().join("typed");
+    let mut writer = TableWriter::create(&typed, 128).unwrap();
+    let rows: Vec<_> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, doc)| RowMeta {
+            key: doc.key.clone(),
+            seq: doc.seq,
+            live: i != 17 && i != 319,
+        })
+        .collect();
+    let shredded = super::shred::Shredded::from_docs(&docs, 128, PathPolicy::default()).unwrap();
+    writer.append_columns(&rows, shredded).unwrap();
+    writer.finish().unwrap();
+    let table = Table::open(typed, None).unwrap();
+    let leaf = &table.leaves()[0];
+    for (path, encoding) in [
+        (&paths[1], Encoding::Dictionary),
+        (&paths[2], Encoding::Strings),
+        (&paths[4], Encoding::Dictionary),
+        (&paths[5], Encoding::Dictionary),
+    ] {
+        let id = leaf.zero.typed_variant(path, VariantTag::Str).unwrap();
+        assert_eq!(leaf.zero.columns[id].encoding, encoding);
+    }
+    assert_vector_oracle(leaf, &paths);
+
+    // With only the root admitted, every scalar path and array coordinate
+    // comes from a bucket. These rows use ordinary on-disk tombstones.
+    let mut docs = docs;
+    for row in [17, 319] {
+        docs[row].value = None;
+    }
+    let shared = dir.path().join("shared");
+    write(&shared, &docs, 1);
+    let table = Table::open(shared, None).unwrap();
+    let leaf = &table.leaves()[0];
+    assert_eq!(leaf.zero.shared_bucket_count(), SHARED_BUCKETS);
+    for path in &paths[..paths.len() - 1] {
+        assert!(leaf.zero.overflow_may_affect_value(path));
+    }
+    assert_vector_oracle(leaf, &paths);
+
+    let legacy_cases: &[(&[u8], &[Vec<PathStep>])] = &[
+        (
+            include_bytes!("fixtures/astrsc01.amax"),
+            &[
+                vec![field("kept")],
+                vec![field("spill"), field("x")],
+                vec![field("spill"), field("list"), PathStep::Each],
+            ],
+        ),
+        (
+            // Generated with the Stage 6 writer (ead6f31). The items path has
+            // typed tuples and tuples spilled in a root with duplicate items
+            // members. tail paths resolve through an opaque spilled object.
+            include_bytes!("fixtures/astrsc01-typed-vectors.amax"),
+            &[
+                vec![field("items"), PathStep::Each, PathStep::Each],
+                vec![field("tail"), field("str")],
+                vec![field("tail"), field("n")],
+            ],
+        ),
+    ];
+    for (i, (bytes, paths)) in legacy_cases.iter().enumerate() {
+        let legacy = dir.path().join(format!("legacy-{i}"));
+        assert_eq!(&bytes[..8], b"ASTRSC01");
+        std::fs::write(&legacy, bytes).unwrap();
+        let table = Table::open(legacy, None).unwrap();
+        let leaf = &table.leaves()[0];
+        assert!(leaf.zero.legacy_overflow().is_some());
+        assert_vector_oracle(leaf, paths);
+    }
+}
+
+fn assert_vector_oracle(leaf: &Leaf, paths: &[Vec<PathStep>]) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn visit<'a>(value: &'a JsonValue, path: &[PathStep], output: &mut Vec<&'a JsonValue>) {
+        match path.split_first() {
+            None => output.push(value),
+            Some((PathStep::Field(key), rest)) => {
+                if let Some(child) = value.field(key) {
+                    visit(child, rest, output);
+                }
+            }
+            Some((PathStep::Each, rest)) => {
+                if let JsonValue::Array(items) = value {
+                    for child in items {
+                        visit(child, rest, output);
+                    }
+                }
+            }
+        }
+    }
+
+    let rows: Vec<_> = leaf
+        .zero
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| row.live.then_some(i))
+        .collect();
+    let docs = leaf.assemble(&rows).unwrap();
+    let selected: Vec<_> = (0..leaf.zero.rows.len() as u16)
+        .rev()
+        .filter(|row| row % 3 != 0)
+        .flat_map(|row| [row, row])
+        .collect();
+    let selections = [None, Some(selected.as_slice()), Some(&[][..])];
+    for path in paths {
+        let int_projection = leaf.project_variant(path, VariantTag::Int64).unwrap();
+        let str_projection = leaf.project_variant(path, VariantTag::Str).unwrap();
+        let mut ints = Vec::new();
+        let mut strings = Vec::new();
+        for (&row, doc) in rows.iter().zip(&docs) {
+            let mut values = Vec::new();
+            visit(doc.as_ref().unwrap(), path, &mut values);
+            let i: Vec<_> = values
+                .iter()
+                .filter_map(|value| match value {
+                    JsonValue::Int64(value) => Some(*value),
+                    _ => None,
+                })
+                .collect();
+            let s: Vec<_> = values
+                .iter()
+                .filter_map(|value| match value {
+                    JsonValue::Str(value) => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                int_projection.row(row).eq(i
+                    .iter()
+                    .map(|n| Cell::Int64(*n))
+                    .collect::<Vec<_>>()
+                    .iter())
+            );
+            assert!(
+                str_projection
+                    .row(row)
+                    .map(|cell| match cell {
+                        Cell::Str(text) => text.as_ref(),
+                        _ => unreachable!(),
+                    })
+                    .eq(s.iter().copied())
+            );
+            ints.push(i);
+            strings.push(s);
+        }
+        for (lo, hi) in [
+            (None, None),
+            (Some(0), Some(7)),
+            (Some(9), None),
+            (None, Some(-1)),
+            (Some(3), Some(2)),
+            (Some(i64::MIN), Some(i64::MAX)),
+        ] {
+            let expected: Vec<_> = rows
+                .iter()
+                .zip(&ints)
+                .filter(|(_, values)| {
+                    values
+                        .iter()
+                        .any(|&v| lo.is_none_or(|lo| lo <= v) && hi.is_none_or(|hi| v <= hi))
+                })
+                .map(|(&row, _)| row as u16)
+                .collect();
+            assert_eq!(
+                leaf.filter_int64(path, lo, hi).unwrap(),
+                expected,
+                "{path:?}"
+            );
+        }
+        let mut distinct = BTreeSet::new();
+        leaf.visit_distinct_str(path, &mut |key| {
+            assert!(distinct.insert(key.to_owned()), "emitted {key:?} twice");
+        })
+        .unwrap();
+        assert_eq!(
+            distinct,
+            strings.iter().flatten().map(|s| s.to_string()).collect()
+        );
+        for selection in selections {
+            let chosen: Vec<_> = rows
+                .iter()
+                .zip(&strings)
+                .filter(|(row, _)| selection.is_none_or(|s| s.contains(&(**row as u16))))
+                .map(|(_, strings)| strings)
+                .collect();
+            if let Some(selection) = selection {
+                assert_eq!(
+                    leaf.count_nonempty_str_selected(path, selection).unwrap(),
+                    chosen
+                        .iter()
+                        .filter(|s| s.iter().any(|s| !s.is_empty()))
+                        .count(),
+                    "{path:?}"
+                );
+            }
+            for needle in ["en", "", "雪", "a\0雪", "dead-only", "text 0319", "missing"] {
+                assert_eq!(
+                    leaf.count_rows_containing_str(path, needle, selection)
+                        .unwrap(),
+                    chosen.iter().filter(|s| s.contains(&needle)).count(),
+                    "{path:?} contains {needle:?}"
+                );
+            }
+            for null_group in [false, true] {
+                let mut expected = BTreeMap::new();
+                for s in &chosen {
+                    if s.is_empty() && null_group {
+                        *expected.entry(None).or_insert(0) += 1;
+                    }
+                    for &key in *s {
+                        *expected.entry(Some(key.to_owned())).or_insert(0) += 1;
+                    }
+                }
+                let mut groups = BTreeMap::new();
+                leaf.aggregate_str_counts(path, null_group, selection, &mut |key, count| {
+                    *groups.entry(key.map(str::to_owned)).or_insert(0) += count;
+                })
+                .unwrap();
+                assert_eq!(groups, expected, "{path:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn late_materialization_reads_zero_text_bytes_on_empty_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late");
+    let mut writer = TableWriter::create(&path, 32).unwrap();
+    writer
+        .append(&[
+            document(0, 1, Some(r#"{"time_us":1,"text":"skip me"}"#)),
+            document(1, 1, Some(r#"{"time_us":2,"text":"skip me too"}"#)),
+        ])
+        .unwrap();
+    writer
+        .append(&[
+            document(2, 1, Some(r#"{"time_us":10,"text":"read me"}"#)),
+            document(3, 1, Some(r#"{"time_us":20,"text":""}"#)),
+        ])
+        .unwrap();
+    writer.finish().unwrap();
+    let table = Table::open(path, Some(Arc::new(BlockCache::new(1 << 20, 1)))).unwrap();
+    let [leaf0, leaf1] = table.leaves() else {
+        panic!("expected two leaves");
+    };
+    let time = [field("time_us")];
+    let text = [field("text")];
+    let text0 = leaf0.zero.typed_variant(&text, VariantTag::Str).unwrap();
+    let time0 = leaf0.zero.typed_variant(&time, VariantTag::Int64).unwrap();
+    let text1 = leaf1.zero.typed_variant(&text, VariantTag::Str).unwrap();
+    let time1 = leaf1.zero.typed_variant(&time, VariantTag::Int64).unwrap();
+
+    let selected = leaf0.filter_int64(&time, Some(10), None).unwrap();
+    assert!(selected.is_empty());
+    assert_eq!(
+        leaf0.count_nonempty_str_selected(&text, &selected).unwrap(),
+        0
+    );
+    assert_eq!(leaf0.column_bytes_read(time0), 0);
+    assert_eq!(leaf0.column_bytes_read(text0), 0);
+
+    // A second empty selection passes the zone map and requires a page scan.
+    let selected = leaf1.filter_int64(&time, Some(15), Some(15)).unwrap();
+    assert!(selected.is_empty());
+    assert!(leaf1.column_bytes_read(time1) > 0);
+    assert_eq!(
+        leaf1.count_nonempty_str_selected(&text, &selected).unwrap(),
+        0
+    );
+    assert_eq!(leaf1.column_bytes_read(text1), 0);
+
+    let selected = leaf1.filter_int64(&time, Some(10), None).unwrap();
+    assert_eq!(selected, [0, 1]);
+    assert_eq!(
+        leaf1.count_nonempty_str_selected(&text, &selected).unwrap(),
+        1
+    );
+    assert!(leaf1.column_bytes_read(text1) > 0);
+}
+
+#[test]
+fn dictionary_pages_stay_compact_in_block_cache() {
+    use super::typed::TypedValues;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dictionary");
+    let docs: Vec<_> = (0..MAX_LEAF_ROWS as u32)
+        .map(|row| {
+            let key = if row % 2 == 0 {
+                "repeated first key"
+            } else {
+                "repeated second key"
+            };
+            document(row, 1, Some(&format!(r#"{{"key":"{key}"}}"#)))
+        })
+        .collect();
+    write(&path, &docs, 32);
+    // Fits one u32 code per row and the dictionary. In the old layout even
+    // the per-row Cell headers alone exceed this budget.
+    let cache = Arc::new(BlockCache::new(20 << 10, 1));
+    let table = Table::open(path, Some(cache)).unwrap();
+    let leaf = &table.leaves()[0];
+    let id = leaf
+        .zero
+        .typed_variant(&[field("key")], VariantTag::Str)
+        .unwrap();
+    let page = leaf.read(id, crate::ReadOrigin::Query).unwrap();
+    let TypedValues::DictStrings(dict) = &page.values else {
+        panic!("dictionary expanded");
+    };
+    assert_eq!(dict.len(), 2);
+    assert_eq!(dict.codes.len(), MAX_LEAF_ROWS);
+    assert!(page.offsets.is_empty());
+    assert_eq!(page.range(101), 101..102);
+    assert!(page.memory_size() >= MAX_LEAF_ROWS * size_of::<u32>() + 37);
+    assert!(page.memory_size() < 17 << 10);
+    leaf.reset_read_stats();
+    let warm = leaf.read(id, crate::ReadOrigin::Query).unwrap();
+    assert!(Arc::ptr_eq(&page, &warm));
+    assert_eq!(leaf.column_bytes_read(id), 0);
+}

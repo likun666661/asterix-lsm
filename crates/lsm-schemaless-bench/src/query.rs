@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use lsm_engine::ColumnarScanOptions;
-use lsm_engine::schemaless::{Cell, PathStep, Table, VariantTag};
+use lsm_engine::schemaless::{ExactStringSet, PathStep, Table, VariantTag};
 use lsm_jsonbench::{BlueskyDataset, RAW_JSON};
 use serde_json::{Value, json};
 
@@ -89,65 +89,65 @@ impl Aggregate {
     }
 }
 
-fn amax(table: &Table, query: usize, path: &[PathStep]) -> Result<(Answer, usize)> {
+#[derive(Default)]
+struct LeafSkips {
+    zone_map: u64,
+    empty_selection: u64,
+}
+
+fn amax(table: &Table, query: usize, path: &[PathStep]) -> Result<(Answer, LeafSkips)> {
     let mut result = Aggregate::default();
+    let mut distinct = ExactStringSet::default();
     let time = [PathStep::field("time_us")];
-    let mut pruned = 0;
+    let mut skipped = LeafSkips::default();
     for leaf in table.leaves() {
-        if (query == 2 && !leaf.zero.may_contain_int(&time, Some(THRESHOLD), None))
-            || (query == 3 && !leaf.zero.may_contain_str(path, "en"))
-        {
-            pruned += 1;
-            continue;
-        }
-        if query == 6 {
-            result.add_group("str", leaf.count_variant(path, VariantTag::Str)? as u64);
-            result.add_group(
-                "object",
-                leaf.count_variant(path, VariantTag::Object)? as u64,
-            );
-            continue;
-        }
-        let strings = leaf.project_variant(path, VariantTag::Str)?;
-        let time = (query == 2)
-            .then(|| leaf.project_variant(&time, VariantTag::Int64))
-            .transpose()?;
-        for (row, meta) in leaf.zero.rows.iter().enumerate() {
-            if !meta.live {
-                continue;
+        match query {
+            0 | 4 | 5 => {
+                leaf.aggregate_str_counts(path, query == 0, None, &mut |key, count| {
+                    if let Some(key) = key {
+                        result.add_group(key, count);
+                    } else {
+                        result.null_group += count;
+                    }
+                })?;
             }
-            let mut strings = strings.row(row).map(|cell| {
-                let Cell::Str(value) = cell else {
-                    unreachable!()
-                };
-                value.as_ref()
-            });
-            match query {
-                0 => result.group(strings.next()),
-                1 => {
-                    if let Some(value) = strings.next() {
-                        result.did(value);
-                    }
-                }
-                2 => {
-                    let time = time.as_ref().unwrap().row(row).next();
-                    if matches!(time, Some(Cell::Int64(value)) if *value >= THRESHOLD)
-                        && strings.next().is_some_and(|text| !text.is_empty())
-                    {
-                        result.count += 1;
-                    }
-                }
-                3 => result.count += u64::from(strings.any(|lang| lang == "en")),
-                4 | 5 => {
-                    for value in strings {
-                        result.group(Some(value));
-                    }
-                }
-                _ => unreachable!(),
+            1 => {
+                leaf.visit_distinct_str(path, &mut |text| {
+                    distinct.insert(text);
+                })?;
             }
+            2 => {
+                if !leaf.zero.may_contain_int(&time, Some(THRESHOLD), None) {
+                    skipped.zone_map += 1;
+                    continue;
+                }
+                let selected = leaf.filter_int64(&time, Some(THRESHOLD), None)?;
+                skipped.empty_selection += u64::from(selected.is_empty());
+                result.count += leaf.count_nonempty_str_selected(path, &selected)? as u64;
+            }
+            3 => {
+                if !leaf.zero.may_contain_str(path, "en") {
+                    skipped.zone_map += 1;
+                    continue;
+                }
+                result.count += leaf.count_rows_containing_str(path, "en", None)? as u64;
+            }
+            6 => {
+                result.add_group("str", leaf.count_variant(path, VariantTag::Str)? as u64);
+                result.add_group(
+                    "object",
+                    leaf.count_variant(path, VariantTag::Object)? as u64,
+                );
+            }
+            _ => unreachable!(),
         }
     }
-    Ok((result.answer(query), pruned))
+    let answer = if query == 1 {
+        vec![vec![json!(distinct.len())]]
+    } else {
+        result.answer(query)
+    };
+    Ok((answer, skipped))
 }
 
 fn pax(db: &BlueskyDataset, query: usize, path: &[PathStep]) -> Result<(Answer, u64, u64)> {
@@ -203,6 +203,13 @@ fn pax(db: &BlueskyDataset, query: usize, path: &[PathStep]) -> Result<(Answer, 
 
 pub fn measure(work: &Path, with_pax: bool) -> Result<()> {
     let mut samples = csv::Writer::from_path(work.join("rust-queries.csv"))?;
+    let mut late = csv::Writer::from_path(work.join("rust-sq3-late-materialization.csv"))?;
+    late.write_record([
+        "pair",
+        "cache",
+        "empty_selection_leaves",
+        "text_page_bytes_read",
+    ])?;
     let am_cache = cache();
     let table = Table::open(work.join("live.amax"), Some(am_cache.clone()))?;
     let db = with_pax
@@ -224,16 +231,42 @@ pub fn measure(work: &Path, with_pax: bool) -> Result<()> {
                     db.clear_block_caches();
                 }
                 for state in ["cold", "warm"] {
+                    if engine == 0 && query == 2 {
+                        for leaf in table.leaves() {
+                            leaf.reset_read_stats();
+                        }
+                    }
                     am_cache.take_tuner_read_window();
                     let start = Instant::now();
-                    let (answer, bytes, pruned) = if engine == 0 {
-                        let (answer, pruned) = amax(&table, query, path)?;
+                    let (answer, bytes, pruned, empty_selection) = if engine == 0 {
+                        let (answer, skipped) = amax(&table, query, path)?;
                         let bytes = am_cache.take_tuner_read_window().query.disk_bytes;
-                        (answer, bytes, pruned as u64)
+                        (answer, bytes, skipped.zone_map, skipped.empty_selection)
                     } else {
-                        pax(db.as_ref().unwrap(), query, path)?
+                        let (answer, bytes, pruned) = pax(db.as_ref().unwrap(), query, path)?;
+                        (answer, bytes, pruned, 0)
                     };
                     let ms = elapsed(start);
+                    if engine == 0 && query == 2 {
+                        let text_bytes = table
+                            .leaves()
+                            .iter()
+                            .map(|leaf| {
+                                leaf.zero
+                                    .schema
+                                    .variants(path)
+                                    .filter(|&(kind, _)| kind == VariantTag::Str)
+                                    .map(|(_, column)| leaf.column_bytes_read(column))
+                                    .sum::<u64>()
+                            })
+                            .sum::<u64>();
+                        late.write_record([
+                            &pair.to_string(),
+                            state,
+                            &empty_selection.to_string(),
+                            &text_bytes.to_string(),
+                        ])?;
+                    }
                     let total: u64 = answer
                         .iter()
                         .map(|row| row.last().unwrap().as_u64().unwrap())
@@ -263,6 +296,7 @@ pub fn measure(work: &Path, with_pax: bool) -> Result<()> {
             answers[engine].push(result);
         }
     }
+    late.flush()?;
     if let Some(db) = db {
         db.close()?;
     }
