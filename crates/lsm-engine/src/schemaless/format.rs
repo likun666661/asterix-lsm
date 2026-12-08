@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-use super::codec::{self, DecodePage, Encoding};
+use super::codec::{self, DecodePage, Encoding, LevelEncoding};
 use super::key_seq::KeySeqBlock;
 use super::overflow::OverflowIndex;
 use super::schema::StepRef;
@@ -23,7 +23,6 @@ use crate::bitmap::DeleteBitmap;
 use crate::cache::{CacheTree, CachedBlock};
 use crate::{BlockCache, Error, ReadOrigin, Result, error::corrupt};
 
-const MAGIC: &[u8] = b"ASTRSC03";
 const HEADER: u64 = 16;
 const MAX_PAGE_ZERO: usize = 64 << 20;
 const MAX_WIRE_PAGE: usize = 512 << 20;
@@ -35,6 +34,20 @@ enum Version {
     V1,
     V2,
     V3,
+    V4,
+}
+
+impl Version {
+    fn has_key_block(self) -> bool {
+        matches!(self, Self::V3 | Self::V4)
+    }
+
+    fn level_encoding(self) -> LevelEncoding {
+        match self {
+            Self::V4 => LevelEncoding::ArrayDelimiter,
+            _ => LevelEncoding::RepCoords,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +55,7 @@ pub struct TableOptions {
     pub max_dynamic_paths: usize,
     pub max_leaf_rows: usize,
     pub path_policy: PathPolicy,
+    pub level_encoding: LevelEncoding,
 }
 
 impl Default for TableOptions {
@@ -50,6 +64,7 @@ impl Default for TableOptions {
             max_dynamic_paths: DEFAULT_MAX_DYNAMIC_PATHS,
             max_leaf_rows: DEFAULT_MAX_LEAF_ROWS,
             path_policy: PathPolicy::default(),
+            level_encoding: LevelEncoding::default(),
         }
     }
 }
@@ -254,6 +269,7 @@ impl MutableBitmap {
 struct TableFile {
     file: File,
     cache: CacheTree,
+    levels: LevelEncoding,
 }
 
 impl Drop for TableFile {
@@ -355,6 +371,22 @@ impl Leaf {
         Ok(Arc::new(self.read(col, ReadOrigin::Query)?.boxed()))
     }
 
+    /// Raw and on-disk structural stream bytes for one column page.
+    /// Wire sizes include stream framing and exclude page-level headers and CRC.
+    pub fn column_structure_bytes(&self, col: ColumnId) -> Result<(usize, usize)> {
+        let meta = self
+            .zero
+            .columns
+            .get(col)
+            .ok_or(Error::InvalidConfig("unknown AMAX column"))?;
+        if meta.wire_size == 0 {
+            return Ok((0, 0));
+        }
+        let mut bytes = vec![0; meta.wire_size];
+        self.file.file.read_exact_at(&mut bytes, meta.offset)?;
+        codec::structure_bytes(&bytes, meta.raw_size, meta.max_rep, self.file.levels)
+    }
+
     pub(crate) fn read(&self, col: ColumnId, origin: ReadOrigin) -> Result<Arc<TypedColumn>> {
         let meta = self
             .zero
@@ -388,6 +420,7 @@ impl Leaf {
                 encoding: meta.encoding,
                 count: meta.present_count,
                 raw_size: meta.raw_size,
+                levels: self.file.levels,
             },
         )?);
         if let Some(cache) = cache {
@@ -443,7 +476,7 @@ impl Leaf {
     }
 }
 
-/// One sorted, immutable run. ASTRSC03 opens only the Page Zero meta headers.
+/// One sorted, immutable run. ASTRSC03 and later open only Page Zero meta headers.
 /// Key/sequence blocks and column pages are read and cached on demand.
 pub struct Table {
     file: Arc<TableFile>,
@@ -461,7 +494,8 @@ impl Table {
         let version = match &header[..8] {
             b"ASTRSC01" => Version::V1,
             b"ASTRSC02" => Version::V2,
-            MAGIC => Version::V3,
+            b"ASTRSC03" => Version::V3,
+            b"ASTRSC04" => Version::V4,
             _ => return Err(corrupt("AMAX file magic")),
         };
         if u64::from_le_bytes(header[8..].try_into().unwrap()) != bytes {
@@ -470,6 +504,7 @@ impl Table {
         let file = Arc::new(TableFile {
             file,
             cache: CacheTree::new(cache, false)?,
+            levels: version.level_encoding(),
         });
         let mut offset = HEADER;
         let mut first_pos = 0;
@@ -621,7 +656,11 @@ impl TableWriter {
             options,
             failed: false,
         };
-        writer.file().write_all(MAGIC)?;
+        let magic = match options.level_encoding {
+            LevelEncoding::RepCoords => b"ASTRSC03",
+            LevelEncoding::ArrayDelimiter => b"ASTRSC04",
+        };
+        writer.file().write_all(magic)?;
         writer.file().write_all(&0u64.to_le_bytes())?;
         Ok(writer)
     }
@@ -714,7 +753,13 @@ impl TableWriter {
             let (wire, raw, tag) = if column.values.is_empty() {
                 (0, 0, 255)
             } else {
-                let encoded = codec::encode(column, rows.len(), max_def, kind)?;
+                let encoded = codec::encode(
+                    column,
+                    rows.len(),
+                    max_def,
+                    kind,
+                    self.options.level_encoding,
+                )?;
                 let wire_size = encoded.bytes.len();
                 if wire_size > MAX_WIRE_PAGE {
                     return Err(Error::RecordTooLarge(MAX_WIRE_PAGE));
@@ -828,7 +873,7 @@ fn read_zero(
     pos: u64,
     version: Version,
 ) -> Result<(PageZero, u64)> {
-    let prefix_len = if version == Version::V3 { 8 } else { 4 };
+    let prefix_len = if version.has_key_block() { 8 } else { 4 };
     if end - offset < prefix_len as u64 {
         return Err(corrupt("truncated AMAX Page Zero length"));
     }
@@ -838,7 +883,7 @@ fn read_zero(
     let mut sizes = Input(&prefix[..prefix_len]);
     let wire_size = sizes.u32()?;
     let max_wire = MAX_PAGE_ZERO
-        + if version == Version::V3 {
+        + if version.has_key_block() {
             FRAME_OVERHEAD
         } else {
             0
@@ -850,7 +895,7 @@ fn read_zero(
     file.read_exact_at(&mut wire, start)?;
     let data = start + wire_size as u64;
     let header_bytes = prefix_len + wire_size;
-    if version == Version::V3 {
+    if version.has_key_block() {
         let raw_size = sizes.u32()?;
         if raw_size > MAX_PAGE_ZERO {
             return Err(corrupt("AMAX meta header raw size"));
@@ -871,7 +916,7 @@ fn decode_zero(
     header_bytes: usize,
 ) -> Result<(PageZero, u64)> {
     let legacy = version == Version::V1;
-    let (body, key_block, data) = if version == Version::V3 {
+    let (body, key_block, data) = if version.has_key_block() {
         let (body, directory) = body
             .split_last_chunk::<16>()
             .ok_or_else(|| corrupt("missing AMAX key block directory"))?;
@@ -898,7 +943,7 @@ fn decode_zero(
     let mut input = Input(body);
     let first_pos = input.u64()?;
     let count = input.u32()?;
-    let max_rows = if version == Version::V3 {
+    let max_rows = if version.has_key_block() {
         MAX_LEAF_ROWS_LIMIT
     } else {
         DEFAULT_MAX_LEAF_ROWS
@@ -906,7 +951,7 @@ fn decode_zero(
     if !(1..=max_rows).contains(&count) || first_pos != pos {
         return Err(corrupt("AMAX leaf ordinals"));
     }
-    let declared_live = if version == Version::V3 {
+    let declared_live = if version.has_key_block() {
         Some(input.u32()?)
     } else {
         None

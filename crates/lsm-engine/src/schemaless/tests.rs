@@ -53,6 +53,41 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
     #[test]
+    fn ad_heterogeneous_nested_arrays_round_trip(
+        values in proptest::collection::vec(mixed_json(), 2..12),
+        leaf_rows in 1usize..=8,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ad");
+        let docs: Vec<_> = values.into_iter().enumerate().map(|(i, value)| Document {
+            key: i.to_be_bytes().to_vec(),
+            seq: i as u64,
+            value: Some(JsonValue::Array(vec![
+                JsonValue::Array(vec![JsonValue::Array(vec![value.clone(), JsonValue::Null])]),
+                JsonValue::Object(vec![("v".into(), value)]),
+                JsonValue::Str("union".into()),
+            ])),
+        }).collect();
+        let mut writer = TableWriter::create_with_options(&path, TableOptions {
+            max_leaf_rows: leaf_rows,
+            ..TableOptions::default()
+        }).unwrap();
+        writer.append(&docs).unwrap();
+        writer.finish().unwrap();
+        let table = Table::open(path, None).unwrap();
+        for leaf in table.leaves() {
+            prop_assert!(leaf.zero.columns.iter().any(|col| col.max_rep >= 3 && col.present_count > 0));
+            let rows: Vec<_> = (0..leaf.zero.row_count).collect();
+            let actual = leaf.assemble(&rows).unwrap();
+            prop_assert_eq!(actual.len(), rows.len());
+            for (row, value) in rows.into_iter().zip(actual) {
+                let expected = docs[leaf.zero.first_pos as usize + row].value.as_ref().unwrap();
+                prop_assert!(value.unwrap().semantic_eq(expected));
+            }
+        }
+    }
+
+    #[test]
     fn heterogeneous_json_text_and_amax_round_trip(
         values in proptest::collection::vec(mixed_json(), 1..12),
         limit in 4usize..=16,
@@ -602,7 +637,7 @@ fn cross_run_compaction_promotes_and_demotes_surviving_paths() {
 }
 
 #[test]
-fn frozen_astrsc01_and_astrsc02_support_point_reads_and_migration() {
+fn four_generations_support_point_reads_vector_queries_and_migration() {
     // V1 comes from ce5244e. V2 was produced by the pre-Stage 6.7 writer
     // compacting the V1 fixture with max_dynamic_paths = 2.
     let dir = tempfile::tempdir().unwrap();
@@ -629,7 +664,7 @@ fn frozen_astrsc01_and_astrsc02_support_point_reads_and_migration() {
             magic == b"ASTRSC02"
         );
         compact(&[&old], &new, 2).unwrap();
-        assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC03");
+        assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC04");
         let new = Table::open(new, None).unwrap();
         for table in [&old, &new] {
             let leaf = &table.leaves()[0];
@@ -658,6 +693,61 @@ fn frozen_astrsc01_and_astrsc02_support_point_reads_and_migration() {
             let path = [field("spill"), field("x")];
             assert_eq!(leaf.filter_int64(&path, Some(9), Some(9)).unwrap(), [0]);
             assert_eq!(leaf.count_variant(&path, VariantTag::Int64).unwrap(), 1);
+        }
+    }
+
+    // Frozen with the Stage 6.7 writer at 464e2cf, before ASTRSC04.
+    let fixture = include_bytes!("fixtures/astrsc03.amax");
+    assert_eq!(&fixture[..8], b"ASTRSC03");
+    let docs = astrsc03_documents();
+    let legacy = dir.path().join("legacy-writer");
+    let mut writer = TableWriter::create_with_options(
+        &legacy,
+        TableOptions {
+            max_dynamic_paths: 64,
+            level_encoding: LevelEncoding::RepCoords,
+            ..TableOptions::default()
+        },
+    )
+    .unwrap();
+    writer.append(&docs).unwrap();
+    writer.finish().unwrap();
+    assert_eq!(&std::fs::read(&legacy).unwrap(), fixture);
+
+    let old = dir.path().join("ASTRSC03");
+    std::fs::write(&old, fixture).unwrap();
+    let old = Table::open(old, None).unwrap();
+    let new = dir.path().join("ASTRSC04");
+    compact(&[&old], &new, 64).unwrap();
+    assert_eq!(&std::fs::read(&new).unwrap()[..8], b"ASTRSC04");
+    let new = Table::open(new, None).unwrap();
+    for table in [&old, &new] {
+        let leaf = &table.leaves()[0];
+        assert!(leaf.zero.key_seq_block_bytes() > 0);
+        leaf.reset_read_stats();
+        let a = [PathStep::field("a"), PathStep::Each];
+        let b = [PathStep::field("b"), PathStep::Each, PathStep::Each];
+        assert_eq!(leaf.count_variant(&a, VariantTag::Object).unwrap(), 4);
+        assert_eq!(leaf.count_rows_containing_str(&a, "y", None).unwrap(), 1);
+        assert_eq!(leaf.filter_int64(&b, Some(2), Some(3)).unwrap(), [0, 1]);
+        assert_eq!(leaf.key_seq_bytes_read(), 0);
+        for (ordinal, doc) in docs.iter().enumerate() {
+            assert_eq!(
+                table.lookup_key(&doc.key).unwrap(),
+                Some((
+                    0,
+                    LookupHit {
+                        ordinal,
+                        seq: doc.seq,
+                        live: doc.value.is_some()
+                    }
+                ))
+            );
+            match (table.get_document(&doc.key).unwrap(), &doc.value) {
+                (Some(actual), Some(expected)) => assert!(actual.semantic_eq(expected)),
+                (None, None) => {}
+                pair => panic!("{pair:?}"),
+            }
         }
     }
 }
@@ -1267,4 +1357,164 @@ fn analytical_scans_do_not_read_key_seq_blocks() {
         table.lookup_key(&docs[0].key),
         Err(crate::Error::Corruption(_))
     ));
+}
+
+fn astrsc03_documents() -> [Document; 4] {
+    [
+        document(
+            1,
+            11,
+            Some(r#"{"a":["x",{"v":7},"y",{}],"b":[[],[0,1],[],[2]],"kept":5}"#),
+        ),
+        document(2, 12, Some(r#"{"a":[{},{"v":0}],"b":[[3],[]],"kept":6}"#)),
+        document(3, 13, Some(r#"{"a":[],"b":[[]]}"#)),
+        document(4, 14, None),
+    ]
+}
+
+#[test]
+fn ad_nested_arrays_empty_rows_sparse_unions_and_all_depths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ad");
+    let mut docs = vec![
+        document(
+            1,
+            1,
+            Some(r#"{"a":[1,2,3],"b":[[],[7],[],[8,9]],"c":[[[1,2],[]],[],[[3]]]}"#),
+        ),
+        document(2, 2, Some(r#"{"a":[],"b":[[]],"c":[[],[[]],[]]}"#)),
+        document(3, 3, Some(r#"{"a":[null,true,0],"b":[],"c":[]}"#)),
+        document(4, 4, None),
+        document(5, 5, Some(r#"{"u":["first",{"f":0},null,"last",{"f":1}]}"#)),
+    ];
+    let mut union = vec![JsonValue::Null; 100_001];
+    union[0] = JsonValue::Str("first".into());
+    union[50_000] = json(r#"{"f":42}"#);
+    union[100_000] = JsonValue::Str("last".into());
+    docs.push(Document {
+        key: 6u32.to_be_bytes().to_vec(),
+        seq: 6,
+        value: Some(JsonValue::Object(vec![(
+            "u".into(),
+            JsonValue::Array(union),
+        )])),
+    });
+    write(&path, &docs, 128);
+    assert_eq!(&std::fs::read(&path).unwrap()[..8], b"ASTRSC04");
+    let table = Table::open(path, None).unwrap();
+    let leaf = &table.leaves()[0];
+    let u = [field("u"), PathStep::Each];
+    let col = leaf.zero.typed_variant(&u, VariantTag::Str).unwrap();
+    let (raw, wire) = leaf.column_structure_bytes(col).unwrap();
+    assert!(raw < 64 && wire < 64, "AD raw {raw} B, wire {wire} B");
+    let sparse = leaf.read_column(col).unwrap();
+    assert_eq!(
+        sparse
+            .row(5)
+            .map(|(coords, _)| coords[0])
+            .collect::<Vec<_>>(),
+        [0, 100_000]
+    );
+    let rows: Vec<_> = (0..docs.len()).collect();
+    for (doc, actual) in docs.iter().zip(leaf.assemble(&rows).unwrap()) {
+        match (&doc.value, actual) {
+            (Some(expected), Some(actual)) => assert!(actual.semantic_eq(expected)),
+            (None, None) => {}
+            pair => panic!("{pair:?}"),
+        }
+    }
+
+    for depth in 1..=128 {
+        let mut column = Column::new(depth);
+        let origin = vec![0; usize::from(depth)];
+        let mut far = vec![100_000; usize::from(depth)];
+        far[usize::from(depth) - 1] = u32::MAX - 1;
+        column.push(2, &origin, Cell::Null);
+        column.push(2, &far, Cell::Null);
+        column.push(7, &origin, Cell::Null);
+        let page = codec::encode(
+            &column,
+            10,
+            depth + 1,
+            Some(VariantTag::Null),
+            LevelEncoding::ArrayDelimiter,
+        )
+        .unwrap();
+        let decoded = codec::decode(
+            &page.bytes,
+            codec::DecodePage {
+                rows: 10,
+                max_def: depth + 1,
+                max_rep: depth,
+                kind: Some(VariantTag::Null),
+                encoding: page.encoding,
+                count: 3,
+                raw_size: page.raw_size,
+                levels: LevelEncoding::ArrayDelimiter,
+            },
+        )
+        .unwrap();
+        assert_eq!(decoded.offsets, [0, 0, 0, 2, 2, 2, 2, 2, 3, 3, 3]);
+        assert_eq!(decoded.boxed().coordinates, column.coordinates);
+    }
+}
+
+#[test]
+fn ad_corrupt_runs_are_rejected() {
+    use super::wire::{put_bytes, put_var};
+    use crate::Error;
+
+    for (reason, runs) in [
+        ("missing row terminator", vec![(3, 1)]),
+        ("too few rows", vec![(3, 1), (0, 1)]),
+        ("too many rows", vec![(3, 1), (0, u64::MAX)]),
+        ("symbols after the last row", vec![(3, 1), (0, 2), (2, 1)]),
+        ("invalid symbol", vec![(4, 1), (0, 2)]),
+        ("zero-length run", vec![(2, 0), (3, 1), (0, 2)]),
+        (
+            "oversized coordinate run",
+            vec![(2, u64::MAX), (3, 1), (0, 2)],
+        ),
+        (
+            "outer coordinate overflow",
+            vec![(1, u64::from(u32::MAX)), (1, 1), (3, 1), (0, 2)],
+        ),
+        (
+            "present coordinate overflow",
+            vec![(2, u64::from(u32::MAX)), (3, 1), (0, 2)],
+        ),
+        ("excess values", vec![(3, u64::from(u32::MAX)), (0, 2)]),
+        ("missing value", vec![(0, 2)]),
+    ] {
+        let mut levels = Vec::new();
+        for (sym, length) in runs {
+            levels.push(sym);
+            put_var(&mut levels, length);
+        }
+        // Use valid frame lengths, metadata, values and CRC so these failures
+        // exercise the AD automaton itself.
+        let mut bytes = Vec::new();
+        put_var(&mut bytes, levels.len() as u64);
+        bytes.push(0);
+        put_bytes(&mut bytes, &levels);
+        bytes.extend_from_slice(&[0, 0, 0]); // Empty LevelsOnly value frame.
+        bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+        let decoded = codec::decode(
+            &bytes,
+            codec::DecodePage {
+                rows: 2,
+                max_def: 3,
+                max_rep: 2,
+                kind: Some(VariantTag::Null),
+                encoding: Encoding::LevelsOnly,
+                count: 1,
+                raw_size: levels.len(),
+                levels: LevelEncoding::ArrayDelimiter,
+            },
+        );
+        assert!(
+            matches!(decoded, Err(Error::Corruption(_))),
+            "{reason}: {decoded:?}"
+        );
+    }
 }

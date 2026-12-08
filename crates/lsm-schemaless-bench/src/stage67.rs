@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lsm_engine::BlockCache;
-use lsm_engine::schemaless::{JsonValue, LookupHit, Table, TableOptions, compact_with_options};
+use lsm_engine::schemaless::{
+    JsonValue, LevelEncoding, LookupHit, Table, TableOptions, compact_with_options,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::{DELETES, LIVE, NATIVE, Result, cache, elapsed, flush, query, rows};
+use crate::{DELETES, LIVE, NATIVE, Result, cache, elapsed, flush_with_levels, query, rows};
 
 const LEAF_SIZES: [usize; 3] = [4096, 15000, 32768];
 const PHYSICAL_ROWS: usize = 989_399;
@@ -58,7 +60,7 @@ pub fn run(source: &Path, work: &Path) -> Result<()> {
     }
     footprint.flush()?;
 
-    flush(source, work)?;
+    flush_with_levels(source, work, LevelEncoding::RepCoords)?;
     let paths = fs::read_dir(work.join("runs"))?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<BTreeSet<_>>>()?;
@@ -95,6 +97,7 @@ pub fn run(source: &Path, work: &Path) -> Result<()> {
         let output = work.join(format!("live-{max_leaf_rows}.amax"));
         let options = TableOptions {
             max_leaf_rows,
+            level_encoding: LevelEncoding::RepCoords,
             ..TableOptions::default()
         };
         let text = lsm_engine::schemaless::json_text_operations();

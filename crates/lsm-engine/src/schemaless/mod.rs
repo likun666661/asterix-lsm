@@ -22,7 +22,7 @@ mod wire;
 pub(crate) use typed::TypedColumn;
 
 pub use assemble::{Projection, ScalarProjection};
-pub use codec::Encoding;
+pub use codec::{Encoding, LevelEncoding};
 pub use distinct::ExactStringSet;
 pub use format::{
     ColumnMeta, DEFAULT_MAX_LEAF_ROWS, Leaf, LookupHit, MAX_LEAF_ROWS_LIMIT, MutableBitmap,

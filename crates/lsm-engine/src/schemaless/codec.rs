@@ -1,12 +1,28 @@
 use std::collections::HashMap;
 
+use super::json::MAX_DEPTH;
 use super::typed::{DictBytes, FlatBytes, Layout, TypedColumn, TypedValues};
-use super::wire::{Input, put_bytes, put_var};
+use super::wire::{Input, check_crc, put_bytes, put_var};
 use super::{Cell, Column, VariantTag};
 use crate::{Error, Result, error::corrupt};
 
 const MAX_STREAM_BYTES: usize = 256 << 20;
 pub(crate) const MAX_ENTRIES: usize = 8 << 20;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LevelEncoding {
+    /// ASTRSC04: one array delimiter stream for repeated columns.
+    #[default]
+    ArrayDelimiter,
+    /// ASTRSC03: separate definition, repetition and coordinate streams.
+    RepCoords,
+}
+
+impl LevelEncoding {
+    fn uses_ad(self, depth: usize) -> bool {
+        self == Self::ArrayDelimiter && depth != 0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -96,7 +112,31 @@ pub(crate) fn encode(
     rows: usize,
     max_def: u8,
     kind: Option<VariantTag>,
+    levels: LevelEncoding,
 ) -> Result<Encoded> {
+    let mut bytes = Vec::new();
+    let mut raw_size = if levels.uses_ad(column.depth) {
+        pack(&mut bytes, &encode_ad(column, rows)?)?
+    } else {
+        encode_legacy_levels(&mut bytes, column, rows, max_def)?
+    };
+    let mut values = Vec::new();
+    let encoding = encode_values(&mut values, &column.values, kind);
+    raw_size += pack(&mut bytes, &values)?;
+    bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+    Ok(Encoded {
+        bytes,
+        raw_size,
+        encoding,
+    })
+}
+
+fn encode_legacy_levels(
+    bytes: &mut Vec<u8>,
+    column: &Column,
+    rows: usize,
+    max_def: u8,
+) -> Result<usize> {
     let mut definition = Runs::default();
     let mut repetition = Runs::default();
     let mut coordinates = Vec::new();
@@ -135,22 +175,53 @@ pub(crate) fn encode(
     if entries > MAX_ENTRIES {
         return Err(Error::RecordTooLarge(MAX_ENTRIES));
     }
-    let mut bytes = Vec::new();
-    put_var(&mut bytes, entries as u64);
-    let mut raw_size = pack(&mut bytes, &definition.finish())?;
+    put_var(bytes, entries as u64);
+    let mut raw_size = pack(bytes, &definition.finish())?;
     if column.depth != 0 {
-        raw_size += pack(&mut bytes, &repetition.finish())?;
-        raw_size += pack(&mut bytes, &coordinates)?;
+        raw_size += pack(bytes, &repetition.finish())?;
+        raw_size += pack(bytes, &coordinates)?;
     }
-    let mut values = Vec::new();
-    let encoding = encode_values(&mut values, &column.values, kind);
-    raw_size += pack(&mut bytes, &values)?;
-    bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
-    Ok(Encoded {
-        bytes,
-        raw_size,
-        encoding,
-    })
+    Ok(raw_size)
+}
+
+fn encode_ad(column: &Column, rows: usize) -> Result<Vec<u8>> {
+    if column.values.len() > MAX_ENTRIES {
+        return Err(Error::RecordTooLarge(MAX_ENTRIES));
+    }
+    let depth = column.depth;
+    let inner = depth - 1;
+    let origin = [0; MAX_DEPTH];
+    let mut runs = Runs::default();
+    // At depth d, 0 ends a row, 1..d advances an outer axis and resets
+    // its suffix, d skips an inner position, and d+1 emits a value.
+    // Each run stores a symbol byte and a varint count.
+    for row in 0..rows {
+        let mut previous = &origin[..depth];
+        let mut next_inner = 0;
+        for (coords, _) in column.row(row) {
+            // The first changing outer axis advances from its old index.
+            // Every deeper axis starts at zero after that delimiter.
+            if let Some(axis) = previous[..inner]
+                .iter()
+                .zip(&coords[..inner])
+                .position(|(a, b)| a != b)
+            {
+                runs.extend(axis as u8 + 1, coords[axis] - previous[axis]);
+                for (axis, &coord) in coords.iter().enumerate().take(inner).skip(axis + 1) {
+                    runs.extend(axis as u8 + 1, coord);
+                }
+                next_inner = 0;
+            }
+            runs.extend(depth as u8, coords[inner] - next_inner);
+            runs.push(depth as u8 + 1);
+            next_inner = coords[inner]
+                .checked_add(1)
+                .ok_or_else(|| corrupt("AMAX coordinate overflow"))?;
+            previous = coords;
+        }
+        runs.push(0);
+    }
+    Ok(runs.finish())
 }
 
 pub(crate) fn encode_values(
@@ -278,13 +349,19 @@ impl Runs {
     }
 
     fn push(&mut self, value: u8) {
-        if value == self.value {
-            self.count += 1;
-        } else {
+        self.extend(value, 1);
+    }
+
+    fn extend(&mut self, value: u8, count: u32) {
+        if count == 0 {
+            return;
+        }
+        if value != self.value {
             self.flush();
-            self.count = 1;
+            self.count = 0;
             self.value = value;
         }
+        self.count += u64::from(count);
     }
 
     fn finish(mut self) -> Vec<u8> {
@@ -310,14 +387,19 @@ impl<'a> RunReader<'a> {
 
     fn next(&mut self) -> Result<u8> {
         if self.left == 0 {
-            self.value = self.input.byte()?;
-            self.left = self.input.len()?;
-            if self.left == 0 {
-                return Err(corrupt("zero-length AMAX run"));
-            }
+            (self.value, self.left) = self.read_run()?;
         }
         self.left -= 1;
         Ok(self.value)
+    }
+
+    fn read_run(&mut self) -> Result<(u8, usize)> {
+        let symbol = self.input.byte()?;
+        let count = self.input.len()?;
+        if count == 0 {
+            return Err(corrupt("zero-length AMAX run"));
+        }
+        Ok((symbol, count))
     }
 
     fn check_constant(mut self, mut count: usize, value: u8) -> Result<()> {
@@ -355,7 +437,10 @@ fn pack(out: &mut Vec<u8>, stream: &[u8]) -> Result<usize> {
     Ok(stream.len())
 }
 
-fn unpack<'a>(input: &mut Input<'a>, remaining: &mut usize) -> Result<std::borrow::Cow<'a, [u8]>> {
+fn packed_stream<'a>(
+    input: &mut Input<'a>,
+    remaining: &mut usize,
+) -> Result<(usize, u8, &'a [u8])> {
     let len = input.len()?;
     if len > MAX_STREAM_BYTES || len > *remaining {
         return Err(corrupt("AMAX stream size"));
@@ -363,6 +448,11 @@ fn unpack<'a>(input: &mut Input<'a>, remaining: &mut usize) -> Result<std::borro
     *remaining -= len;
     let tag = input.byte()?;
     let bytes = input.bytes()?;
+    Ok((len, tag, bytes))
+}
+
+fn unpack<'a>(input: &mut Input<'a>, remaining: &mut usize) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let (len, tag, bytes) = packed_stream(input, remaining)?;
     match tag {
         0 if bytes.len() == len => Ok(std::borrow::Cow::Borrowed(bytes)),
         1 => {
@@ -385,16 +475,14 @@ pub(crate) struct DecodePage {
     pub encoding: Encoding,
     pub count: usize,
     pub raw_size: usize,
+    pub levels: LevelEncoding,
 }
 
 pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<TypedColumn> {
-    let (body, crc) = bytes
-        .split_last_chunk::<4>()
-        .ok_or_else(|| corrupt("short AMAX column"))?;
-    if crc32fast::hash(body).to_le_bytes() != *crc {
-        return Err(corrupt("AMAX column CRC"));
+    let mut input = Input(check_crc(bytes)?);
+    if page.levels.uses_ad(usize::from(page.max_rep)) {
+        return decode_ad(&mut input, page);
     }
-    let mut input = Input(body);
     let entries = input.len()?;
     if entries < page.rows || entries > MAX_ENTRIES || page.count > entries {
         return Err(corrupt("AMAX entry count"));
@@ -483,6 +571,84 @@ pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<TypedColumn> {
         page.kind,
         page.count,
     )?))
+}
+
+fn decode_ad(input: &mut Input<'_>, page: DecodePage) -> Result<TypedColumn> {
+    let depth = usize::from(page.max_rep);
+    if depth > MAX_DEPTH || page.count > MAX_ENTRIES {
+        return Err(corrupt("AMAX AD depth or value count"));
+    }
+    let mut remaining = page.raw_size;
+    let levels = unpack(input, &mut remaining)?;
+    let values = unpack(input, &mut remaining)?;
+    if remaining != 0 || !input.0.is_empty() {
+        return Err(corrupt("AMAX AD page length"));
+    }
+    let values = decode_values(&values, page.encoding, page.kind, page.count)?;
+    let mut runs = RunReader::new(&levels);
+    let mut coordinates = [0u32; MAX_DEPTH];
+    let coords = &mut coordinates[..depth];
+    let mut layout = Layout::new(page.rows, page.max_rep, false);
+    let mut row = 0usize;
+    let mut emitted = 0;
+    while !runs.input.0.is_empty() {
+        let (symbol, count) = runs.read_run()?;
+        let symbol = usize::from(symbol);
+        if row == page.rows || symbol > depth + 1 {
+            return Err(corrupt("AMAX AD row or symbol"));
+        }
+        if symbol == 0 {
+            if count > page.rows - row {
+                return Err(corrupt("AMAX AD row count"));
+            }
+            row += count;
+            // Layout fills the skipped offsets when the next row emits
+            // values or when the page ends.
+            coords.fill(0);
+            continue;
+        }
+        let axis = (symbol - 1).min(depth - 1);
+        let advance = u32::try_from(count).map_err(|_| corrupt("AMAX coordinate overflow"))?;
+        let end = coords[axis]
+            .checked_add(advance)
+            .ok_or_else(|| corrupt("AMAX coordinate overflow"))?;
+        if symbol == depth + 1 {
+            if count > page.count - emitted {
+                return Err(corrupt("AMAX AD value count"));
+            }
+            layout.push_consecutive(row, coords, end);
+            emitted += count;
+        } else {
+            coords[axis + 1..].fill(0);
+        }
+        coords[axis] = end;
+    }
+    if row != page.rows || emitted != page.count {
+        return Err(corrupt("AMAX AD row or value count"));
+    }
+    Ok(layout.finish(values))
+}
+
+/// Count structural frames without decompressing their payloads.
+pub(crate) fn structure_bytes(
+    bytes: &[u8],
+    mut raw_size: usize,
+    depth: u8,
+    levels: LevelEncoding,
+) -> Result<(usize, usize)> {
+    let mut input = Input(check_crc(bytes)?);
+    let count = if levels.uses_ad(usize::from(depth)) {
+        1
+    } else {
+        input.len()?; // Legacy entry count, outside the stream frames.
+        if depth == 0 { 1 } else { 3 }
+    };
+    let start = input.0.len();
+    let total_raw = raw_size;
+    for _ in 0..count {
+        packed_stream(&mut input, &mut raw_size)?;
+    }
+    Ok((total_raw - raw_size, start - input.0.len()))
 }
 
 pub(crate) fn decode_values(

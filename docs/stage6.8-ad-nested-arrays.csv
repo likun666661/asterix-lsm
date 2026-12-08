@@ -1,0 +1,115 @@
+format,max_leaf_rows,metric,subject,unit,value,cache,sample,engine_page_bytes_read,exact_result_json
+ASTRSC03,4096,file,table,bytes,422679.0,,,,
+ASTRSC03,4096,build,table,ms,208.334042,,,,
+ASTRSC03,4096,leaves,table,count,13.0,,,,
+ASTRSC03,4096,column_wire,all_repeated,bytes,352091.0,,,,
+ASTRSC03,4096,column_raw,all_repeated,bytes,11151696.0,,,,
+ASTRSC03,4096,structure_wire,all_repeated,bytes,35026.0,,,,
+ASTRSC03,4096,structure_raw,all_repeated,bytes,7450385.0,,,,
+ASTRSC03,4096,column_wire,readings[],bytes,15124.0,,,,
+ASTRSC03,4096,column_raw,readings[],bytes,3450039.0,,,,
+ASTRSC03,4096,structure_wire,readings[],bytes,8043.0,,,,
+ASTRSC03,4096,structure_raw,readings[],bytes,1800052.0,,,,
+ASTRSC03,4096,column_wire,games[].consoles[],bytes,308088.0,,,,
+ASTRSC03,4096,column_raw,games[].consoles[],bytes,2200558.0,,,,
+ASTRSC03,4096,structure_wire,games[].consoles[],bytes,7103.0,,,,
+ASTRSC03,4096,structure_raw,games[].consoles[],bytes,1600051.0,,,,
+ASTRSC03,4096,column_wire,games[].title,bytes,4238.0,,,,
+ASTRSC03,4096,column_raw,games[].title,bytes,500650.0,,,,
+ASTRSC03,4096,structure_wire,games[].title,bytes,2054.0,,,,
+ASTRSC03,4096,structure_raw,games[].title,bytes,350039.0,,,,
+ASTRSC03,4096,column_wire,matrix[][][],bytes,12154.0,,,,
+ASTRSC03,4096,column_raw,matrix[][][],bytes,2700257.0,,,,
+ASTRSC03,4096,structure_wire,matrix[][][],bytes,8326.0,,,,
+ASTRSC03,4096,structure_raw,matrix[][][],bytes,1900051.0,,,,
+ASTRSC03,4096,semantic_eq,table,documents,50000.0,,,,
+ASTRSC03,4096,semantic_eq,table,ms,153.86741700000002,,,,
+ASTRSC04,4096,file,table,bytes,402388.0,,,,
+ASTRSC04,4096,build,table,ms,194.241625,,,,
+ASTRSC04,4096,leaves,table,count,13.0,,,,
+ASTRSC04,4096,column_wire,all_repeated,bytes,331670.0,,,,
+ASTRSC04,4096,column_raw,all_repeated,bytes,6826311.0,,,,
+ASTRSC04,4096,structure_wire,all_repeated,bytes,14886.0,,,,
+ASTRSC04,4096,structure_raw,all_repeated,bytes,3125000.0,,,,
+ASTRSC04,4096,column_wire,readings[],bytes,8082.0,,,,
+ASTRSC04,4096,column_raw,readings[],bytes,1849987.0,,,,
+ASTRSC04,4096,structure_wire,readings[],bytes,1040.0,,,,
+ASTRSC04,4096,structure_raw,readings[],bytes,200000.0,,,,
+ASTRSC04,4096,column_wire,games[].consoles[],bytes,304436.0,,,,
+ASTRSC04,4096,column_raw,games[].consoles[],bytes,1400507.0,,,,
+ASTRSC04,4096,structure_wire,games[].consoles[],bytes,3489.0,,,,
+ASTRSC04,4096,structure_raw,games[].consoles[],bytes,800000.0,,,,
+ASTRSC04,4096,column_wire,games[].title,bytes,3971.0,,,,
+ASTRSC04,4096,column_raw,games[].title,bytes,475611.0,,,,
+ASTRSC04,4096,structure_wire,games[].title,bytes,1813.0,,,,
+ASTRSC04,4096,structure_raw,games[].title,bytes,325000.0,,,,
+ASTRSC04,4096,column_wire,matrix[][][],bytes,7329.0,,,,
+ASTRSC04,4096,column_raw,matrix[][][],bytes,1600206.0,,,,
+ASTRSC04,4096,structure_wire,matrix[][][],bytes,3539.0,,,,
+ASTRSC04,4096,structure_raw,matrix[][][],bytes,800000.0,,,,
+ASTRSC04,4096,semantic_eq,table,documents,50000.0,,,,
+ASTRSC04,4096,semantic_eq,table,ms,124.462083,,,,
+ASTRSC03,4096,query,readings[],ms,17.858458000000002,cold,1,15124,[[25157]]
+ASTRSC03,4096,query,readings[],ms,0.356667,warm,1,0,[[25157]]
+ASTRSC04,4096,query,readings[],ms,4.631416,cold,1,8082,[[25157]]
+ASTRSC04,4096,query,readings[],ms,0.35791700000000004,warm,1,0,[[25157]]
+ASTRSC04,4096,query,readings[],ms,4.7288749999999995,cold,2,8082,[[25157]]
+ASTRSC04,4096,query,readings[],ms,0.330833,warm,2,0,[[25157]]
+ASTRSC03,4096,query,readings[],ms,17.415709,cold,2,15124,[[25157]]
+ASTRSC03,4096,query,readings[],ms,0.340875,warm,2,0,[[25157]]
+ASTRSC03,4096,query,readings[],ms,17.561875,cold,3,15124,[[25157]]
+ASTRSC03,4096,query,readings[],ms,0.378292,warm,3,0,[[25157]]
+ASTRSC04,4096,query,readings[],ms,4.912875,cold,3,8082,[[25157]]
+ASTRSC04,4096,query,readings[],ms,0.34608300000000003,warm,3,0,[[25157]]
+ASTRSC03,4096,query,readings[],ms,17.561875,cold,median,15124,[[25157]]
+ASTRSC03,4096,query,readings[],ms,0.356667,warm,median,0,[[25157]]
+ASTRSC04,4096,query,readings[],ms,4.7288749999999995,cold,median,8082,[[25157]]
+ASTRSC04,4096,query,readings[],ms,0.34608300000000003,warm,median,0,[[25157]]
+ASTRSC03,4096,query,games[].consoles[],ms,7.301708,cold,1,308088,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC03,4096,query,games[].consoles[],ms,0.353375,warm,1,0,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC04,4096,query,games[].consoles[],ms,4.088917,cold,1,304436,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC04,4096,query,games[].consoles[],ms,0.35375,warm,1,0,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC04,4096,query,games[].consoles[],ms,4.428375,cold,2,304436,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC04,4096,query,games[].consoles[],ms,0.356041,warm,2,0,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC03,4096,query,games[].consoles[],ms,7.425208,cold,2,308088,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC03,4096,query,games[].consoles[],ms,0.368541,warm,2,0,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC03,4096,query,games[].consoles[],ms,7.402125,cold,3,308088,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC03,4096,query,games[].consoles[],ms,0.362542,warm,3,0,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC04,4096,query,games[].consoles[],ms,4.232209,cold,3,304436,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC04,4096,query,games[].consoles[],ms,0.354,warm,3,0,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC03,4096,query,games[].consoles[],ms,7.402125,cold,median,308088,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC03,4096,query,games[].consoles[],ms,0.362542,warm,median,0,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC04,4096,query,games[].consoles[],ms,4.232209,cold,median,304436,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC04,4096,query,games[].consoles[],ms,0.354,warm,median,0,"[[""PC"",100002],[""PS4"",99999],[""PS5"",100001],[""Steam Deck"",99999],[""Switch"",99998],[""Xbox One"",100001]]"
+ASTRSC03,4096,query,games[].title,ms,2.078875,cold,1,4238,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC03,4096,query,games[].title,ms,0.102666,warm,1,0,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC04,4096,query,games[].title,ms,1.0415,cold,1,3971,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC04,4096,query,games[].title,ms,0.098375,warm,1,0,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC04,4096,query,games[].title,ms,1.024208,cold,2,3971,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC04,4096,query,games[].title,ms,0.098583,warm,2,0,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC03,4096,query,games[].title,ms,1.791542,cold,2,4238,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC03,4096,query,games[].title,ms,0.100667,warm,2,0,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC03,4096,query,games[].title,ms,1.85125,cold,3,4238,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC03,4096,query,games[].title,ms,0.098709,warm,3,0,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC04,4096,query,games[].title,ms,1.096041,cold,3,3971,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC04,4096,query,games[].title,ms,0.161708,warm,3,0,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC03,4096,query,games[].title,ms,1.85125,cold,median,4238,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC03,4096,query,games[].title,ms,0.100667,warm,median,0,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC04,4096,query,games[].title,ms,1.0415,cold,median,3971,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC04,4096,query,games[].title,ms,0.098583,warm,median,0,"[[""Iron Valley"",30000],[""Orbit"",30000],[""River Run"",30000],[""Skyline"",30000],[""Starlight"",30000]]"
+ASTRSC03,4096,query,matrix[][][],ms,11.019709,cold,1,12154,[[21922]]
+ASTRSC03,4096,query,matrix[][][],ms,0.19525,warm,1,0,[[21922]]
+ASTRSC04,4096,query,matrix[][][],ms,5.092917,cold,1,7329,[[21922]]
+ASTRSC04,4096,query,matrix[][][],ms,0.282541,warm,1,0,[[21922]]
+ASTRSC04,4096,query,matrix[][][],ms,5.091084,cold,2,7329,[[21922]]
+ASTRSC04,4096,query,matrix[][][],ms,0.190584,warm,2,0,[[21922]]
+ASTRSC03,4096,query,matrix[][][],ms,11.160458,cold,2,12154,[[21922]]
+ASTRSC03,4096,query,matrix[][][],ms,0.238458,warm,2,0,[[21922]]
+ASTRSC03,4096,query,matrix[][][],ms,11.351333,cold,3,12154,[[21922]]
+ASTRSC03,4096,query,matrix[][][],ms,0.207875,warm,3,0,[[21922]]
+ASTRSC04,4096,query,matrix[][][],ms,4.915166999999999,cold,3,7329,[[21922]]
+ASTRSC04,4096,query,matrix[][][],ms,0.289375,warm,3,0,[[21922]]
+ASTRSC03,4096,query,matrix[][][],ms,11.160458,cold,median,12154,[[21922]]
+ASTRSC03,4096,query,matrix[][][],ms,0.207875,warm,median,0,[[21922]]
+ASTRSC04,4096,query,matrix[][][],ms,5.091084,cold,median,7329,[[21922]]
+ASTRSC04,4096,query,matrix[][][],ms,0.282541,warm,median,0,[[21922]]

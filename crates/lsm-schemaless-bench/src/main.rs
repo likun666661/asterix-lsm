@@ -2,6 +2,7 @@ mod poison;
 mod query;
 mod raw_path;
 mod stage67;
+mod stage68;
 mod stress;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -13,8 +14,8 @@ use std::time::Instant;
 
 use lsm_engine::BlockCache;
 use lsm_engine::schemaless::{
-    DEFAULT_MAX_DYNAMIC_PATHS, Document, Encoding, JsonValue, SchemaNode, Table, TableWriter,
-    VariantTag, compact, compact_reassemble, json_text_operations,
+    DEFAULT_MAX_DYNAMIC_PATHS, Document, Encoding, JsonValue, LevelEncoding, SchemaNode, Table,
+    TableOptions, TableWriter, VariantTag, compact, compact_reassemble, json_text_operations,
 };
 use lsm_jsonbench::{BlueskyDataset, BlueskyRow};
 use serde_json::Value;
@@ -30,7 +31,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [phase, source, work] = args.as_slice() else {
         return Err(
-            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67} SOURCE WORK"
+            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68} SOURCE WORK"
                 .into(),
         );
     };
@@ -46,6 +47,7 @@ fn main() -> Result<()> {
         Some("stress") => stress::run(work),
         Some("poison") => poison::run(work),
         Some("stage67") => stage67::run(source, work),
+        Some("stage68") => stage68::run(source, work),
         _ => Err("unknown Stage 6 benchmark phase".into()),
     }
 }
@@ -63,6 +65,10 @@ fn rows(source: &Path, name: &str) -> Result<csv::DeserializeRecordsIntoIter<Fil
 }
 
 fn flush(source: &Path, work: &Path) -> Result<()> {
+    flush_with_levels(source, work, LevelEncoding::default())
+}
+
+fn flush_with_levels(source: &Path, work: &Path, level_encoding: LevelEncoding) -> Result<()> {
     let root = work.join("runs");
     fs::create_dir(&root)?;
     let start = Instant::now();
@@ -90,11 +96,11 @@ fn flush(source: &Path, work: &Path) -> Result<()> {
                 value: live.then_some(value),
             });
             if chunk.len() == 65_536 {
-                flush_run(&root, &mut chunk, seq)?;
+                flush_run(&root, &mut chunk, seq, level_encoding)?;
             }
         }
         if !chunk.is_empty() {
-            flush_run(&root, &mut chunk, seq)?;
+            flush_run(&root, &mut chunk, seq, level_encoding)?;
         }
         if !historical && seq != NATIVE as u64 {
             return Err(format!("expected {NATIVE} native records, read {seq}").into());
@@ -112,12 +118,20 @@ fn flush(source: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
-fn flush_run(root: &Path, chunk: &mut Vec<Document>, seq: u64) -> Result<()> {
+fn flush_run(
+    root: &Path,
+    chunk: &mut Vec<Document>,
+    seq: u64,
+    level_encoding: LevelEncoding,
+) -> Result<()> {
     chunk.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(b.seq.cmp(&a.seq)));
     chunk.dedup_by(|a, b| a.key == b.key);
-    let mut writer = TableWriter::create(
+    let mut writer = TableWriter::create_with_options(
         root.join(format!("{seq:010}.amax")),
-        DEFAULT_MAX_DYNAMIC_PATHS,
+        TableOptions {
+            level_encoding,
+            ..TableOptions::default()
+        },
     )?;
     writer.append(chunk)?;
     writer.finish()?;

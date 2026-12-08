@@ -110,11 +110,27 @@ impl Layout {
     }
 
     pub fn push(&mut self, row: usize, coords: &[u32]) {
+        self.start_row(row);
+        self.coordinates.extend_from_slice(coords);
+        self.count += 1;
+    }
+
+    pub fn push_consecutive(&mut self, row: usize, coords: &[u32], end: u32) {
+        self.start_row(row);
+        let (&start, outer) = coords.split_last().unwrap();
+        let count = end - start;
+        self.coordinates.reserve(count as usize * self.depth);
+        for inner in start..end {
+            self.coordinates.extend_from_slice(outer);
+            self.coordinates.push(inner);
+        }
+        self.count += count;
+    }
+
+    fn start_row(&mut self, row: usize) {
         if self.offsets.capacity() != 0 && self.offsets.len() <= row {
             self.offsets.resize(row + 1, self.count);
         }
-        self.coordinates.extend_from_slice(coords);
-        self.count += 1;
     }
 
     pub fn finish(mut self, values: TypedValues) -> TypedColumn {

@@ -222,7 +222,7 @@ pub fn run(work: &Path) -> Result<()> {
                     assert!(sample.bytes * 20 < footprint.shared_bytes as u64);
                 }
                 results.write_record([
-                    "ASTRSC03".into(),
+                    "ASTRSC04".into(),
                     "FrequencyRanked".into(),
                     cap.to_string(),
                     ROWS.to_string(),

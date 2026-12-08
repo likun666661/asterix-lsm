@@ -212,7 +212,7 @@ pub fn run(work: &Path) -> Result<()> {
             for sample in scan_pair(&table, &block_cache, &key, expected)? {
                 results.write_record([
                     "flush".into(),
-                    "ASTRSC03".into(),
+                    "ASTRSC04".into(),
                     format!("{policy:?}"),
                     CAP.to_string(),
                     ROWS.to_string(),
@@ -294,7 +294,7 @@ pub fn run(work: &Path) -> Result<()> {
     assert_eq!(verified, ROWS);
     results.write_record([
         "compact".into(),
-        "ASTRSC03".into(),
+        "ASTRSC04".into(),
         "FrequencyRanked".into(),
         CAP.to_string(),
         ROWS.to_string(),
