@@ -6,6 +6,7 @@ members = [
     "crates/lsm-ch4-bench",
     "crates/lsm-ch6-bench",
     "crates/lsm-jsonbench",
+    "crates/lsm-tantivy-bench",
 ]
 resolver = "3"
 

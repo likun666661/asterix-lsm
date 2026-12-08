@@ -34,12 +34,14 @@ use crate::row::{corrupt, utf8};
 pub struct BlueskyTableProvider {
     dataset: Arc<BlueskyDataset>,
     schema: SchemaRef,
+    inverted_fill_cache: bool,
 }
 
 impl BlueskyTableProvider {
     pub fn new(dataset: Arc<BlueskyDataset>) -> Self {
         Self {
             dataset,
+            inverted_fill_cache: false,
             schema: Arc::new(Schema::new(vec![
                 Field::new("pk", DataType::Utf8, false),
                 Field::new("did", DataType::Utf8, false),
@@ -50,6 +52,11 @@ impl BlueskyTableProvider {
                 Field::new("raw_json", DataType::Utf8, false),
             ])),
         }
+    }
+
+    pub fn with_inverted_cache(mut self) -> Self {
+        self.inverted_fill_cache = true;
+        self
     }
 }
 
@@ -131,6 +138,7 @@ impl TableProvider for BlueskyTableProvider {
         };
         Ok(Arc::new(BlueskyScanExec {
             mode,
+            inverted_fill_cache: self.inverted_fill_cache,
             time: predicates.time,
             equality: predicates.equality,
             dataset: Arc::clone(&self.dataset),
@@ -163,6 +171,7 @@ enum ScanMode {
 
 struct BlueskyScanExec {
     mode: ScanMode,
+    inverted_fill_cache: bool,
     time: Option<TimeBounds>,
     equality: Vec<(usize, String)>,
     dataset: Arc<BlueskyDataset>,
@@ -286,7 +295,8 @@ impl ExecutionPlan for BlueskyScanExec {
                     projected_columns: &read_projection,
                     filter_bounds: (time.min, time.max),
                     eq_filters: &eq_filters,
-                    fill_cache: false,
+                    fill_cache: self.inverted_fill_cache
+                        && matches!(self.mode, ScanMode::Inverted { .. }),
                 };
                 let scan = match &self.mode {
                     ScanMode::Inverted { query, .. } => self.dataset.query_inverted(query, options),

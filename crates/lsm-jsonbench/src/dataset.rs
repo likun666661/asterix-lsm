@@ -22,7 +22,7 @@ pub(crate) const DID: usize = 1;
 pub(crate) const COLLECTION: usize = 2;
 pub(crate) const KIND: usize = 3;
 pub(crate) const OPERATION: usize = 4;
-pub(crate) const RAW_JSON: usize = 5;
+pub const RAW_JSON: usize = 5;
 
 pub(crate) const SQL_COLUMNS: [usize; 7] = [
     PRIMARY_KEY_COLUMN,
@@ -133,7 +133,7 @@ impl BlueskyDataset {
         self.inverted
     }
 
-    pub(crate) fn query_inverted(
+    pub fn query_inverted(
         &self,
         query: &InvertedQuery,
         options: ColumnarScanOptions<'_>,

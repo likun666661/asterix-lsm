@@ -1,0 +1,5 @@
+engine,components,live_docs,deleted_docs,total_bytes,inverted_only_bytes,inv_file_bytes,fst_bytes,dct_bytes,pst_bytes,inv_overhead_bytes,term_bytes,idx_bytes,pos_bytes,sst_bytes,bitmap_bytes,pki_bytes,secondary_did_bytes,store_bytes,fast_bytes,del_bytes,fieldnorm_bytes,other_bytes,force_merge_ms
+asterix-lsm-BlockFst,84,,,745015503,7038707,7143036,51887,4342763,2644057,104329,0,0,0,621737513,129760,54506655,61402741,0,0,0,0,95798,
+asterix-lsm-DirectFst,84,,,745971815,8002785,8098782,5358795,0,2643990,95997,0,0,0,621738031,129760,54506655,61402741,0,0,0,0,95846,
+Tantivy-MultiSeg,13,943687,60587,314498116,49703933,0,0,0,0,0,40906710,8795702,1521,0,0,0,0,260537506,2117078,123322,2010002,6275,
+Tantivy-1Seg,1,943687,0,280384247,39816956,0,0,0,0,0,31999280,7817559,117,0,0,0,0,236676805,2001633,0,1887487,1366,2975.226417
