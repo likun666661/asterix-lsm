@@ -248,12 +248,19 @@ Adding **zero new external dependencies** to `crates/lsm-engine` (pure-Rust RFC 
 
 ![Stage 6: Schemaless Columnar AMAX vs FixedPAX & DuckDB 2.0.1 on Bluesky 1M](docs/figures/fig32_stage6_schemaless_queries.png)
 
+#### Stage 6.5 — ClickHouse-Style 64-Bucket Binary `SharedData` & Top-K Frequency Promotion (`ASTRSC02`)
+Solving the exact schema-explosion cliff exposed in Stage 6 without adding any external dependencies to `lsm-engine` (while retaining backward read compatibility with `ASTRSC01` and **zero overhead** when overflow is empty — `shared_bucket_count = 0` on Bluesky 1M, whose footprint even shrank further from `195.85 -> 193.89 MB`!):
+- **Schema-Explosion Revenge (`50k docs × 2,000 UUID keys`, `cap = 256`, 100% 50k-doc `semantic_eq`)**: Replacing the monolithic row-major JSON `_overflow` column with **64 independently cached path-grouped binary buckets** (`xxh3_64(path) % 64`, per-bucket Path Dictionary + binary-searchable Path Directory + compact Delta/typed binary sub-streams) slashes total file size **`43.8×`** (**`1,356.00 MB -> 30.93 MB`**, `-97.7%` — even **`-41.1%` smaller than `cap = 4,096`'s `52.50 MB`** while keeping Page Zero **`-82.4%` smaller** at `5.62 MB`!), cuts cold `last_key` I/O **`4,022×`** (`1,348 MB -> 335.2 KB`, reading 1 of 64 buckets per leaf = `1.48%` of SharedData), and accelerates spilled `last_key` queries **`1,747×` cold (`5,261.6 -> 3.013 ms`) & `5,933×` warm (`5,177.9 -> 0.873 ms`, `0 B` I/O)**!
+- **Poison-Doc + Zipfian Skew & Zero-Reparse Cross-Run Promotion (`50k docs`, Doc #0 has 500 one-off UUIDs + 50 hot business keys + 2,000 Zipf keys)**: `PathPolicy::FrequencyRanked` rescues hot-key admission in the poisoned leaf from **`0/50 -> 50/50`** (cutting cold `hot_key` I/O **`-85.5%`**, `6,348 -> 923 B`), and cross-run compaction merges 5 heterogeneous runs in **`423.55 ms`**, **promoting all 50 hot keys** straight from binary `SharedData` to typed columns and **demoting 255 poison keys** with **`0` JSON parses and `0` JSON serializations**!
+
+![Stage 6.5 Revenge: 64-Bucket Binary Shared Data & Top-K Frequency Promotion](docs/figures/fig35_stage6_5_shared_data_revenge.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (68 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6 Schemaless AMAX 500-case proptest)
+# Run full workspace tests (71 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6/6.5 Schemaless AMAX ASTRSC02 500-case proptest)
 cargo test --workspace
 
 # Strict lint check
@@ -304,9 +311,10 @@ for phase in flush compact verify pax query; do
 done
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work bench-data/stage6-duck --phase measure
 target/release/lsm-schemaless-bench stress bench-data/jsonbench-run bench-data/stage6-work
+target/release/lsm-schemaless-bench poison bench-data/jsonbench-run bench-data/stage6-work
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work bench-data/stage6-duck --rust-work bench-data/stage6-work --phase export
 
-# Regenerate all 34 publication figures (300 DPI)
+# Regenerate all 35 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -317,6 +325,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage4_tantivy_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage5_logbench_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage5_concurrency_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -334,7 +343,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
 - **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
-- **Stage 6 (Schemaless Columnar AMAX, PVLDB 2022)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Raw Report](docs/stage6-schemaless-raw-report.md) · [Footprint CSV](docs/stage6-schemaless-footprint.csv) · [Queries CSV](docs/stage6-schemaless-queries.csv) · [Ablation CSV](docs/stage6-schemaless-ablation.csv)
+- **Stage 6 & 6.5 (Schemaless Columnar AMAX `ASTRSC01/02` + 64-Bucket `SharedData` & Top-K Promotion)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6 Raw](docs/stage6-schemaless-raw-report.md) · [Stage 6.5 Raw](docs/stage6.5-shared-data-raw-report.md) · [Queries CSV](docs/stage6-schemaless-queries.csv) · [SharedData Ablation CSV](docs/stage6.5-shared-data-ablation.csv) · [Poison Skew CSV](docs/stage6.5-poison-skew.csv)
 
 ## Roadmap
 
@@ -346,5 +355,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
 - [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
-- [x] **Stage 6**: **Schemaless Columnar AMAX (`ASTRSC01`, Alkowaileet & Carey, PVLDB 2022)** — zero-dependency RFC 8259 parser, dynamic `SchemaTree` with `Union(Object, Str)`, Extended Dremel + Page Zero Zone Maps (`195.85 MB` < DuckDB STRUCT, `4.95×` faster than STRUCT on 2D array `SQ6`, `3,807×` faster on Union `SQ7`, 100% lossless on all 943,687 Bluesky docs!), Zero-Reparse Compaction (`1.48×`), and `max_dynamic_paths` guard
-- [ ] **Stage 7**: Cloud-native storage (`object_store` / S3 Range Read + local NVMe column-page selective cache, Al Hubail et al., PVLDB 2026), WAL/Manifest integration for `ASTRSC01`, and numeric column inverted indexes
+- [x] **Stage 6 & 6.5**: **Schemaless Columnar AMAX (`ASTRSC01/02`, Alkowaileet & Carey PVLDB 2022 + ClickHouse-Style 64-Bucket `SharedData` & Top-K Promotion)** — zero-dependency RFC 8259 parser, `Union(Object, Str)`, Extended Dremel + Page Zero (`193.89 MB` < DuckDB STRUCT, `4.95×` faster than STRUCT on 2D array `SQ6`, `3,807×` faster on Union `SQ7`, 100% lossless on all 943,687 Bluesky docs!), Zero-Reparse Compaction (`1.48×`), and 64-bucket binary `SharedData` (`43.8×` smaller `30.93 MB` & `1,747×–5,933×` faster spilled scan + `0`-JSON-parse cross-run hot-key promotion!)
+- [ ] **Stage 7**: Cloud-native storage (`object_store` / S3 Range Read + local NVMe column-page selective cache, Al Hubail et al., PVLDB 2026), WAL/Manifest integration for `ASTRSC02`, and numeric column inverted indexes

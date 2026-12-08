@@ -139,14 +139,55 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 6. 复现命令
+## 6. Stage 6.5 复仇实证：ClickHouse 风格 64-Bucket 二进制 `SharedData` + 频次 Top-$K$ 晋升（`ASTRSC02`，Fig. 35）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.5-SHARED-DATA.md](../SPEC-STAGE6.5-SHARED-DATA.md) · [Stage 6.5 Raw Report](stage6.5-shared-data-raw-report.md) · [Exp A CSV](stage6.5-shared-data-ablation.csv) · [Exp B CSV](stage6.5-poison-skew.csv) · [Exp C CSV](stage6.5-bluesky-nonregression.csv)
+
+针对第 4.3（2）节暴露的 Schema 爆炸死穴（`cap = 256` 下单体行存 JSON `_overflow` 膨胀至 `1,356.00 MB`、`last_key` 退化至 `5,178 ms`，且先到先得准入易被脏文档投毒），我们在 **`crates/lsm-engine` 继续保持零新增外部依赖**的前提下升级了 **`ASTRSC02`**（并保留冻结固件对 `ASTRSC01` 的完全向下兼容）：
+
+1. **64-Bucket 路径分组二进制 `SharedData`（`shared.rs`）**：
+   - 无溢出时（如 Bluesky 1M）写 `shared_bucket_count = 0`，彻底省略桶目录、Bloom 过滤器和数据页，实现**零开销快路径**；
+   - 有溢出时按 `xxh3_64(canonical_path) % 64` 拆成 **64 个独立 LZ4 压缩桶**（分别接入 16-shard 解码态 `BlockCache`）；
+   - 桶内头部存放一次 **Leaf-Bucket Path Dictionary**（彻底消除 50,000 次 UUID 路径重复与 LZ4 64 KiB 滑窗击穿），并按 `(path_hash, path_id, variant_tag)` 排序构建定长目录；查询单个溢出路径时**仅拉取 1 / 64 个桶**，二分直达该路径的连续 Delta-varint 行号 + 紧凑二进制值切片。
+2. **Flush & Compaction 双向频次 Top-$K$ 晋升/降级（`PathPolicy::FrequencyRanked`）**：
+   - Flush 与 Compaction 均按存活文档出现频次 `(doc_freq DESC, depth ASC, path_lex ASC, variant_tag ASC)` 择优准入一等 Dremel 类型化列；
+   - 跨 Run 合并时支持**零 JSON 解析/序列化**的双向升降级：在旧 Run 里被挤进 `SharedData` 的热路径可直接从二进制桶晋升为一等列，冷/脏路径直接降级回二进制桶（全程单测断言 **`0` 次 JSON 解析与序列化**）。
+
+![Stage 6.5 Revenge: 64-Bucket Binary Shared Data & Top-K Frequency Promotion](figures/fig35_stage6_5_shared_data_revenge.png)
+
+### 6.1 Exp A：Schema 爆炸彻底复仇（`50k docs × 2,000 UUID keys`，全量 50,000 文档无损验证）
+
+| 格式与配置 | Page Zero 体积 | 总文件体积 | 构建耗时 | `last_key` 冷 / 热耗时 | `last_key` 冷 / 热读字节 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Stage 6 `ASTRSC01` (`cap=256`, 单桶 JSON `_overflow`) | `5.38 MB` | `1,356.00 MB` | `14.54 s` | `5,261.6 / 5,177.9 ms` | `1,348.0 / 1,345.8 MB` |
+| **Stage 6.5 `ASTRSC02` (`cap=256`, 64-Bucket `SharedData`)** | **`5.62 MB` (`-82.4%`)** | **`30.93 MB` (`43.8×` 缩小！)** | **`9.98 s`** | **`3.013 / 0.873 ms`** | **`335.2 KB / 0 B` (`4,022×` 省 I/O！)** |
+| Stage 6.5 `ASTRSC02` (`cap=4,096`, 全量 2,000 列) | `31.93 MB` | `52.50 MB` | `10.21 s` | `0.968 / 0.135 ms` | `8.2 KB / 0 B` |
+
+- **反直觉惊喜**：`cap = 256` 的 **`ASTRSC02` 总文件仅 `30.93 MB`**，不仅比 Stage 6 暴减 **`-97.72%`（`43.8×` 更小）**，甚至比全量拆列的 `cap = 4,096`（`52.50 MB`）还小 **`-41.1%`**（省掉了 1,744 个列的 `26.3 MB` Page Zero `ColumnMeta` 膨胀，同时保留了极高的路径字典 + Delta 压缩率）！
+- **溢出查询跨越三个数量级**：`last_key` 仅读取 **196 个桶页（每 Leaf 恰好 1 / 64 个桶，仅占全部 SharedData 的 `1.48%`）**，冷读提速 **`1,747×`**（`5,261.6 -> 3.013 ms`），热读吃进 `BlockCache` 后 **`0 B` I/O、提速 `5,933×`**（`5,177.9 -> 0.873 ms`）！
+
+### 6.2 Exp B：脏文档投毒 + Zipf 偏斜 & 跨 Run 零解析晋升（`50k docs`，`cap = 256`）
+
+第 1 条文档注入 **500 个一次性垃圾 UUID**，后续 `49,999` 条文档携带 **50 个 100% 高频业务键** + 20 个来自 2,000 键池的 Zipf($s=1.1$) 长尾动态键：
+- **抗投毒实测**：`ArrivalOrder` 在被投毒的首个 Leaf 里让 **0 / 50** 个高频业务键拿到类型化列；`FrequencyRanked` 拿到 **50 / 50**，`hot_key`（`49,999` 行）冷读 I/O 骤降 **`-85.5%`**（`6,348 -> 923 B`，热读 `0.132 -> 0.095 ms`），`SharedData` 载荷同时缩小 **`-15.9%`**（`2.42 -> 2.04 MB`）。
+- **跨 Run 零解析晋升实测**：把 1 个被投毒的 `ArrivalOrder` Run 与 4 个干净 Run 合并（`cap = 256`），耗时 **`423.55 ms`**，将 **50 个热业务键**直接从二进制 `SharedData` 晋升为一等类型化列，将 **255 个垃圾 UUID** 降级回 `SharedData`，全程 **`0` 次 JSON 解析、`0` 次 JSON 序列化**，输出 50,000 文档 100% 精确还原。
+
+### 6.3 Exp C：Bluesky 1M（`943,687` 存活文档）无回退验收
+
+- **零开销快路径验证**：全部 242 个输出 Leaf 的 `shared_bucket_count = 0`，磁盘体积反而比 Stage 6 **再缩 `-1.00%` 至 `193.89 MB`**（`Page Zero: 31.77 -> 29.81 MB`，比 DuckDB STRUCT `197.41 MB` 小 `3.52 MB`）；
+- **查询性能零回退**：全部 14 组 `SQ1`–`SQ7` 冷/热中位数均优于 Stage 6 历史记录（热读 `SQ1: 10.19 ms`、`SQ3: 4.90 ms`、`SQ4: 2.35 ms`、`SQ5: 2.21 ms`、`SQ6: 2.22 ms`、`SQ7: 0.026 ms`），冷读页字节与精确结果集 100% 一致；
+- **诚实代价**：同会话对照下，因增加了频次统计与排序，Flush（`3.73 -> 4.04 s`，`+8.4%`）与 Columnar Compaction（`2.25 -> 2.51 s`，`+11.7%`）略有 CPU 开销，冷读 `SQ2` 波动 `+3.00 ms`。
+
+---
+
+## 7. 复现命令
 
 ```bash
-# 1. 运行全部 68 个测试与严格 Clippy 检查
+# 1. 运行全部 71 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6 压测与消融
+# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6 / 6.5 压测与消融
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 rust_work=bench-data/stage6-work
@@ -158,8 +199,10 @@ for phase in flush compact verify pax query; do
 done
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --phase measure
 target/release/lsm-schemaless-bench stress "$source_data" "$rust_work"
+target/release/lsm-schemaless-bench poison "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6 三张 300 DPI 高清论文配图 (fig32-fig34)
+# 3. 重新生成 Stage 6 & 6.5 四张 300 DPI 高清论文配图 (fig32-fig35)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 ```
