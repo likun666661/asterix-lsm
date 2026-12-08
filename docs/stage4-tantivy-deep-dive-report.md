@@ -182,6 +182,45 @@
 ### 给 `asterix-lsm` 下一步演进的三条精准优化线索
 
 本次与世界级原生搜索引擎 `Tantivy 0.27.0` 过招，直接帮我们暴露出了 `asterix-lsm` 下一步最值得落地的三个高 ROI 优化方向：
-1. **PAX `raw_json` 列级 LZ4 压缩**：立刻把整库体积从 `745 MB` 压回 `~350 MB` 级，同时大幅削减冷读磁盘带宽（同时保留暖块缓存存未压缩视图，兼得 Tantivy 的空间和 PAX 的零解压高扇出速度！）。
-2. **SSTable 级词项 `doc_freq` 零位图快路径 + 更高组件合并阈值**：对无删除（`MutableBitmap.cardinality() == 0`）的 SSTable 直接从词典返回 `df` 跳过倒排解码，并探索在冷层合并为更大组件，把 84 段扇出压低至 10–15 段。
+1. **PAX `raw_json` 列级 LZ4 压缩 + 16 KiB 子页 + 子页级解压态缓存**：立刻把整库体积与冷/热回表延迟同时打下来（**已在下方第 6 节 Stage 4.6 完整落地并实证翻盘！**）。
+2. **SSTable 级词项 `doc_freq` 零位图快路径 + 更高组件合并阈值**：对无删除（`MutableBitmap.cardinality() == 0`）的 SSTable 直接从词典返回 `df` 跳过倒排解码，并探索在冷层合并为更大组件，把 83–84 段扇出压低至 10–15 段。
 3. **Prepared Statement / 轻量物理计划缓存**：消除 DataFusion SQL 在微秒级查询上的 `~0.10–0.15 ms` 解析底噪，让 SQL 延迟无限逼近 Direct Rust API。
+
+---
+
+## 6. Stage 4.6 实证复仇：PAX LZ4 + `16 KiB` 子页 + 子页级解压态 `BlockCache`
+
+针对上文第 3–4 节暴露出的磁盘体积（`745 MB`）与低扇出回表短板（`FTQ2` 冷 `14.6–19.1 ms` / 热 `3.85–5.27 ms`），我们进一步源码定位出 `pax_pages.rs` 里的隐藏瓶颈——**原先缓存粒度是整条 8 MB Stripe 的原始磁盘字节，导致低扇出冷读放大严重、且热缓存命中每次仍对全条 Stripe 重算 CRC32！**
+
+我们在 [SPEC-STAGE4-PAX-LZ4.md](../SPEC-STAGE4-PAX-LZ4.md) 中实施了五步外科手术式升级（仅给 `lsm-engine` 引入纯 Rust 无 C 依赖的 `lz4_flex`，新增 8 项单元与损坏测试，全工作区 53 项测试 + Clippy `-D warnings` 全部通过）：
+1. **`ASTRPX02` 1-Byte Codec 帧格式**（保持向后兼容读取 `ASTRPX01`）：仅压缩 `ColumnType::Bytes`（`Int64`/`DictBytes`/`PK`/`Seq` 零解压），省不到 `12.5%` 自动回退原始存储，CRC32 校验前置在压缩态（校验 CPU 省 `2.6×`）。
+2. **`PAGE_BYTES` 从 `32 KiB` 降至 `16 KiB`**（与 Tantivy DocStore 对齐，Bluesky JSON 压缩后约 `~6 KiB/页`）。
+3. **子页级解压态 `BlockCache`**：按 `(tree_id, table_id, page.handle.offset)` 缓存**已校验 CRC32 且已解压的 16 KiB 页**——冷读未命中时仍把相邻缺失子页合并为一次 `read_span` 顺序读盘，而**热缓存命中做到 0 I/O、0 CRC32、0 LZ4 解压**！
+4. **`pax_point` 单页按需加载**：点查宽列不再加载整条 8 MB Stripe，只读命中的单个 16 KiB 压缩子页。
+
+![Figure 25: Stage 4.6 PAX LZ4 and 16 KiB Per-Page Decoded Cache Before vs After vs Tantivy](figures/fig25_pax_lz4_before_after_tantivy.png)
+
+### Before（PAX v1 未压缩 32 KiB）vs. After（PAX v2 LZ4 16 KiB + 子页解压缓存）vs. Tantivy 0.27.0
+
+完整新跑数据见 [stage4-pax-lz4-raw-report.md](stage4-pax-lz4-raw-report.md)、[stage4-pax-lz4-ingest.csv](stage4-pax-lz4-ingest.csv)、[stage4-pax-lz4-footprint.csv](stage4-pax-lz4-footprint.csv) 与 [stage4-pax-lz4-queries.csv](stage4-pax-lz4-queries.csv)（943,687 存活行与 `FTQ0`–`FTQ5` 100% 精确一致）：
+
+| 维度 / 查询 | `DirectFst` Before (v1) | **`DirectFst` After (v2 LZ4)** | `BlockFst` Before -> **After** | `Tantivy-MultiSeg` (13 seg) | `Tantivy-1Seg` (1 seg) | Stage 4.6 核心飞跃 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **PAX `.sst` / `.store` 体积** | `621.74 MB` | **`333.24 MB`** (`-46.4%`) | `621.7 -> 333.3 MB` | `260.54 MB` | `236.68 MB` | **直省 `288.4 MB`（`-46.4%`）** |
+| **整库落盘总体积** | `745.97 MB` | **`457.57 MB`** (`-38.7%`) | `745.0 -> 456.7 MB` | `314.50 MB` | `280.38 MB` | 差额基本仅剩 `115.9 MB` `pki+did` OLTP 树 |
+| **1M 批量回放吞吐** | — | — | `32,789 -> 32,391 /s` (`-1.2%`) | `338,284 /s` | — | **LZ4 写入 CPU 税仅 `-1.2%`！** |
+| **50k 微批在线吞吐 / P99** | — | — | `35,553 -> 34,907 /s` (`P99 81.8 -> 53.4 ms`) | `7,025 /s` (`P99 196.0 ms`) | — | 吞吐几乎无损，**写盘变少反而让 P99 降了 `-34.7%`！** |
+| **250 单笔在线吞吐 / P50** | — | — | `238.0 -> 231.1 /s` (`P50 4.09 ms`) | `11.86 /s` (`P50 91.27 ms`) | — | 依然碾压 Tantivy **`19.5×` 吞吐 / `22.3×` P50** |
+| **`FTQ1` 回表（冷 / 热 ms）** | `0.310 / 0.077` | **`0.0213 / 0.0139`** | `0.268/0.103 -> 0.052/0.044` | `0.0290 / 0.0031` | `0.0089 / 0.0019` | **冷快 `14.6×`（冷查反超 MultiSeg！），热快 `5.6×`** |
+| **`FTQ2` 回表（冷 / 热 ms）** | `19.15 / 5.275` | **`0.820 / 0.1076`** | `14.65/3.85 -> 0.778/0.141` | `0.677 / 0.0958` | `0.580 / 0.4467` | **冷快 `23.4×`、热快 `49.0×`！热查反杀 `Tantivy-1Seg` `4.15×`，逼平 `MultiSeg`（108 vs 96 µs）！** |
+| **`FTQ3` 35k 行回表（冷 / 热 ms）** | `30.01 / 18.69` | **`11.90 / 4.756`** | `27.45/17.41 -> 11.56/4.573` | `21.10 / 19.40` | `23.81 / 22.94` | **冷快 `2.5×`（冷查反杀 Tantivy `1.83×–2.06×`！），热快 `3.8×–3.9×`（热查暴打 MultiSeg `4.24×`、1Seg `5.02×`！）** |
+| **`FTQ4` 回表（冷 / 热 ms）** | `10.43 / 2.879` | **`0.673 / 0.1696`** | `11.08/3.53 -> 0.875/0.365` | `0.584 / 0.0919` | `0.446 / 0.3734` | **冷快 `15.5×`、热快 `17.0×`！热查反杀 `Tantivy-1Seg` `2.20×`！** |
+| **`FTQ5` 回表（冷 / 热 ms）** | `12.01 / 2.903` | **`1.033 / 0.1078`** | `12.29/3.00 -> 1.130/0.186` | `1.048 / 0.3971` | `1.616 / 1.3912` | **冷快 `11.6×`、热快 `26.9×`！冷热全线击败 `MultiSeg`（热快 `3.68×`）与 `1Seg`（热快 `12.91×`）！** |
+
+### 为什么这套“LZ4 磁盘 + 解压态子页缓存”实现了真正的“既要又要”？
+
+1. **冷读为什么不降反升（甚至 `FTQ3` 冷查都能从 `27.5 ms` 暴跌到 `11.56 ms`，连冷态都反杀 Tantivy `2.06×`）？**
+   - 压缩后磁盘读量骤降 `-46.4%`、CRC32 校验数据量减半，且 Apple M5 单核 `lz4_flex` 解压吞吐远超磁盘/OS 页拷贝成本；加上 `FTQ3` 中 `asterix-lsm` 直接对连续 PAX `raw_json` 字节流做切片扫描，省掉了 Tantivy `Document` 逐字段二进制反序列化的 CPU 开销。
+2. **热读为什么出现 `17×–49×` 的断崖提速（`FTQ3` 直接压进 `4.57 ms`，单核扫描 `28.5 MB` JSON 达 `6.2 GB/s`）？**
+   - 因为我们彻底解决了 **CPU vs I/O 的经典二律背反**：磁盘和 OS Page Cache 享受 LZ4 的 `2.6×` 空间红利，而用户态 `256 MiB` `BlockCache` 按 16 KiB 粒度只存**已过 CRC32 且已解压好的 PAX 页**——于是热查询直接进入 **0 磁盘 I/O、0 CRC32 重算、0 LZ4 解压** 的纯内存零拷贝快车道，最终在 `FTQ2`/`FTQ4` 上反杀 `Tantivy-1Seg`，在 `FTQ3` 和 `FTQ5` 上更是**全面碾压 `Tantivy-MultiSeg` 与 `Tantivy-1Seg`**！
+

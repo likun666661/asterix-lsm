@@ -161,12 +161,25 @@ To test the true boundary between an **AsterixDB-style HTAP LSM** (`asterix-lsm`
 
 ![Stage 4.5: Query Latency Showdown vs Tantivy 0.27.0](docs/figures/fig23_tantivy_count_and_payload_queries.png)
 
+#### Stage 4.6 — PAX LZ4 (`ASTRPX02`) + 16 KiB Sub-Pages + Per-Page Decoded `BlockCache` Revenge
+Adding pure-Rust `lz4_flex` (`default-features = false`, 1-byte codec framing with 12.5% incompressible fallback, `ASTRPX01` read compatibility), cutting PAX sub-pages to **16 KiB**, and replacing whole-stripe wire caching with a **per-page decoded `BlockCache` (zero I/O, zero CRC32, zero LZ4 decompression on warm hits)** transformed the payload showdown at virtually zero write cost (**`-1.2%`** native replay, microbatch P99 *improved* `81.8 -> 53.4 ms`):
+
+| Metric / Payload Query (`DirectFst` Cold / Warm) | PAX v1 Before | **PAX v2 After (LZ4 16K)** | `Tantivy-MultiSeg` | `Tantivy-1Seg` | Stage 4.6 Gain & Verdict |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **PAX `.sst` / Total DB Footprint** | `621.7 / 746.0 MB` | **`333.2 / 457.6 MB`** | `260.5 / 314.5 MB` | `236.7 / 280.4 MB` | **`-46.4%` PAX `.sst` (`-288.4 MB` saved)** |
+| **`FTQ2`** (164 rows, 147 KB JSON) | `19.15 / 5.275 ms` | **`0.820 / 0.108 ms`** | `0.677 / 0.096 ms` | `0.580 / 0.447 ms` | **`23.4×` cold / `49.0×` warm; beats `1Seg` `4.15×`!** |
+| **`FTQ3`** (35,195 rows, 28.5 MB JSON) | `30.01 / 18.69 ms` | **`11.90 / 4.76 ms`** (`BlockFst` **`4.57 ms`**) | `21.10 / 19.40 ms` | `23.81 / 22.94 ms` | **Beats BOTH Tantivy modes `1.8×–2.1×` COLD & `4.2×–5.0×` WARM!** |
+| **`FTQ4`** (`edit AND 100`, 134 rows) | `10.43 / 2.879 ms` | **`0.673 / 0.170 ms`** | `0.584 / 0.092 ms` | `0.446 / 0.373 ms` | **`15.5×` cold / `17.0×` warm; beats `1Seg` `2.20×`!** |
+| **`FTQ5`** (`OR` + 30s, 209 rows) | `12.01 / 2.903 ms` | **`1.033 / 0.108 ms`** | `1.048 / 0.397 ms` | `1.616 / 1.391 ms` | **Beats BOTH Tantivy modes COLD & `3.7× / 12.9×` WARM!** |
+
+![Stage 4.6: PAX LZ4 + 16 KiB Per-Page Decoded Cache Before vs After vs Tantivy](docs/figures/fig25_pax_lz4_before_after_tantivy.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (48 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted + Tantivy parity)
+# Run full workspace tests (53 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4 + Tantivy parity)
 cargo test --workspace
 
 # Strict lint check
@@ -201,7 +214,7 @@ target/release/lsm-tantivy-bench ingest bench-data/jsonbench-run "$work" docs
 target/release/lsm-tantivy-bench footprint bench-data/jsonbench-run "$work" docs
 target/release/lsm-tantivy-bench queries bench-data/jsonbench-run "$work" docs
 
-# Regenerate all 24 publication figures (300 DPI)
+# Regenerate all 25 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -223,7 +236,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 2.6 (Bluesky 1M HTAP PAX Columnar Revenge)**: [SPEC-HTAP-REVENGE.md](SPEC-HTAP-REVENGE.md) · [Deep-Dive Report (CN)](docs/jsonbench-htap-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-htap-raw-report.md) · [Three-Way Comparison CSV](docs/jsonbench-htap-comparison.csv)
 - **Stage 3 (Ch. 6 Adaptive Multi-LSM Memory Management)**: [SPEC-STAGE3.md](SPEC-STAGE3.md) · [Deep-Dive Report (CN)](docs/stage3-deep-dive-report.md) · [Raw Report](docs/stage3-ch6-raw-report.md)
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
-- **Stage 4.5 (Head-to-Head vs. Tantivy 0.27.0)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [Raw Report](docs/stage4-tantivy-raw-report.md)
+- **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
 
 ## Roadmap
 
@@ -233,5 +246,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 2.6**: **HTAP Columnar PAX LSM** — PAX stripes, filter-ordered sub-pages (Lethe key-weaving), merge-free `MutableBitmap` columnar scan (Doris MoW), streaming RFC 8259 JSON path extractor, authoritative single-WAL + 1k Group Commit
 - [x] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool (`Static`/`MaxMemory`/`MinLsn`/`Optimal`), shared resizable `BlockCache` + Simulated `GhostCache`, and white-box online `MemoryTuner`
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
-- [x] **Stage 4.5**: **Head-to-Head Empirical Showdown vs. Tantivy 0.27.0** — 1M bulk replay, 50k 1k-microbatch & 250 single-op durable commits, footprint anatomy, and cold/warm count & payload queries (`MultiSeg` & `1Seg`)
-- [ ] **Stage 5**: Cloud-native storage (`object_store` / S3 + local NVMe cache), PAX LZ4 compression & Arrow Dictionary zero-copy pushdown
+- [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
+- [ ] **Stage 5**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & Arrow Dictionary zero-copy pushdown

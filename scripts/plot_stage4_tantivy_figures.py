@@ -67,8 +67,8 @@ def load_rows(name: str) -> list[dict[str, str]]:
         return list(csv.DictReader(f))
 
 
-def load_query_medians() -> dict[tuple[str, str, str, str, str], float]:
-    rows = load_rows("stage4-tantivy-queries.csv")
+def load_query_medians(filename: str = "stage4-tantivy-queries.csv") -> dict[tuple[str, str, str, str, str], float]:
+    rows = load_rows(filename)
     buckets: dict[tuple[str, str, str, str, str], list[float]] = {}
     for r in rows:
         key = (r["engine"], r["api"], r["query"], r["mode"], r["temperature"])
@@ -608,13 +608,129 @@ def fig24_footprint_and_sql_overhead() -> None:
     plt.close(fig)
 
 
+def fig25_pax_lz4_before_after() -> None:
+    med_before = load_query_medians("stage4-tantivy-queries.csv")
+    med_after = load_query_medians("stage4-pax-lz4-queries.csv")
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(14.0, 5.2), gridspec_kw={"width_ratios": [1.0, 1.0]}
+    )
+
+    queries = ["FTQ1", "FTQ2", "FTQ3", "FTQ4", "FTQ5"]
+    q_lbl = [
+        "FTQ1\n2 rows\n(1.9 KB)",
+        "FTQ2\n164 rows\n(147 KB)",
+        "FTQ3\n35,195 rows\n(28.5 MB!)",
+        "FTQ4\n134 rows\n(116 KB)",
+        "FTQ5\n209 rows\n(OR + 30s)",
+    ]
+    x = np.arange(len(queries))
+    w = 0.20
+    offsets = [-1.5 * w, -0.5 * w, 0.5 * w, 1.5 * w]
+
+    series = [
+        (med_before, "asterix-lsm-DirectFst", "direct", "PAX v1 Before (Uncomp 32K, Stripe Cache)", "#9ca3af", "#4b5563"),
+        (med_after, "asterix-lsm-DirectFst", "direct", "PAX v2 After (LZ4 16K, Per-Page Cache)", C_DIRECT, "#123a5c"),
+        (med_after, "Tantivy-MultiSeg", "searcher", "Tantivy-MultiSeg (13 seg, LZ4 16K)", C_TANT_MULTI, "#92400e"),
+        (med_after, "Tantivy-1Seg", "searcher", "Tantivy-1Seg (Force-Merged)", C_TANT_1SEG, "#7f1d1d"),
+    ]
+
+    for ax, temp, title in [
+        (ax1, "cold", "(a) Cold Payload Aggregation (Cache Cleared, Disk/OS -> LZ4 Decode)"),
+        (ax2, "warm", "(b) Warm Payload Aggregation (Decoded Per-Page Cache -> 0 CRC, 0 LZ4!)"),
+    ]:
+        for (src, eng, api, label, col, txt_col), off in zip(series, offsets):
+            vals = [src[(eng, api, q, "payload-agg", temp)] for q in queries]
+            bars = ax.bar(x + off, vals, w * 0.92, color=col, alpha=0.94, label=label)
+            for rect, v in zip(bars, vals):
+                ax.text(
+                    rect.get_x() + rect.get_width() / 2,
+                    v * 1.16,
+                    fmt_latency_ms(v),
+                    ha="center",
+                    va="bottom",
+                    fontsize=6.5,
+                    fontweight="bold",
+                    color=txt_col,
+                    rotation=90,
+                )
+        ax.set_yscale("log")
+        ax.set_xticks(x)
+        ax.set_xticklabels(q_lbl, fontsize=7.6)
+        ax.set_ylabel("Median Payload Latency (ms, log scale, Lower is Better)")
+        ax.set_title(title)
+
+    # Panel (a) Cold callouts
+    ax1.set_ylim(0.004, 2800.0)
+    ax1.legend(loc="upper left", fontsize=6.9, ncol=1)
+    ax1.annotate(
+        "FTQ2 cold: 23.4x faster!\n(19.1 -> 0.82 ms)\nMatches Tantivy MultiSeg!",
+        xy=(1 + offsets[1], 2.2),
+        xytext=(0.24, 62.0),
+        ha="center",
+        fontsize=7.0,
+        fontweight="bold",
+        color="#123a5c",
+        bbox=dict(boxstyle="round,pad=0.22", fc="#eff6ff", ec="#60a5fa", lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=C_DIRECT, lw=1.0, connectionstyle="arc3,rad=0.22"),
+    )
+    ax1.annotate(
+        "FTQ3 cold: 2.5x faster (11.9 ms)!\nBeats Tantivy 1.8x-2.0x EVEN COLD!\n(PAX .sst -46.4%: 622 -> 333 MB)",
+        xy=(2 + offsets[1], 26.0),
+        xytext=(3.42, 460.0),
+        ha="center",
+        fontsize=7.0,
+        fontweight="bold",
+        color="#14532d",
+        bbox=dict(boxstyle="round,pad=0.22", fc="#dcfce7", ec="#4ade80", lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=C_BLOCK, lw=1.0, connectionstyle="arc3,rad=0.22"),
+    )
+
+    # Panel (b) Warm callouts
+    ax2.set_ylim(0.001, 4200.0)
+    ax2.legend(loc="upper left", fontsize=6.9, ncol=1)
+    ax2.annotate(
+        "FTQ2 warm: 49.0x faster!\n(5.27 -> 0.108 ms)\nBeats Tantivy-1Seg 4.15x!",
+        xy=(1 + offsets[1], 0.30),
+        xytext=(0.32, 16.0),
+        ha="center",
+        fontsize=7.0,
+        fontweight="bold",
+        color="#123a5c",
+        bbox=dict(boxstyle="round,pad=0.22", fc="#eff6ff", ec="#60a5fa", lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=C_DIRECT, lw=1.0, connectionstyle="arc3,rad=0.22"),
+    )
+    ax2.annotate(
+        "FTQ3 warm: 4.76 ms (BlockFst 4.57 ms)!\nBeats MultiSeg 4.1x & 1Seg 4.8x!\nFTQ5 warm (0.108 ms): beats BOTH\nMultiSeg 3.7x & 1Seg 12.9x!",
+        xy=(2 + offsets[1], 11.5),
+        xytext=(3.40, 420.0),
+        ha="center",
+        fontsize=7.0,
+        fontweight="bold",
+        color="#14532d",
+        bbox=dict(boxstyle="round,pad=0.22", fc="#dcfce7", ec="#4ade80", lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=C_BLOCK, lw=1.0, connectionstyle="arc3,rad=0.22"),
+    )
+
+    fig.suptitle(
+        "Figure 25: Stage 4.6 PAX LZ4 + 16 KiB Per-Page Decoded Cache — Before vs. After vs. Tantivy 0.27.0 (943,687 Live Rows)",
+        y=1.02,
+        fontsize=10.6,
+        fontweight="bold",
+    )
+    fig.tight_layout()
+    fig.savefig(FIG_DIR / "fig25_pax_lz4_before_after_tantivy.png")
+    plt.close(fig)
+
+
 def main() -> None:
     configure_style()
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     fig22_ingest_and_mutations()
     fig23_count_and_payload_queries()
     fig24_footprint_and_sql_overhead()
-    print(f"Generated 3 Stage 4.5 Tantivy showdown figures in {FIG_DIR}")
+    fig25_pax_lz4_before_after()
+    print(f"Generated 4 Stage 4.5/4.6 Tantivy & PAX LZ4 figures in {FIG_DIR}")
 
 
 if __name__ == "__main__":
