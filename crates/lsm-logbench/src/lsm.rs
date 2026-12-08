@@ -1,7 +1,8 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use lsm_engine::{
     BatchWrite, BitmapConcurrencyMode, ColumnarScan, ColumnarScanOptions, ColumnarSchema, DB,
     DictLayout, EngineConfig, InvertedIndexConfig, InvertedQuery, PostingPolicy,
@@ -133,7 +134,12 @@ pub(crate) struct Filters {
     pub min_ts: Option<i64>,
 }
 
-pub(crate) fn scan(db: &DB, filters: &Filters, projection: &[usize]) -> Result<ColumnarScan> {
+pub(crate) fn scan_partitions(
+    db: &DB,
+    filters: &Filters,
+    projection: &[usize],
+    partitions: usize,
+) -> Result<Vec<ColumnarScan>> {
     let options = ColumnarScanOptions {
         projected_columns: projection,
         filter_bounds: (filters.min_ts, None),
@@ -145,22 +151,34 @@ pub(crate) fn scan(db: &DB, filters: &Filters, projection: &[usize]) -> Result<C
         fill_cache: true,
     };
     if filters.terms.is_empty() {
-        Ok(db.scan_columnar(options)?)
+        Ok(db.scan_columnar_partitions(options, partitions)?)
     } else {
         let inverted = match filters.terms.as_slice() {
             [term] => InvertedQuery::Term(term.clone()),
             terms => InvertedQuery::All(terms.to_vec()),
         };
-        Ok(db.query_inverted_with_options(&inverted, options)?)
+        Ok(db.query_inverted_partitions(&inverted, options, partitions)?)
     }
 }
 
 pub fn count(db: &DB) -> Result<u64> {
-    scan(db, &Filters::default(), &[])?
+    scan_partitions(db, &Filters::default(), &[], 1)?
+        .pop()
+        .unwrap()
         .try_fold(0, |count, batch| Ok(count + batch?.selection.len() as u64))
 }
 
 pub fn aggregate(db: &DB, dataset: Dataset, query: Query, mode: Mode) -> Result<Answer> {
+    aggregate_parallel(db, dataset, query, mode, 1)
+}
+
+pub fn aggregate_parallel(
+    db: &DB,
+    dataset: Dataset,
+    query: Query,
+    mode: Mode,
+    partitions: usize,
+) -> Result<Answer> {
     let filters = Filters {
         terms: query.terms.iter().map(ToString::to_string).collect(),
         levels: query.level.map(str::to_owned).into_iter().collect(),
@@ -176,10 +194,45 @@ pub fn aggregate(db: &DB, dataset: Dataset, query: Query, mode: Mode) -> Result<
         .into_iter()
         .chain(sum_column)
         .collect::<Vec<_>>();
+    let mut scans = scan_partitions(db, &filters, &projection, partitions)?;
+    let aggregate = |scan| {
+        aggregate_partition(
+            scan,
+            dataset,
+            query,
+            mode,
+            group_column,
+            sum_column.is_some(),
+        )
+    };
+    if scans.len() == 1 {
+        return aggregate(scans.pop().unwrap());
+    }
+    thread::scope(|scope| {
+        let readers = scans
+            .into_iter()
+            .map(|scan| scope.spawn(move || aggregate(scan)))
+            .collect::<Vec<_>>();
+        let mut answer = Answer::default();
+        for reader in readers {
+            answer.merge(reader.join().ok().context("scan worker panicked")??);
+        }
+        Ok(answer)
+    })
+}
+
+fn aggregate_partition(
+    scan: ColumnarScan,
+    dataset: Dataset,
+    query: Query,
+    mode: Mode,
+    group_column: bool,
+    sum_column: bool,
+) -> Result<Answer> {
     let mut answer = Answer::default();
-    for batch in scan(db, &filters, &projection)? {
+    for batch in scan {
         let batch = batch?;
-        if projection.is_empty() {
+        if !group_column && !sum_column {
             answer.total.rows += batch.selection.len() as u64;
             continue;
         }
@@ -196,7 +249,7 @@ pub fn aggregate(db: &DB, dataset: Dataset, query: Query, mode: Mode) -> Result<
                     .to_owned(),
                 Dataset::HttpLogs => batch.columns[0].int64(row).to_string(),
             });
-            let sum = if sum_column.is_some() {
+            let sum = if sum_column {
                 let chunk = &batch.columns[usize::from(group_column)];
                 match dataset {
                     Dataset::Bgl => std::str::from_utf8(chunk.value(row))?.chars().count() as i64,

@@ -119,8 +119,8 @@ def ingest_row(dataset, phase, rows, commits, online, settled, latencies=()):
     }
 
 
-def ingest(work, dataset, corpus):
-    path = work / f"{dataset}.duckdb"
+def ingest(work, dataset, corpus, database_path=None):
+    path = database_path if database_path is not None else work / f"{dataset}.duckdb"
     require(not path.exists(), f"benchmark database already exists: {path}")
     schema = COLUMNS[dataset]
     names = ", ".join(schema)

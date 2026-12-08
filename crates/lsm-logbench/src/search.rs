@@ -13,13 +13,15 @@ use tantivy::schema::{
 };
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{
-    Executor, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc,
+    Executor, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, SegmentReader,
+    TantivyDocument, Term, doc,
 };
 
 use crate::corpus::{Dataset, Fields, Row};
 use crate::token_runs;
 use crate::workload::{Answer, Metric, Mode, Query};
 
+const ROW_ID: &str = "row_id";
 const TOKENIZER: &str = "ascii-alphanumeric";
 const WRITER_BYTES: usize = 64 << 20;
 
@@ -72,10 +74,19 @@ pub struct LogIndex {
     index: Index,
     dataset: Dataset,
     fields: [Field; 5],
+    row_id: Option<Field>,
 }
 
 impl LogIndex {
     pub fn create(path: &Path, dataset: Dataset) -> Result<Self> {
+        Self::create_index(path, dataset, false)
+    }
+
+    pub fn create_with_row_ids(path: &Path, dataset: Dataset) -> Result<Self> {
+        Self::create_index(path, dataset, true)
+    }
+
+    fn create_index(path: &Path, dataset: Dataset, row_ids: bool) -> Result<Self> {
         fs::create_dir(path)?;
         let mut schema = tantivy::schema::Schema::builder();
         let [ts, kind, detail, address, text] = dataset.columns();
@@ -100,6 +111,9 @@ impl LogIndex {
                     .set_fieldnorms(false),
             ),
         );
+        if row_ids {
+            schema.add_u64_field(ROW_ID, FAST);
+        }
         let settings = tantivy::IndexSettings {
             docstore_compress_dedicated_thread: false,
             ..Default::default()
@@ -131,7 +145,17 @@ impl LogIndex {
             index,
             dataset,
             fields,
+            row_id: schema.get_field(ROW_ID).ok(),
         })
+    }
+
+    pub fn set_search_threads(&mut self, threads: usize) -> Result<()> {
+        if threads <= 1 {
+            self.index.set_executor(Executor::single_thread());
+        } else {
+            self.index.set_multithread_executor(threads)?;
+        }
+        Ok(())
     }
 
     pub fn writer(&self) -> Result<IndexWriter> {
@@ -139,6 +163,20 @@ impl LogIndex {
     }
 
     pub fn append(&self, writer: &IndexWriter, row: &Row) -> Result<()> {
+        self.append_document(writer, row, None)
+    }
+
+    pub fn append_at(&self, writer: &IndexWriter, id: usize, row: &Row) -> Result<()> {
+        let field = self.row_id.context("index has no row_id field")?;
+        self.append_document(writer, row, Some((field, id as u64)))
+    }
+
+    fn append_document(
+        &self,
+        writer: &IndexWriter,
+        row: &Row,
+        id: Option<(Field, u64)>,
+    ) -> Result<()> {
         let [ts, group, detail, address, text] = self.fields;
         let mut document =
             doc!(ts => row.ts, address => row.address.as_str(), text => row.text.as_str());
@@ -151,6 +189,9 @@ impl LogIndex {
                 document.add_i64(group, *status);
                 document.add_i64(detail, *size);
             }
+        }
+        if let Some((field, id)) = id {
+            document.add_u64(field, id);
         }
         writer.add_document(document)?;
         Ok(())
@@ -213,7 +254,15 @@ impl LogIndex {
     }
 
     pub fn aggregate(&self, reader: &IndexReader, query: Query, mode: Mode) -> Result<Answer> {
-        let searcher = reader.searcher();
+        self.aggregate_searcher(&reader.searcher(), query, mode)
+    }
+
+    pub fn aggregate_searcher(
+        &self,
+        searcher: &Searcher,
+        query: Query,
+        mode: Mode,
+    ) -> Result<Answer> {
         let text_query = self.query(query);
         if mode == Mode::Count && query.level.is_none() {
             return Ok(Answer {
@@ -225,75 +274,103 @@ impl LogIndex {
             });
         }
         let weight = text_query.weight(tantivy::query::EnableScoring::disabled_from_searcher(
-            &searcher,
+            searcher,
         ))?;
+        let parts =
+            self.index.search_executor().map(
+                |(ordinal, segment)| {
+                    Ok(self.aggregate_segment(
+                        searcher,
+                        weight.as_ref(),
+                        query,
+                        mode,
+                        ordinal,
+                        segment,
+                    ))
+                },
+                searcher.segment_readers().iter().enumerate(),
+            )?;
         let mut answer = Answer::default();
-        for (ordinal, segment) in searcher.segment_readers().iter().enumerate() {
-            let fast = segment.fast_fields();
-            let levels = (self.dataset == Dataset::Bgl && (query.level.is_some() || query.group))
-                .then(|| fast.str("level"))
-                .transpose()?
-                .flatten();
-            let level_filter = if let Some(expected) = query.level {
-                let column = levels.as_ref().context("missing level fast field")?;
-                let Some(ord) = column.dictionary().term_ord(expected.as_bytes())? else {
-                    continue;
-                };
-                Some(ord)
-            } else {
-                None
+        for part in parts {
+            answer.merge(part?);
+        }
+        Ok(answer)
+    }
+
+    fn aggregate_segment(
+        &self,
+        searcher: &Searcher,
+        weight: &dyn tantivy::query::Weight,
+        query: Query,
+        mode: Mode,
+        ordinal: usize,
+        segment: &SegmentReader,
+    ) -> Result<Answer> {
+        let mut answer = Answer::default();
+        let fast = segment.fast_fields();
+        let levels = (self.dataset == Dataset::Bgl && (query.level.is_some() || query.group))
+            .then(|| fast.str("level"))
+            .transpose()?
+            .flatten();
+        let level_filter = if let Some(expected) = query.level {
+            let column = levels.as_ref().context("missing level fast field")?;
+            let Some(ord) = column.dictionary().term_ord(expected.as_bytes())? else {
+                return Ok(answer);
             };
-            let sizes = (self.dataset == Dataset::HttpLogs && mode.sum(self.dataset))
-                .then(|| fast.i64("size"))
-                .transpose()?;
-            let statuses = (self.dataset == Dataset::HttpLogs && query.group)
-                .then(|| fast.i64("status"))
-                .transpose()?;
-            let mut scorer = weight.scorer(segment, 1.0)?;
-            let mut groups: HashMap<u64, Metric> = HashMap::new();
-            while scorer.doc() != tantivy::TERMINATED {
-                let id = scorer.doc();
-                scorer.advance();
-                let level_ord = levels.as_ref().and_then(|column| column.ords().first(id));
-                if level_filter.is_some() && level_ord != level_filter {
-                    continue;
-                }
-                let sum = if let Some(sizes) = &sizes {
-                    sizes.first(id).context("missing response size")?
-                } else if mode == Mode::Aggregate {
-                    let document: TantivyDocument =
-                        searcher.doc(tantivy::DocAddress::new(ordinal as u32, id))?;
-                    document
-                        .get_first(self.fields[4])
-                        .and_then(|value| value.as_str())
-                        .context("missing message")?
-                        .chars()
-                        .count() as i64
-                } else {
-                    0
-                };
-                answer.total.add(sum);
-                if query.group {
-                    let key = if let Some(statuses) = &statuses {
-                        statuses.first(id).context("missing response status")? as u64
-                    } else {
-                        level_ord.context("missing level ordinal")?
-                    };
-                    groups.entry(key).or_default().add(sum);
-                }
+            Some(ord)
+        } else {
+            None
+        };
+        let sizes = (self.dataset == Dataset::HttpLogs && mode.sum(self.dataset))
+            .then(|| fast.i64("size"))
+            .transpose()?;
+        let statuses = (self.dataset == Dataset::HttpLogs && query.group)
+            .then(|| fast.i64("status"))
+            .transpose()?;
+        let mut scorer = weight.scorer(segment, 1.0)?;
+        let mut groups: HashMap<u64, Metric> = HashMap::new();
+        while scorer.doc() != tantivy::TERMINATED {
+            let id = scorer.doc();
+            scorer.advance();
+            let level_ord = levels.as_ref().and_then(|column| column.ords().first(id));
+            if level_filter.is_some() && level_ord != level_filter {
+                continue;
             }
-            for (key, metric) in groups {
-                let label = if let Some(levels) = &levels {
-                    let mut label = String::new();
-                    ensure!(levels.ord_to_str(key, &mut label)?, "unknown level ordinal");
-                    label
+            let sum = if let Some(sizes) = &sizes {
+                sizes.first(id).context("missing response size")?
+            } else if mode == Mode::Aggregate {
+                let document: TantivyDocument =
+                    searcher.doc(tantivy::DocAddress::new(ordinal as u32, id))?;
+                document
+                    .get_first(self.fields[4])
+                    .and_then(|value| value.as_str())
+                    .context("missing message")?
+                    .chars()
+                    .count() as i64
+            } else {
+                0
+            };
+            answer.total.add(sum);
+            if query.group {
+                let key = if let Some(statuses) = &statuses {
+                    statuses.first(id).context("missing response status")? as u64
                 } else {
-                    (key as i64).to_string()
+                    level_ord.context("missing level ordinal")?
                 };
-                let group = answer.groups.entry(label).or_default();
-                group.rows += metric.rows;
-                group.sum += metric.sum;
+                groups.entry(key).or_default().add(sum);
             }
+        }
+        for (key, metric) in groups {
+            let label = if let Some(levels) = &levels {
+                let mut label = String::new();
+                ensure!(levels.ord_to_str(key, &mut label)?, "unknown level ordinal");
+                label
+            } else {
+                (key as i64).to_string()
+            };
+            let group = answer.groups.entry(label).or_default();
+            group.rows += metric.rows;
+            group.sum += metric.sum;
         }
         Ok(answer)
     }

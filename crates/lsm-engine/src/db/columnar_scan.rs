@@ -30,6 +30,7 @@ pub struct ColumnarScan {
     candidates: Option<RoaringBitmap>,
 }
 
+#[derive(Clone)]
 struct TextScan {
     config: InvertedIndexConfig,
     query: InvertedQuery,
@@ -45,7 +46,18 @@ impl TextScan {
 
 impl DB {
     pub fn scan_columnar(&self, options: ColumnarScanOptions<'_>) -> Result<ColumnarScan> {
-        self.scan_snapshot(options, None)
+        Ok(self.scan_columnar_partitions(options, 1)?.pop().unwrap())
+    }
+
+    /// Split one point-in-time scan across disjoint SSTable sets. Pending
+    /// memtable rows belong to partition zero. The partitions can be consumed
+    /// independently, in any order, while writes and compactions continue.
+    pub fn scan_columnar_partitions(
+        &self,
+        options: ColumnarScanOptions<'_>,
+        partitions: usize,
+    ) -> Result<Vec<ColumnarScan>> {
+        self.scan_snapshot(options, None, partitions)
     }
 
     /// Run an inverted query against a consistent live snapshot. With a row
@@ -74,6 +86,19 @@ impl DB {
         query: &InvertedQuery,
         options: ColumnarScanOptions<'_>,
     ) -> Result<ColumnarScan> {
+        Ok(self
+            .query_inverted_partitions(query, options, 1)?
+            .pop()
+            .unwrap())
+    }
+
+    /// Split an inverted query across disjoint SSTable sets from one snapshot.
+    pub fn query_inverted_partitions(
+        &self,
+        query: &InvertedQuery,
+        options: ColumnarScanOptions<'_>,
+        partitions: usize,
+    ) -> Result<Vec<ColumnarScan>> {
         let config = self
             .inner
             .config
@@ -89,6 +114,7 @@ impl DB {
                 query: query.clone(),
                 stats: InvertedIndexStats::default(),
             }),
+            partitions,
         )
     }
 
@@ -96,7 +122,8 @@ impl DB {
         &self,
         options: ColumnarScanOptions<'_>,
         inverted: Option<TextScan>,
-    ) -> Result<ColumnarScan> {
+        partitions: usize,
+    ) -> Result<Vec<ColumnarScan>> {
         let row_schema = ColumnarSchema {
             columns: vec![ColumnType::Bytes],
             filter_column: None,
@@ -131,38 +158,57 @@ impl DB {
             ));
         }
         inner.counters.range_scans.fetch_add(1, Relaxed);
-        let mut stats = ColumnarScanStats {
-            column_bytes_read: vec![0; schema.columns.len()],
-            ..ColumnarScanStats::default()
-        };
+        let partitions = partitions.max(1);
+        let mut scans = (0..partitions)
+            .map(|_| ColumnarScan {
+                schema: schema.clone(),
+                projection: options.projected_columns.to_vec(),
+                bounds,
+                equality: options
+                    .eq_filters
+                    .iter()
+                    .map(|(column, value)| (*column, value.to_vec()))
+                    .collect(),
+                cache: options.fill_cache.then(|| Arc::clone(&inner.cache)),
+                memory: VecDeque::new(),
+                components: VecDeque::new(),
+                stripe: 0,
+                stats: ColumnarScanStats {
+                    column_bytes_read: vec![0; schema.columns.len()],
+                    ..ColumnarScanStats::default()
+                },
+                inverted: None,
+                candidates: None,
+            })
+            .collect::<Vec<_>>();
         let empty = bounds.0.zip(bounds.1).is_some_and(|(lo, hi)| lo > hi);
-        let (active, immutable, pending, components) = {
-            // Snapshot the bitmap words under the same lock that publishes
-            // writes and versions. Later bitmap mutations cannot hide rows
-            // whose replacements are outside this scan's snapshot.
+        let (active, immutable, pending) = {
+            // Capture the version, live masks and pending memtable rows under
+            // the lock that publishes writes and compactions.
             let state = inner.state.lock();
-            let mut components = VecDeque::new();
-            for table in state.version.levels.iter().flatten() {
-                stats.components_total += 1;
-                stats.stripes_total += table.pax_stripe_count() as u64;
+            for (slot, table) in state.version.levels.iter().flatten().enumerate() {
+                let scan = &mut scans[slot % partitions];
+                scan.stats.components_total += 1;
+                scan.stats.stripes_total += table.pax_stripe_count() as u64;
                 if empty
                     || ((table.pax.is_some() || inverted.is_some())
                         && !table.meta.zone().overlaps(bounds.0, bounds.1))
                 {
-                    stats.components_pruned += 1;
-                    stats.stripes_pruned += table.pax_stripe_count() as u64;
+                    scan.stats.components_pruned += 1;
+                    scan.stats.stripes_pruned += table.pax_stripe_count() as u64;
                 } else {
-                    components.push_back(Component {
+                    scan.components.push_back(Component {
                         table: Arc::clone(table),
                         deleted: table.bitmap.get().unwrap().snapshot(),
                     });
                 }
             }
             let mem_count = state.immutable.len() as u64 + u64::from(state.active.len() > 0);
+            let stats = &mut scans[0].stats;
             stats.components_total += mem_count;
             if empty {
                 stats.components_pruned += mem_count;
-                (Vec::new(), VecDeque::new(), BTreeSet::new(), components)
+                (Vec::new(), VecDeque::new(), BTreeSet::new())
             } else {
                 (
                     state
@@ -173,11 +219,10 @@ impl DB {
                         .collect::<Vec<_>>(),
                     state.immutable.clone(),
                     state.pending.clone(),
-                    components,
                 )
             }
         };
-        let mut memory = VecDeque::new();
+        let memory = &mut scans[0].memory;
         let entries = active.iter().chain(immutable.iter().flat_map(|frozen| {
             frozen
                 .table
@@ -203,23 +248,11 @@ impl DB {
             size += entry.encoded_size();
         }
         memory.extend(entry_batch(schema, options, &chunk)?);
-        Ok(ColumnarScan {
-            schema: schema.clone(),
-            projection: options.projected_columns.to_vec(),
-            bounds,
-            equality: options
-                .eq_filters
-                .iter()
-                .map(|(column, value)| (*column, value.to_vec()))
-                .collect(),
-            cache: options.fill_cache.then(|| Arc::clone(&inner.cache)),
-            memory,
-            components,
-            stripe: 0,
-            stats,
-            inverted,
-            candidates: None,
-        })
+        for scan in &mut scans[..partitions - 1] {
+            scan.inverted = inverted.clone();
+        }
+        scans[partitions - 1].inverted = inverted;
+        Ok(scans)
     }
 }
 
@@ -808,6 +841,106 @@ mod tests {
             .unwrap();
         assert_eq!(collect(&mut bypass), expected);
         assert_eq!(bypass.stats().primary_block_reads, reads);
+    }
+
+    #[test]
+    fn partitioned_scans_keep_one_live_snapshot_across_memtable_and_sstables() {
+        let root = tempfile::tempdir().unwrap();
+        let config = EngineConfig {
+            sync_wal: false,
+            bitmap_concurrency: Some(BitmapConcurrencyMode::SideFile),
+            columnar_schema: Some(ColumnarSchema {
+                columns: vec![ColumnType::Int64, ColumnType::DictBytes, ColumnType::Bytes],
+                filter_column: Some(0),
+                stripe_rows: 2,
+            }),
+            inverted_index: Some(InvertedIndexConfig::new(Arc::new(|value, emit| {
+                let payload = std::str::from_utf8(&value[13..]).unwrap();
+                payload.split_ascii_whitespace().for_each(emit);
+            }))),
+            compaction: CompactionConfig {
+                l0_compaction_trigger: 8,
+                ..CompactionConfig::default()
+            },
+            ..EngineConfig::default()
+        };
+        let db = DB::open(root.path(), config).unwrap();
+        for rows in [
+            [
+                (b"a", 1, &b"match old"[..]),
+                (b"b", 2, &b"match delete"[..]),
+            ],
+            [(b"c", 3, &b"match disk"[..]), (b"d", 4, &b"other"[..])],
+            [
+                (b"e", 5, &b"match later"[..]),
+                (b"f", 0, &b"match pruned"[..]),
+            ],
+        ] {
+            for (key, number, payload) in rows {
+                db.put(key, &tuple(number, b"x", payload)).unwrap();
+            }
+            db.flush().unwrap();
+        }
+        db.put(b"a", &tuple(7, b"x", b"match new")).unwrap();
+        db.delete(b"b").unwrap();
+        db.put(b"g", &tuple(8, b"x", b"match memory")).unwrap();
+        assert_eq!(db.inner.state.lock().version.levels[0].len(), 3);
+        assert!(db.bitmap_stats().mutations > 0 || db.bitmap_stats().side_mutations > 0);
+
+        let options = ColumnarScanOptions {
+            projected_columns: &[PRIMARY_KEY_COLUMN, 0, 2],
+            filter_bounds: (Some(1), None),
+            eq_filters: &[(1, b"x")],
+            fill_cache: true,
+        };
+        let query = InvertedQuery::Term("match".into());
+        let snapshots = [0, 1, 2, 4, 8].map(|partitions| {
+            let columnar = db.scan_columnar_partitions(options, partitions).unwrap();
+            let inverted = db
+                .query_inverted_partitions(&query, options, partitions)
+                .unwrap();
+            assert_eq!(columnar.len(), partitions.max(1));
+            assert_eq!(inverted.len(), partitions.max(1));
+            (columnar, inverted)
+        });
+
+        // Change the live masks and flush before consuming any partition.
+        db.delete(b"c").unwrap();
+        db.put(b"e", &tuple(21, b"x", b"replacement")).unwrap();
+        db.put(b"g", &tuple(22, b"x", b"replacement")).unwrap();
+        db.flush().unwrap();
+
+        for (columnar, inverted) in snapshots {
+            for (scans, keys, sum) in [(columnar, &b"acdeg"[..], 27), (inverted, &b"aceg"[..], 23)]
+            {
+                let mut rows = scans
+                    .into_iter()
+                    .rev()
+                    .flat_map(|mut scan| collect(&mut scan))
+                    .collect::<Vec<_>>();
+                rows.sort_unstable();
+                let expected = [
+                    (b'a', 7i64, &b"match new"[..]),
+                    (b'c', 3, &b"match disk"[..]),
+                    (b'd', 4, &b"other"[..]),
+                    (b'e', 5, &b"match later"[..]),
+                    (b'g', 8, &b"match memory"[..]),
+                ]
+                .into_iter()
+                .filter(|(key, _, _)| keys.contains(key))
+                .map(|(key, value, payload)| {
+                    vec![vec![key], value.to_le_bytes().to_vec(), payload.to_vec()]
+                })
+                .collect::<Vec<_>>();
+                assert_eq!(rows, expected);
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| i64::from_le_bytes(row[1].as_slice().try_into().unwrap()))
+                        .sum::<i64>(),
+                    sum
+                );
+            }
+        }
     }
 
     #[test]

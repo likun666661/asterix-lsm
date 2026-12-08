@@ -178,13 +178,13 @@ impl Dataset {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fields {
     Bgl { level: String, component: String },
     Http { status: i64, size: i64 },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub ts: i64,
     pub fields: Fields,

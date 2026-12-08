@@ -31,6 +31,16 @@ impl Answer {
             self.groups.entry(group).or_default().add(sum);
         }
     }
+
+    pub fn merge(&mut self, other: Self) {
+        self.total.rows += other.total.rows;
+        self.total.sum += other.total.sum;
+        for (key, metric) in other.groups {
+            let group = self.groups.entry(key).or_default();
+            group.rows += metric.rows;
+            group.sum += metric.sum;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

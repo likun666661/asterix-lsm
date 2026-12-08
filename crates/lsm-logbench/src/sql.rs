@@ -1,5 +1,5 @@
 use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, ensure};
 use datafusion::arrow::array::{
@@ -22,7 +22,7 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
-use lsm_engine::{ColumnType, ColumnarBatch, DB};
+use lsm_engine::{ColumnType, ColumnarBatch, ColumnarScan, DB};
 
 use crate::corpus::Dataset;
 use crate::lsm::{self, Filters};
@@ -31,7 +31,17 @@ use crate::workload::{Answer, Metric, Mode, Query, has_token};
 type DfResult<T> = datafusion::common::Result<T>;
 
 pub fn context(db: Arc<DB>, dataset: Dataset) -> Result<SessionContext> {
-    let context = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    context_with_partitions(db, dataset, 1)
+}
+
+pub fn context_with_partitions(
+    db: Arc<DB>,
+    dataset: Dataset,
+    target_partitions: usize,
+) -> Result<SessionContext> {
+    let context = SessionContext::new_with_config(
+        SessionConfig::new().with_target_partitions(target_partitions.max(1)),
+    );
     context.register_udf(create_udf(
         "has_token",
         vec![DataType::Utf8, DataType::Utf8],
@@ -226,7 +236,7 @@ impl TableProvider for LogTable {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
@@ -243,14 +253,16 @@ impl TableProvider for LogTable {
         }
         let projection = projection.map_or_else(|| (0..5).collect(), <[usize]>::to_vec);
         let schema = Arc::new(self.schema.project(&projection)?);
+        let target_partitions = state.config().target_partitions();
         Ok(Arc::new(LogScan {
             db: Arc::clone(&self.db),
             scan,
             projection,
             schema: Arc::clone(&schema),
+            pending: Mutex::new(Vec::new()),
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
-                Partitioning::UnknownPartitioning(1),
+                Partitioning::UnknownPartitioning(target_partitions),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             )),
@@ -264,6 +276,61 @@ struct LogScan {
     projection: Vec<usize>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    pending: Mutex<Vec<PendingScan>>,
+}
+
+struct PendingScan {
+    task: Weak<TaskContext>,
+    partitions: Vec<Option<ColumnarScan>>,
+}
+
+impl LogScan {
+    fn open_partitions(&self, partitions: usize) -> DfResult<Vec<ColumnarScan>> {
+        lsm::scan_partitions(&self.db, &self.scan, &self.projection, partitions)
+            .map_err(|error| DataFusionError::External(error.into()))
+    }
+
+    fn open_partition(
+        &self,
+        partition: usize,
+        context: &Arc<TaskContext>,
+    ) -> DfResult<ColumnarScan> {
+        let count = self.properties.output_partitioning().partition_count();
+        if partition >= count {
+            return Err(DataFusionError::Internal(format!(
+                "invalid log partition {partition}"
+            )));
+        }
+        if count == 1 {
+            return Ok(self.open_partitions(1)?.pop().unwrap());
+        }
+
+        // DataFusion shares one TaskContext across the partitions of a query.
+        // Hand out the scans from a single snapshot even if execution starts
+        // out of order. Weak task references allow abandoned runs to expire.
+        let task = Arc::downgrade(context);
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| DataFusionError::Internal("log scan snapshot lock poisoned".into()))?;
+        pending.retain(|scan| scan.task.strong_count() != 0);
+        let index = if let Some(index) = pending.iter().position(|scan| scan.task.ptr_eq(&task)) {
+            index
+        } else {
+            pending.push(PendingScan {
+                task,
+                partitions: self.open_partitions(count)?.into_iter().map(Some).collect(),
+            });
+            pending.len() - 1
+        };
+        let source = pending[index].partitions[partition].take().ok_or_else(|| {
+            DataFusionError::Internal(format!("log partition {partition} already executed"))
+        })?;
+        if pending[index].partitions.iter().all(Option::is_none) {
+            pending.swap_remove(index);
+        }
+        Ok(source)
+    }
 }
 
 impl Debug for LogScan {
@@ -322,15 +389,9 @@ impl ExecutionPlan for LogScan {
     fn execute(
         &self,
         partition: usize,
-        _: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DfResult<SendableRecordBatchStream> {
-        if partition != 0 {
-            return Err(DataFusionError::Internal(
-                "LogScan has one partition".into(),
-            ));
-        }
-        let source = lsm::scan(&self.db, &self.scan, &self.projection)
-            .map_err(|error| DataFusionError::External(error.into()))?;
+        let source = self.open_partition(partition, &context)?;
         let schema = Arc::clone(&self.schema);
         let rows = source.map(move |batch| {
             let batch = batch.map_err(|error| DataFusionError::External(Box::new(error)))?;

@@ -1,4 +1,5 @@
 mod ablation;
+mod concurrency;
 mod measure;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,7 +43,15 @@ fn main() -> Result<()> {
                 .build()?
                 .block_on(async { tokio::spawn(async move { measure::run(&work).await }).await? })
         }
-        _ => bail!("usage: lsm-logbench prepare INPUT WORK | lsm-logbench run WORK"),
+        [mode, work] if mode == "concurrency" => {
+            concurrency::run(Path::new(work), Path::new("docs"))
+        }
+        [mode, work, output] if mode == "concurrency" => {
+            concurrency::run(Path::new(work), Path::new(output))
+        }
+        _ => bail!(
+            "usage: lsm-logbench prepare INPUT WORK | lsm-logbench run WORK | lsm-logbench concurrency WORK [OUTPUT]"
+        ),
     }
 }
 

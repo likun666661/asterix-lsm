@@ -15,11 +15,11 @@ use serde::Serialize;
 
 use crate::{ablation, load_truth};
 
-const BLOCK: &str = "asterix-lsm-BlockFst";
-const DIRECT: &str = "asterix-lsm-DirectFst";
-const MULTI: &str = "Tantivy-MultiSeg";
+pub(crate) const BLOCK: &str = "asterix-lsm-BlockFst";
+pub(crate) const DIRECT: &str = "asterix-lsm-DirectFst";
+pub(crate) const MULTI: &str = "Tantivy-MultiSeg";
 const SINGLE: &str = "Tantivy-1Seg";
-const PAIRS: usize = 3;
+pub(crate) const PAIRS: usize = 3;
 
 pub fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1e3
@@ -133,7 +133,7 @@ pub async fn run(work: &Path) -> Result<()> {
 }
 
 #[derive(Serialize)]
-struct Ingest {
+pub(crate) struct Ingest {
     dataset: &'static str,
     engine: &'static str,
     phase: &'static str,
@@ -202,7 +202,7 @@ impl Phase {
     }
 }
 
-fn ingest_lsm(
+pub(crate) fn ingest_lsm(
     path: &Path,
     dataset: Dataset,
     layout: DictLayout,
@@ -239,7 +239,7 @@ fn ingest_lsm(
     Ok(result)
 }
 
-fn ingest_tantivy(
+pub(crate) fn ingest_tantivy(
     path: &Path,
     dataset: Dataset,
     bulk: &[(usize, Row)],
@@ -279,7 +279,7 @@ fn ingest_tantivy(
     Ok(result)
 }
 
-fn validate_tantivy(index: &LogIndex, rows: usize) -> Result<usize> {
+pub(crate) fn validate_tantivy(index: &LogIndex, rows: usize) -> Result<usize> {
     let searcher = index.reader()?.searcher();
     ensure!(
         searcher.num_docs() == rows as u64,
@@ -295,7 +295,7 @@ fn validate_tantivy(index: &LogIndex, rows: usize) -> Result<usize> {
     Ok(searcher.segment_readers().len())
 }
 
-fn copy_snapshot(source: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn copy_snapshot(source: &Path, dest: &Path) -> Result<()> {
     fs::create_dir(dest)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;

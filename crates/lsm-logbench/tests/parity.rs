@@ -262,3 +262,222 @@ async fn exact_query_parity_after_durable_streaming() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partitioned_queries_match_source_answers() -> Result<()> {
+    use datafusion::physical_plan::ExecutionPlanProperties;
+
+    let root = tempfile::tempdir()?;
+    for (dataset, ids) in [
+        (Dataset::Bgl, &["BGL3", "BGL4", "BGL6"][..]),
+        (Dataset::HttpLogs, &["HTTP6"][..]),
+    ] {
+        let rows = fixture(dataset)?;
+        let db = Arc::new(lsm::open(
+            &root.path().join(dataset.name()),
+            dataset,
+            DictLayout::DirectFst,
+            true,
+        )?);
+        let index = LogIndex::create(
+            &root.path().join(format!("{}-search", dataset.name())),
+            dataset,
+        )?;
+        let mut writer = index.writer()?;
+        for batch in rows.chunks(2) {
+            lsm::append(&db, batch)?;
+            db.flush()?;
+            for (_, row) in batch {
+                index.append(&writer, row)?;
+            }
+            writer.commit()?;
+        }
+        writer.wait_merging_threads()?;
+        let mut index = index;
+        for threads in [1, 2, 4, 8] {
+            let context = sql::context_with_partitions(Arc::clone(&db), dataset, threads)?;
+            let provider = context.table_provider(dataset.name()).await?;
+            let leaf = provider.scan(&context.state(), None, &[], None).await?;
+            assert_eq!(leaf.output_partitioning().partition_count(), threads);
+            index.set_search_threads(threads)?;
+            let reader = index.reader()?;
+            assert!(reader.searcher().segment_readers().len() > 1);
+            for query in queries(dataset)
+                .iter()
+                .copied()
+                .filter(|query| ids.contains(&query.id))
+            {
+                let mode = if query.group {
+                    Mode::Group
+                } else {
+                    Mode::Aggregate
+                };
+                let mut expected = Answer::default();
+                for (_, row) in &rows {
+                    let terms = query
+                        .terms
+                        .iter()
+                        .copied()
+                        .filter(|term| lsm_logbench::workload::has_token(&row.text, term))
+                        .collect::<Vec<_>>();
+                    query.reference(row, &terms, &mut expected);
+                }
+                assert_eq!(
+                    lsm::aggregate_parallel(&db, dataset, query, mode, threads)?,
+                    expected
+                );
+                assert_eq!(
+                    sql::aggregate(&context, dataset, query, mode).await?,
+                    expected
+                );
+                assert_eq!(index.aggregate(&reader, query, mode)?, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_readers_observe_atomic_durable_batches() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Barrier, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    const READERS: usize = 4;
+    const BATCH: usize = 25;
+    const COMMITS: usize = 8;
+    let dataset = Dataset::Bgl;
+    let root = tempfile::tempdir()?;
+    let db = lsm::open(
+        &root.path().join("lsm"),
+        dataset,
+        DictLayout::BlockFst,
+        true,
+    )?;
+    let index = LogIndex::create_with_row_ids(&root.path().join("search"), dataset)?;
+    let mut writer = index.writer()?;
+    let rows = fixture(dataset)?;
+    lsm::append(&db, &rows)?;
+    db.flush()?;
+    for (id, row) in &rows {
+        index.append_at(&writer, *id, row)?;
+    }
+    writer.commit()?;
+
+    let reader = index.reader()?;
+    let queries = ["BGL6", "BGL3"].map(|id| *queries(dataset).iter().find(|q| q.id == id).unwrap());
+    let initial =
+        queries.map(|query| lsm::aggregate(&db, dataset, query, Mode::Aggregate).unwrap());
+    for (query, expected) in queries.into_iter().zip(&initial) {
+        assert_eq!(&index.aggregate(&reader, query, Mode::Aggregate)?, expected);
+    }
+
+    let text = "é error and ERRORS";
+    let payload_len = text.chars().count() as i64;
+    let barrier = Barrier::new(READERS + 1);
+    let finished = AtomicBool::new(false);
+    let (visible, observed) = mpsc::channel();
+    thread::scope(|scope| -> Result<()> {
+        let clients = (0..READERS)
+            .map(|_| {
+                let (db, index, reader) = (&db, &index, &reader);
+                let (initial, barrier, finished) = (&initial, &barrier, &finished);
+                let visible = visible.clone();
+                scope.spawn(move || -> Result<()> {
+                    barrier.wait();
+                    let mut previous = [[0; 2]; 2];
+                    let mut reported = false;
+                    loop {
+                        let done = finished.load(Ordering::Acquire);
+                        for (q, query) in queries.into_iter().enumerate() {
+                            let answers = [
+                                lsm::aggregate(db, dataset, query, Mode::Aggregate)?,
+                                index.aggregate(reader, query, Mode::Aggregate)?,
+                            ];
+                            for (engine, answer) in answers.into_iter().enumerate() {
+                                let delta = answer
+                                    .total
+                                    .rows
+                                    .checked_sub(initial[q].total.rows)
+                                    .unwrap();
+                                assert!(delta.is_multiple_of(BATCH as u64), "partial batch");
+                                assert!(delta >= previous[q][engine], "snapshot regressed");
+                                assert_eq!(
+                                    answer.total.sum,
+                                    initial[q].total.sum + delta as i64 * payload_len
+                                );
+                                previous[q][engine] = delta;
+                            }
+                        }
+                        if !reported && previous.iter().flatten().all(|&rows| rows >= BATCH as u64)
+                        {
+                            visible.send(())?;
+                            reported = true;
+                        }
+                        if done {
+                            assert!(reported);
+                            assert_eq!(previous, [[(BATCH * COMMITS) as u64; 2]; 2]);
+                            return Ok(());
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(visible);
+        barrier.wait();
+        let append = (|| -> Result<()> {
+            for batch in 0..COMMITS {
+                let records = (0..BATCH)
+                    .map(|offset| {
+                        let id = rows.len() + batch * BATCH + offset;
+                        (
+                            id,
+                            Row {
+                                ts: 1_136_390_405 + id as i64,
+                                fields: Fields::Bgl {
+                                    level: "ERROR".into(),
+                                    component: "KERNEL".into(),
+                                },
+                                address: "node".into(),
+                                text: text.into(),
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                lsm::append(&db, &records)?;
+                for (id, row) in &records {
+                    index.append_at(&writer, *id, row)?;
+                }
+                writer.commit()?;
+                reader.reload()?;
+                if batch == 0 {
+                    for _ in 0..READERS {
+                        observed.recv_timeout(Duration::from_secs(10))?;
+                    }
+                } else if batch == COMMITS / 2 {
+                    db.flush()?;
+                }
+            }
+            Ok(())
+        })();
+        finished.store(true, Ordering::Release);
+        append?;
+        for client in clients {
+            client.join().expect("reader panicked")?;
+        }
+        Ok(())
+    })?;
+    writer.wait_merging_threads()?;
+    drop(db);
+    let reopened = lsm::open(
+        &root.path().join("lsm"),
+        dataset,
+        DictLayout::BlockFst,
+        true,
+    )?;
+    let total = (rows.len() + BATCH * COMMITS) as u64;
+    assert_eq!(lsm::count(&reopened)?, total);
+    assert_eq!(index.reader()?.searcher().num_docs(), total);
+    Ok(())
+}
