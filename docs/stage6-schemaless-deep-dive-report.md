@@ -244,14 +244,41 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 9. 复现命令
+## 9. Stage 6.8 实证：`ASTRSC04` 无 Repetition-Level 单流 `Array-Delimiter-Level (AD)` 编码（对应原文 §3.1，Fig. 38）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.8-ARRAY-DELIMITER.md](../SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [Stage 6.8 Raw Report](stage6.8-array-delimiter-raw-report.md) · [Bluesky AD CSV](stage6.8-ad-bluesky.csv) · [Nested-Array AD CSV](stage6.8-ad-nested-arrays.csv)
+
+针对原文 §3.1（Figure 3c）独创的无 Repetition-Level 编码，我们在 `codec.rs` 实现了广义 $d$ 维无损单流 **RLE+LZ4 `Array-Delimiter-Level (AD)`**（`ASTRSC04` 默认写格式，同时保留对冻结 `ASTRSC01`、`ASTRSC02`、`ASTRSC03` 的**四代向下兼容**，零新增外部依赖）：
+- 将重复列原来的 **3 条独立 LZ4 结构流（`definition` + `repetition` + `coordinates`）** 合并为 **1 条 RLE+LZ4 `AD` 流**（符号 `0..=d+1`：`0` 结束行且严格校验 `total_zeros == rows`，`1..d` 结束内层数组，`d` 跳过稀疏空洞，`d+1` 发射连续现存值），全部空行/空洞/内层推进均走 **`O(1)` RLE 跳步**（单测验证 `100,000` 跨度稀疏多态数组结构开销 `< 64 B` 且零 OOM）。
+
+![Stage 6.8: ASTRSC04 Single-Stream Array-Delimiter-Level Encoding](figures/fig38_stage6_8_array_delimiter.png)
+
+### 9.1 同会话 A/B 实测：`ASTRSC03`（3 流） vs `ASTRSC04`（1 流 `AD`）
+
+| 负载与路径 | 指标 | `ASTRSC03` (3 流) | **`ASTRSC04` (1 流 `AD`)** | 变化 |
+| :--- | :--- | ---: | ---: | ---: |
+| **Bluesky 1M (`4K`)** | 全部重复列结构字节（盘上） | `1,828.4 KB` | **`1,273.0 KB`** | **`-30.38%`** |
+| **Bluesky 1M (`15K`)** | 全部重复列总页字节（盘上） | `3,917.0 KB` | **`3,444.8 KB`** | **`-12.06%`** |
+| **Bluesky `SQ4` (`langs[]`, 4K / 15K)** | 冷读中位数 | `8.71 / 7.59 ms` | **`5.09 / 4.97 ms`** | **`-41.6% / -34.5%`（冷读反杀 DuckDB STRUCT `6.81 ms`！）** |
+| **Bluesky `SQ6` (`facets[][]`, 4K / 15K)** | 冷读中位数（盘上页 `-28.5%/-30.7%`） | `5.00 / 4.37 ms` | **`2.74 / 2.22 ms`** | **`-45.1% / -49.2%`（冷读快 DuckDB STRUCT `6.83×`！）** |
+| **50k 深层嵌套数组（1D/2D/3D）** | 重复列结构字节（压缩前 / 盘上） | `7.45 MB / 35.0 KB` | **`3.13 MB / 14.9 KB`** | **`-58.1% / -57.5%`** |
+| **50k 1D `readings[32]`** | 结构字节（压缩前 / 盘上） & 冷读 | `1.80 MB / 8.04 KB`, `17.56 ms` | **`200 KB / 1.04 KB`, `4.73 ms`** | **结构 `-88.9% / -87.1%`，冷读 `3.71×` 提速！** |
+| **50k 2D `games[].consoles[]` / `title`(空洞)** | 冷读中位数 | `7.40 / 1.85 ms` | **`4.23 / 1.04 ms`** | **`-42.8% / -43.7%`** |
+| **50k 3D `matrix[2][2][4]`** | 冷读中位数 | `11.16 ms` | **`5.09 ms`** | **`-54.4%` (`2.19×` 提速！)** |
+
+- **真实反直觉洞察（稀疏 1D 数组 `langs[]`）**：在 Bluesky `langs[]`（93% 空行 + 7% 单元素数组）上，`AD` 因在每个单元素后附加行结束符 `0`，页体积反而微增 `+15%–24%`（`203 -> 234 KB`），但**只需解压 1 条 RLE 流而非 3 条 LZ4 流**依然把冷读耗时砍掉了 **`-34.5%` 至 `-41.6%`**（从 `8.71` 降到 `5.09 ms`，直接反杀 DuckDB STRUCT 冷读 `6.81 ms`）！而在真正密集的嵌套数组（`readings[32]`、`facets[][]`、`matrix[2][2][4]`）上，体积与解码速度实现双杀！
+- **诚实观测**：15K Bluesky 单次 Compaction 构表（`2.50 -> 2.99 s`）在本次单次计时中偏长，但 4K Bluesky（`-3.2%`）与 50k 嵌套数组 Flush（`-6.8%`）及全量校验（`-19.1%`）均更快；总文件体积在 15K 下进一步压至 **`179.60 MB`**。
+
+---
+
+## 10. 复现命令
 
 ```bash
-# 1. 运行全部 78 个测试与严格 Clippy 检查
+# 1. 运行全部 81 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6 / 6.5 / 6.6 / 6.7 压测与消融
+# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.8 压测与消融
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 rust_work=bench-data/stage6-work
@@ -265,11 +292,13 @@ uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_wor
 target/release/lsm-schemaless-bench stress "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench poison "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage67 "$source_data" "$rust_work"
+target/release/lsm-schemaless-bench stage68 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6 / 6.5 / 6.6 / 6.7 六张 300 DPI 高清论文配图 (fig32-fig37)
+# 3. 重新生成 Stage 6–6.8 七张 300 DPI 高清论文配图 (fig32-fig38)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_7_page_zero_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_8_array_delimiter_figures.py
 ```
