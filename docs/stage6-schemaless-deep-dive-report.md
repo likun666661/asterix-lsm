@@ -343,14 +343,57 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 12. 复现命令
+## 12. Stage 6.11 实证：`PKI` + 二级索引排序批量点查 → AMAX 单趟扫描（复现原文 §4.6 & Table 3，Fig. 41）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](../SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [Stage 6.11 Raw Report](stage6.11-pki-secondary-index-raw-report.md) · [Table 3 Secondary-Index CSV](stage6.11-table3-secondary-index.csv) · [PKI Upsert CSV](stage6.11-pki-upsert.csv)
+
+针对 Alkowaileet & Carey PVLDB 2022 压轴一节（§4.6 & Table 3），我们在**零新增外部依赖**、**零磁盘格式变更**（直接复用现有 Blocked Bloom Filter `crate::DB` 与 `ASTRSC01–05` 五代兼容）的前提下，在 `crates/lsm-engine/src/schemaless/index.rs`、`key_seq.rs`、`format.rs`、`execute.rs` 中实现了完整的 **Primary Key Index (`PKI`)**、**`Int64SecondaryIndex`**，以及**单向前进重启组游标 `KeySeqBlock::lookup_sorted_batch` → `Table::lookup_sorted_keys` → 合并预取单趟 `Leaf::count_non_null_selected`**。
+
+在真实 Bluesky 1M（`943,687` 活文档，`ASTRSC05` 打包态 `16 KiB, tol=0.25`，同时覆盖 `4K` 与 `15K` 两种 Leaf 粒度）上，以 `$.time_us` 为二级索引完成了 **672 组查询（100% 精确等价，240 组排序批量全部通过未命中 Leaf `0 B` 硬断言）** 与 **12 组 50k Upsert 维护实验（反物质与最终索引 100% 精确一致）**。
+
+![Stage 6.11: PKI & Secondary Index Sorted Batched AMAX Scan](figures/fig41_stage6_11_pki_secondary_index.png)
+
+### 12.1 Exp A：复现原文 Table 3（`$.time_us` 二级索引，`1 / 5 / 10` 列 + 全文档 × 5 档选择率，`4K` Leaf 中位数 `ms`）
+
+| 选择率（命中行 / 触达 Leaf） | 列宽 | 冷 `FullScan` | 冷 `NaiveUnsorted` | **冷 `SortedBatched`** | 热 `FullScan` | 热 `NaiveUnsorted` | **热 `SortedBatched`** | 结论 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`0.001%`** (`9` 行, `4/231` Leaf) | `1` 列 | `5.36` | `0.26` | **`0.23`** (`23.1×`!) | `0.36` | `0.01` | **`0.01`** (`~36×`!) | **排序索引 16/16 全胜！** |
+| **`0.001%`** (`9` 行, `4/231` Leaf) | `5` / `10` 列 | `5.11` / `5.71` | `0.70` / `1.68` | **`0.67` / `1.65`** | `0.31` / `0.30` | `0.01` / `0.01` | **`0.01` / `0.01`** | `7.6× / 3.5×` 冷读提速 |
+| **`0.001%`** (`9` 行, `4/231` Leaf) | `full_doc` | `11.70` | `7.69` | **`7.56`** | `0.34` | `0.06` | **`0.05`** (`6.8×`!) | 4K 比 15K（`32.9 ms`）快 `4.3×` |
+| **`0.01%`** (`94` 行, `61/231` Leaf) | `1` / `10` 列 | `6.47` / `30.41` | `3.88` / `28.57` | **`3.70` / `28.38`** | `0.37` / `0.50` | `0.12` / `0.34` | **`0.10` / `0.29`** | `4K` 仍 **8/8 全胜**；`15K` 触达 `41/63` 接近拐点 |
+| **`0.1%`** (`944` 行, `223/231` Leaf) | `1` / `10` 列 | **`11.59` / `101.56`** | `15.31` / `107.35` | `14.30` / `103.54` | **`0.46` / `1.06`** | `1.05` / `2.51` | `1.03` / `1.50` | **Yao 扇出拐点（`96.5%` Leaf 命中）** |
+| **`1.0%`** (`9,437` 行, `231/231` Leaf) | `10` 列 / `full_doc` | **`101.87` / `459.41`** | `123.46` / `547.44` | `108.67` / `460.27` | **`1.53` / `24.05`** | `16.31` / `97.85` | `4.00` / `26.70` | **排序批查吊打 Naive `4.08×` / `3.66×`（15K 下 `5.37×` / `4.09×`！）** |
+| **`10.0%`** (`94,369` 行, `231/231` Leaf) | `1` / `10` / `full_doc` | **`12.63` / `106.53` / `522.58`** | — | `32.92` / `130.64` / `557.59` | **`1.29` / `3.14` / `83.37`** | — | `16.14` / `19.19` / `108.82` | **FullScan 16/16 全胜（`0 B` KeySeqBlock！）** |
+
+- **核心机制洞察（为何我们的 Scan 拐点比原文 Table 3 更早？）**：
+  1. **排序单趟游标 vs 朴素乱序点查**：在 `1.0%`（`9,437` 行）下，`SortedBatchedSinglePass` 比 `NaiveUnsortedPointLookup` 热读快 **`3.66×–4.08×`（4K）**、**`4.09×–5.37×`（15K：`10-col` `19.24 -> 3.58 ms`，`full_doc` `101.88 -> 24.91 ms`）**，冷读也快 `1.14×–1.40×`；
+  2. **Yao 公式下的无相关键 Leaf 扇出**：Bluesky 主键 `did/collection/rkey` 与 `$.time_us` 完全不相关，导致 `0.1%` 选择率（仅 `944` 行）就已经把 `223/231`（`96.5%`）个 4K Leaf 与 `63/63`（`100%`）个 15K Leaf 全部打中；叠加我们 Stage 6.6 零装箱延迟物化与 Stage 6.7 `0 B` KeySeqBlock，全列扫在 `>= 0.1%` 时直接反超必须多读 `14.48 MB` KeySeqBlock 的二级索引——这精准界定了二级索引在 AMAX 上的**真实适用区（极高选择率 `<= 0.01%` 或聚簇键/百 GB 级超大盘表）**！
+
+### 12.2 Exp B：`PKI` 写期二级索引维护（50k Upsert，`4K` & `15K` Leaf，诚实盈亏边界！）
+
+| Leaf 粒度 | 更新比例 | 反物质条目 | AMAX 主键探测（`No-PKI` → `With-PKI`） | AMAX `pread` | AMAX `KeySeqBlock` 读量 | 端到端吞吐（`No-PKI` vs `With-PKI`） |
+| :--- | ---: | ---: | :---: | :---: | :---: | :---: |
+| **`4,096`** | **`0%`**（纯新写） | `0` | **`50,000 -> 0` (`-100%`!)** | **`231 -> 0`** | **`14.48 MB -> 0.00 MB`!** | `733.3k` vs `441.8k ops/s` |
+| **`4,096`** | **`20%`**（混合） | `10,000` | **`50,000 -> 10,000` (`-80%`!)** | `462 -> 462` | `14.48 -> 14.48 MB` | `606.9k` vs `122.9k ops/s` |
+| **`4,096`** | **`100%`**（全更新） | `50,000` | `50,000 -> 50,000` | `462 -> 462` | `14.48 -> 14.48 MB` | `567.3k` vs `67.6k ops/s` |
+| **`15,000`** | **`0%`**（纯新写） | `0` | **`50,000 -> 0` (`-100%`!)** | **`63 -> 0`** | **`14.45 MB -> 0.00 MB`!** | `771.0k` vs `398.6k ops/s` |
+| **`15,000`** | **`20%` / `100%`** | `10k` / `50k` | `50k -> 10k` / `50k -> 50k` | `126 -> 126` | `14.45 -> 14.45 MB` | `670.5k / 483.2k` vs `134.3k / 62.7k ops/s` |
+
+- **极有价值的反常识实证结论**：
+  - 在 `0%` 纯新写下，`With-PKI` 确实实现 **AMAX 主表 `0` 次探测、`0` 次 `pread`、`0.00 MB` 读量（`-100%`）**，`20%` 更新下也砍掉 **`-80%`** AMAX 探测；
+  - **但在 1M 行、热缓存可容下全部 `KeySeqBlock` 的场景下，`With-PKI` 在所有更新比例上端到端吞吐都更低！** 原因一针见血：`ASTRSC03–05` 16 行重启点压缩把全部 `943,687` 个主键压到了区区 **`14.48 MB`**（进缓存后直接探查 `< 0.5 µs`），而单独维护一棵独立 `PKI` LSM-Tree 需要额外 **`40.24 MB` SSTable（比整张表全部 `KeySeqBlock` 加起来还大 `2.78×`！）** 以及 50k 次额外 LSM 读锁与写放大；
+  - **架构推论**：独立的 `PKI` LSM-Tree 仅在 **`KeySeqBlock` 总量远超可用 `BlockCache` 内存**（例如原文 200 GB `tweet_2`、冷 SSD/S3 盘表）时才划算；对于中小规模或热缓存场景，更优的工程演进是**把每个 Leaf 的轻量化 Blocked Bloom Filter 直接内嵌进 `PageZero`**，零额外 LSM 树、零写放大！
+
+---
+
+## 13. 复现命令
 
 ```bash
-# 1. 运行全部 89 个测试与严格 Clippy 检查
+# 1. 运行全部 95 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.10 压测与消融
+# 2. 复现 Bluesky 1M + 50k churn 全套 Stage 6–6.11 压测与消融
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 rust_work=bench-data/stage6-work
@@ -367,9 +410,10 @@ target/release/lsm-schemaless-bench stage67 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage68 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage69 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage610 "$source_data" "$rust_work"
+target/release/lsm-schemaless-bench stage611 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6–6.10 九张 300 DPI 高清论文配图 (fig32-fig40)
+# 3. 重新生成 Stage 6–6.11 十张 300 DPI 高清论文配图 (fig32-fig41)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
@@ -377,4 +421,5 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_7_page_zero_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_8_array_delimiter_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_9_lazy_skip_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_10_megapage_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_11_pki_figures.py
 ```

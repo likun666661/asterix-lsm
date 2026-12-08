@@ -304,12 +304,24 @@ Adding physical page-aligned descending-size megapage packing (`ASTRSC05`, 5-gen
 
 ![Stage 6.10: ASTRSC05 Physical Megapage Packing & Shared BlockCache Page Confiscation](docs/figures/fig40_stage6_10_megapage_confiscation.png)
 
+#### Stage 6.11 — `PKI` & Secondary Index Sorted Batched Point Lookup -> AMAX Single-Pass Scan (PVLDB 2022, §4.6 & Table 3)
+Completing all six Alkowaileet & Carey (PVLDB 2022) optimizations with **zero new external dependencies** and **zero wire-format changes** (reusing our Blocked-Bloom-Filter `DB` for `PrimaryKeyIndex` and `Int64SecondaryIndex`, plus stateful forward restart-group `KeySeqBlock::lookup_sorted_batch`, monotonic `Table::lookup_sorted_keys`, and single-prefetch `Leaf::count_non_null_selected`):
+- **Exp A — Table 3 Reproduction on Bluesky 1M (`$.time_us` Secondary Index, `1 / 5 / 10` cols + `full_doc`, `0.001%–10.0%` selectivity, `4K` & `15K` leaves, all `672/672` samples exact parity, all `240/240` sorted samples verified `0 B` on untouched leaves)**:
+  - At **`0.001%`** (`9` rows, `4/231` leaves), `SortedBatchedSinglePass` sweeps `FullColumnarScan` **16/16**: **`23.1×` faster cold `1-col` (`5.36 -> 0.23 ms`)**, **`~36×` warm (`0.36 -> 0.01 ms`)**, `7.6×` cold `5-col`, `3.46×` cold `10-col` (`4K` also beats `15K` by `3.3×–4.3×` at `0.001%`).
+  - At **`1.0%`** (`9,437` rows), sorting PKs & reusing the stateful cursor beats `NaiveUnsortedPointLookup` by **`3.66×–4.08×` warm at `4K`** and **`4.09×–5.37×` warm at `15K`** (`10-col`: `19.24 -> 3.58 ms`; `full_doc`: `101.88 -> 24.91 ms`).
+  - **Honest Yao Leaf Fan-out Crossover**: Because Bluesky PKs (`did/collection/rkey`) are uncorrelated with `$.time_us`, by `0.1%` selectivity (`944` rows) hits already fan out to **`223/231` (`96.5%`) `4K` leaves** and **`63/63` (`100%`) `15K` leaves**, letting our `0 B`-KeySeqBlock Stage 6.6 `FullColumnarScan` overtake at `>= 0.1%` and sweep **16/16 at `10.0%`**.
+- **Exp B — `PKI` Upsert Maintenance Ablation (`50k` Ops at `0% / 20% / 100%` Updates, `12/12` Identical Anti-Matter & Final Postings)**:
+  - On fresh inserts (`0%` updates), `With-PKI` eliminates **100% of AMAX I/O** (`50,000 -> 0` probes, `231 -> 0` preads, `14.48 MB -> 0.00 B`), and cuts AMAX probes **`-80%`** at `20%` updates.
+  - **Honest Break-Even Finding**: End-to-end throughput favored `No-PKI` at all three ratios (`733k vs 442k ops/s` at `0%`, `607k vs 123k` at `20%`, `567k vs 68k` at `100%`) because `ASTRSC03–05` compresses all `943,687` PKs into just **`14.48 MB`** of cache-resident `KeySeqBlock`s (`< 0.5 µs` direct probe), whereas a separate `PKI` LSM-Tree adds **`40.24 MB`** of SSTables (`2.78×` larger!) plus per-op LSM lookup/write overhead — proving a standalone `PKI` only wins when primary `KeySeqBlock`s vastly exceed cache RAM (while per-leaf Bloom filters in `PageZero` avoid the separate tree altogether).
+
+![Stage 6.11: PKI & Secondary Index Sorted Batched AMAX Scan](docs/figures/fig41_stage6_11_pki_secondary_index.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (89 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.10 Schemaless AMAX ASTRSC01-05)
+# Run full workspace tests (95 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.11 Schemaless AMAX ASTRSC01-05)
 cargo test --workspace
 
 # Strict lint check
@@ -365,9 +377,10 @@ target/release/lsm-schemaless-bench stage67 bench-data/jsonbench-run bench-data/
 target/release/lsm-schemaless-bench stage68 bench-data/jsonbench-run bench-data/stage6-work
 target/release/lsm-schemaless-bench stage69 bench-data/jsonbench-run bench-data/stage6-work
 target/release/lsm-schemaless-bench stage610 bench-data/jsonbench-run bench-data/stage6-work
+target/release/lsm-schemaless-bench stage611 bench-data/jsonbench-run bench-data/stage6-work
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work bench-data/stage6-duck --rust-work bench-data/stage6-work --phase export
 
-# Regenerate all 40 publication figures (300 DPI)
+# Regenerate all 41 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -384,6 +397,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_7_page_zero_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_8_array_delimiter_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_9_lazy_skip_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_10_megapage_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_11_pki_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -401,7 +415,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
 - **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
-- **Stage 6–6.10 (Schemaless Columnar AMAX `ASTRSC01–05`, 64-Bucket `SharedData`, Zero-Boxing Vectors, Lazy `KeySeqBlock`, Single-Stream `AD`, Lazy Skip, Megapage Packing & Cache Page Confiscation)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.10 Raw](docs/stage6.10-megapage-confiscation-raw-report.md) · [Tolerance CSV](docs/stage6.10-megapage-tolerance.csv) · [Multi-Col IOPS CSV](docs/stage6.10-multicol-iops.csv) · [Confiscation CSV](docs/stage6.10-page-confiscation.csv)
+- **Stage 6–6.11 (Complete Alkowaileet & Carey PVLDB 2022 Schemaless AMAX `ASTRSC01–05`, 64-Bucket `SharedData`, Zero-Boxing Vectors, Lazy `KeySeqBlock`, Single-Stream `AD`, Lazy Skip, Megapage Packing, Cache Page Confiscation, `PKI` & Secondary Index Sorted Batch Scan)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.11 Raw](docs/stage6.11-pki-secondary-index-raw-report.md) · [Table 3 CSV](docs/stage6.11-table3-secondary-index.csv) · [PKI Upsert CSV](docs/stage6.11-pki-upsert.csv)
 
 ## Roadmap
 
@@ -413,5 +427,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
 - [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
-- [x] **Stage 6–6.10**: **Schemaless Columnar AMAX (`ASTRSC01–05`, Alkowaileet & Carey PVLDB 2022 + ClickHouse-Style `SharedData` + Zero-Boxing Vectors + Lazy `KeySeqBlock` + Single-Stream `AD` + Multi-Component Lazy Skip + Megapage Packing & Cache Page Confiscation)** — **`179.21 MB`** (`-9.2%` vs DuckDB STRUCT), **`-98.1%` meta RAM** (`3.15 MB`), **`27.7×` faster open** (`3.14 ms`), `< 0.46 µs` warm lookup, 64-bucket `SharedData` (`43.8×` smaller `30.93 MB`, `1,747×–5,933×` faster spilled scan), single-stream `AD` (`-30.4%` to `-57.5%` structural wire, `1.75×–3.71×` faster cold nested-array decode), multi-component `LazyBatched` (`0 B` shadowed leaves, `-91.8%` `SQ3` uncompacted column I/O, `38.9×` disjoint warm fast-path), **`ASTRSC05` megapage packing (`+1.11%` pad cuts `-56.1%` splits, `147.9×` fewer full-assembly `pread`s) & shared `BlockCache` confiscation (`4.18×` hit rate at `8 MiB`, `100%` at `16 MiB`, `0 B` leak)**, and zero-boxing vectors (**wins 6 of 7 warm Bluesky 1M queries vs static DuckDB STRUCT!**)
-- [ ] **Stage 7**: `PKI` + Secondary Index sorted batched point lookup -> `ASTRSC05` AMAX single-pass scan (PVLDB 2022 §4.6 Table 3) and cloud-native S3 + NVMe selective cache (Al Hubail et al., PVLDB 2026)
+- [x] **Stage 6–6.11**: **Full Schemaless Columnar AMAX Suite (`ASTRSC01–05`, all 6 Alkowaileet & Carey PVLDB 2022 optimizations + ClickHouse-Style `SharedData`)** — **`179.21 MB`** (`-9.2%` vs DuckDB STRUCT), **`-98.1%` meta RAM** (`3.15 MB`), **`27.7×` faster open** (`3.14 ms`), `< 0.46 µs` warm lookup, 64-bucket `SharedData` (`43.8×` smaller `30.93 MB`, `1,747×–5,933×` faster spilled scan), single-stream `AD` (`-30.4%` to `-57.5%` structural wire, `1.75×–3.71×` faster cold nested-array decode), multi-component `LazyBatched` (`0 B` shadowed leaves, `-91.8%` `SQ3` uncompacted column I/O, `38.9×` disjoint warm fast-path), `ASTRSC05` megapage packing (`+1.11%` pad cuts `-56.1%` splits, `147.9×` fewer full-assembly `pread`s) & shared `BlockCache` confiscation (`4.18×` hit rate at `8 MiB`, `100%` at `16 MiB`, `0 B` leak), **`PKI` + Secondary Index sorted batched cursor (`23.1×` cold / `36×` warm at `0.001%`, `4.1×–5.4×` vs naive at `1%`, honest Yao fan-out & PKI break-even bounds)**, and zero-boxing vectors (**wins 6 of 7 warm Bluesky 1M queries vs static DuckDB STRUCT!**)
+- [ ] **Stage 7**: Cloud-native S3 + NVMe selective local caching for `ASTRSC05` megapages (Al Hubail et al., PVLDB 2026) & per-leaf `PageZero` embedded Blocked Bloom Filters
