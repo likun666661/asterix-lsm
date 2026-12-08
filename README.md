@@ -197,12 +197,21 @@ To evaluate our **single-tree append-only time-ordered PAX LZ4 + 3-Tier `.inv`**
 
 ![Stage 5: Full-Scale LogHub BGL 4.75M Query Showdown](docs/figures/fig27_logbench_bgl_queries.png)
 
+#### Stage 5.5 — Multi-Core Scalability & Mixed Concurrent Read/Write HTAP Stress (`1 / 2 / 4 / 8` Threads)
+Adding snapshot-consistent `DB::scan_columnar_partitions` / `DB::query_inverted_partitions` (still zero external deps in `lsm-engine`) and DataFusion multi-partition pushdown, we ran **1,695,176 verified multi-client read queries (Suite A)**, **288 intra-query multi-core samples (Suite B)**, and a **10 s mixed 4-reader + 1-durable-writer HTAP stress test (Suite C)** on Apple M5 (4P + 6E cores) ([Section 6 of Stage 5 Report](docs/stage5-logbench-deep-dive-report.md#6-stage-55-实证加测多核扩展性与混合读写-htap-拷打1--2--4--8-线程) · [Raw Report](docs/stage5-concurrency-raw-report.md)):
+
+- **Suite A (Concurrent Multi-Client Read QPS, 1 -> 8 Readers on BGL 4.75M)**: `asterix-lsm`'s 16-shard decoded `BlockCache` scales **`5.01×`** on `BGL3` (`615 -> 3,078 QPS`), **`5.46×`** on `BGL6` (`6,239 -> 34,073 QPS`, `P99 0.37 ms`), and **`2.10×`** on `BGL2` (`11,886 -> 24,993 QPS`). Meanwhile **`Tantivy-MultiSeg` collapses to NEGATIVE scaling at 8 threads** (`BGL3`: `57.8 -> 50.0 QPS` / **`0.87×`**, `BGL2`: `12,379 -> 8,126 QPS` / **`0.66×`**) due to its unsharded per-segment `StoreReader` `Mutex<LruCache>` — leaving **`asterix-lsm` `61.6×` faster on `BGL3`, `17.0×` faster on `BGL6`, and `3.08×` faster on `BGL2` at 8 concurrent readers!**
+- **Suite B (Intra-Query Parallelism, 1 -> 8 Threads)**: `BGL3` (34.2k rows) drops to **`0.675 ms` (`3.14×`)** Direct / **`1.347 ms` (`2.67×`)** DataFusion SQL (crushing 8T Tantivy `8.28 ms` by **`12.3×`** and 8T DuckDB `23.2 ms` by **`34.4×`**). On 2.71M-row `HTTP6` `GROUP BY`, `DuckDB` reaches **`1.645 ms` (`4.57×`)**, `DataFusion SQL` reaches **`6.125 ms` (`3.28×`)**, while `Tantivy` stalls at **`24.38 ms` (`1.69×`)** due to its 2-segment ceiling.
+- **Suite C (10 s Mixed HTAP: 4 Readers + 1 Durable Streaming Writer)**: `asterix-lsm` wins durable write throughput (`25,000` vs `15,500 rows/s`, **`1.61×`**) and write P99 (`67.6` vs `120.9 ms`, **`1.79×`**), while transparently exposing a real engine bottleneck: cloning & linearly scanning an unindexed `64 MiB` active `MemTable` under `inner.state.lock()` drops `asterix-lsm` read QPS (`3,481 -> 49.8 QPS`, `BGL3 P99 124.9 ms`), whereas Tantivy's immutable-segment `reader.reload()` keeps `BGL3 P99` flat (`65.1 -> 52.9 ms`, `95.8 QPS`) — pinpointing lock-free `Arc` MemTable snapshots + in-memory MemTable inverted indexing as the exact next HTAP upgrade.
+
+![Stage 5.5: Multi-Core Read Scalability and Intra-Query Parallelism](docs/figures/fig29_concurrency_read_scaling_and_intra_query.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (55 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy & Stage 5 logbench parity)
+# Run full workspace tests (58 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench & Stage 5.5 concurrency parity)
 cargo test --workspace
 
 # Strict lint check
@@ -237,13 +246,15 @@ target/release/lsm-tantivy-bench ingest bench-data/jsonbench-run "$work" docs
 target/release/lsm-tantivy-bench footprint bench-data/jsonbench-run "$work" docs
 target/release/lsm-tantivy-bench queries bench-data/jsonbench-run "$work" docs
 
-# Run Stage 5 full-scale 7.46M-log showdown (LogHub BGL 4.75M + Elastic Rally http_logs 2.71M)
+# Run Stage 5 & 5.5 full-scale 7.46M-log & multi-core concurrency showdown
 cargo build --release -p lsm-logbench
 target/release/lsm-logbench prepare bench-data/logbench bench-data/stage5-logbench-run
 target/release/lsm-logbench run bench-data/stage5-logbench-run
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_logbench.py
+target/release/lsm-logbench concurrency bench-data/stage5-logbench-run
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_concurrency.py
 
-# Regenerate all 28 publication figures (300 DPI)
+# Regenerate all 30 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -252,6 +263,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage3_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage4_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage4_tantivy_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage5_logbench_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage5_concurrency_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -267,7 +279,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 3 (Ch. 6 Adaptive Multi-LSM Memory Management)**: [SPEC-STAGE3.md](SPEC-STAGE3.md) · [Deep-Dive Report (CN)](docs/stage3-deep-dive-report.md) · [Raw Report](docs/stage3-ch6-raw-report.md)
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
-- **Stage 5 (Full-Scale 7.46M Real Log & Observability Showdown)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [Raw Report](docs/stage5-logbench-raw-report.md)
+- **Stage 5 & 5.5 (Full-Scale 7.46M Real Logs & Multi-Core Concurrency)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw Report](docs/stage5-logbench-raw-report.md) · [Concurrency Raw Report](docs/stage5-concurrency-raw-report.md)
 
 ## Roadmap
 
@@ -278,5 +290,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool (`Static`/`MaxMemory`/`MinLsn`/`Optimal`), shared resizable `BlockCache` + Simulated `GhostCache`, and white-box online `MemoryTuner`
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
-- [x] **Stage 5**: **Full-Scale 7.46M Real-World Log Showdown** — LogHub BGL (4.75M, 29.4M postings) + Elastic Rally `http_logs` (2.71M) three-way benchmark vs. `Tantivy 0.27.0` & `DuckDB 2.0.1`
-- [ ] **Stage 6**: Cloud-native storage (`object_store` / S3 + local NVMe cache), Delta/FOR compression for monotonic `(pk, seq, ts)`, and numeric column inverted indexes
+- [x] **Stage 5 & 5.5**: **Full-Scale 7.46M Real-World Log & Multi-Core Concurrency Showdown** — LogHub BGL (4.75M) + Elastic Rally `http_logs` (2.71M) single-threaded, 1–8T concurrent read QPS (`5.46×` scaling, `61.6×` over Tantivy at 8T), 1–8T intra-query parallelism, and 10 s mixed HTAP stress
+- [ ] **Stage 6**: Lock-free MemTable snapshots + in-memory MemTable inverted index, cloud-native storage (`object_store` / S3 + NVMe cache), and Delta/FOR compression for monotonic `(pk, seq, ts)`

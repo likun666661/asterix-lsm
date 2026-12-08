@@ -148,3 +148,62 @@
 | **`asterix-lsm`（PAX LZ4 + 16K 解压缓存 + Zone Map + 3-Tier `.inv`）** | **时间窗 + 全文混合排查**（`HTTP5` 快 `40×–111×`、`BGL6` 快 `4×–39×`）、**万行级正文回表聚合**（`BGL3`–`BGL5` 快 Tantivy `7×–10×`）、**流式持久化微批追加**（快 Tantivy `16.8×`）、**一体化事务+SQL+检索** | 纯批量离线灌数慢于无 WAL 引擎；未压缩的 `24 B/row`（`PK+seq+ts`）抬高了整库体积；数值列（`status`）未建倒排时遇高频词组合会吃亏 |
 | **`Tantivy 0.27.0`（Lucene 派不可变多段引擎）** | **百万级/秒批量建索引**（`1.05M–1.25M/s`）、**微秒级纯词项计数与极低扇出 Top-K**（`0.3–80 µs`）、**BM25/短语/复杂检索算法** | **无 WAL 导致高频持久化提交暴跌至 `14k/s`（P50 `62 ms`）**；大扇出正文回表受 100 块缓存上限 + LZ4/Document 反序列化拖累；**Force-Merge 成单段会严重破坏时间窗范围查询（慢 `40×–111×`！）** |
 | **`DuckDB 2.0.1`（纯列存 OLAP）** | **极限批量导入**（`6.2M–7.2M/s`）、**极限列存压缩率**（`8.4–11.3 B/row`）、**全表百万行结构化 `GROUP BY` 聚合**（`HTTP6` `6.87 ms`） | **无倒排索引**，任何全量日志全文排查（`BGL1`–`BGL5`）都退化为全列扫描（`27–111 ms`，慢 `asterix-lsm` **`23×–3,004×`**！） |
+
+---
+
+## 6. Stage 5.5 实证加测：多核扩展性与混合读写 HTAP 拷打（1 / 2 / 4 / 8 线程）
+
+为彻底打破“只测单核算法效率”的局限，我们在 [SPEC-STAGE5-CONCURRENCY.md](../SPEC-STAGE5-CONCURRENCY.md) 中给 `lsm-engine` 补上了单快照多分区 `DB::scan_columnar_partitions` / `DB::query_inverted_partitions`（仍保持零 Arrow/DataFusion/Tantivy 依赖），接通 DataFusion `target_partitions = T` 多分区并行，并在 Apple M5（4P + 6E 核，32 GiB RAM）上完成了 **Suite A（1,695,176 次并发校验查询）**、**Suite B（288 组单查询多核采样）** 与 **Suite C（10 秒 4 读 + 1 持久化写混合 HTAP 拷打）**（原始全表见 [stage5-concurrency-raw-report.md](stage5-concurrency-raw-report.md) 及三份 CSV：[read-qps](stage5-concurrency-read-qps.csv) · [intra-query](stage5-concurrency-intra-query.csv) · [mixed-htap](stage5-concurrency-mixed-htap.csv)）。
+
+![Figure 29: Stage 5.5 Multi-Core Read Scalability and Intra-Query Parallelism](figures/fig29_concurrency_read_scaling_and_intra_query.png)
+
+### 6.1 Suite A（多客户端并发读 QPS 扩展，1 -> 8 线程）：Tantivy 缓存锁崩盘负扩展，`asterix-lsm` 暴打 `61.6×`！
+
+| 引擎 | 查询（BGL 475 万行正文回表） | 1 线程 QPS | 2 线程 QPS | 4 线程 QPS | 8 线程 QPS（扩展倍速） | 8 线程 P99 (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **`asterix-lsm DirectFst`** | **`BGL3`** (`34,214` 行) | `614.8` | `1,201.8` (`1.95×`) | `2,240.6` (`3.64×`) | **`3,077.6`（`5.01×`）** | **`5.01`** |
+| `asterix-lsm BlockFst` | `BGL3` (`34,214` 行) | `549.6` | `1,063.0` (`1.93×`) | `1,858.6` (`3.38×`) | `2,695.8`（`4.91×`） | `4.90` |
+| `Tantivy-MultiSeg` | `BGL3` (`34,214` 行) | `57.8` | `64.8` (`1.12×`) | `87.2` (`1.51×`) | **`50.0`（`0.87×` 负扩展！）** | `160.27` |
+| **`asterix-lsm DirectFst`** | **`BGL6`** (`7d+error`, `2,977` 行) | `6,239.2` | `12,269.2` (`1.97×`) | `21,422.6` (`3.43×`) | **`34,072.8`（`5.46×`）** | **`0.37`** |
+| `asterix-lsm BlockFst` | `BGL6` (`7d+error`, `2,977` 行) | `6,021.2` | `10,416.4` (`1.73×`) | `19,523.8` (`3.24×`) | `29,813.8`（`4.95×`） | `0.66` |
+| `Tantivy-MultiSeg` | `BGL6` (`7d+error`, `2,977` 行) | `1,465.8` | `2,527.6` (`1.72×`) | `3,166.4` (`2.16×`) | **`2,009.8`（`1.37×` 掉头下跌！）** | `7.94` |
+| **`asterix-lsm DirectFst`** | **`BGL2`** (`220` 行高 QPS 拷打) | `11,886.0` | `20,427.2` (`1.72×`) | `25,114.4` (`2.11×`) | **`24,992.8`（`2.10×`）** | **`0.79`** |
+| `Tantivy-MultiSeg` | `BGL2` (`220` 行) | **`12,379.4`** | `15,897.2` (`1.28×`) | `16,148.4` (`1.30×`) | **`8,126.2`（`0.66×` 崩盘反超！）** | `1.36` |
+
+- **揪出 Tantivy 多核并发读的真实暗礁**：Tantivy 的 `StoreReader` 在每个 Segment 内只用了一把**未分片的全局 `Mutex<LruCache>`** 保护仅 100 块的 LZ4 DocStore 缓存。当 8 个客户端并发查同一批热段时，所有线程在段级缓存锁和 LZ4 解压上剧烈排队，**导致 `BGL3`（`0.87×`）和 `BGL2`（`0.66×`）出现严重负扩展**——连 1 线程原本略领先的 `BGL2` 到 8 线程都被 `asterix-lsm` 反杀 **`3.08×`**，`BGL3` 更是被甩开 **`61.6×`（`3,078` vs `50 QPS`）**，`BGL6` 被甩开 **`17.0×`（`34,073` vs `2,010 QPS`）**！
+- 而 `asterix-lsm` 的 **16 分片解压态 `BlockCache`** 在 Apple M5（4P + 6E 核）上轻松跑出 **`5.01×–5.46×`** 吞吐扩展，且 `BGL6` 8 线程 P99 仍死死压在 **`0.37 ms`**！
+
+### 6.2 Suite B（单查询内部多核并行，1 -> 8 线程）：3.4 万行 `BGL3` 压进亚毫秒（`0.675 ms`）！
+
+| 查询（暖中位 ms） | 引擎 / API | 1 线程 | 2 线程 | 4 线程 | 8 线程（8T 加速比） | 8 线程对比结论 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`BGL3`** (`34.2k` 行回表) | **`asterix-lsm Direct`** | `2.120` | `1.189` | `0.820` | **`0.675`（`3.14×`；冷 `3.93×`）** | **快 8T Tantivy `12.3×`、快 8T DuckDB `34.4×`！** |
+| **`BGL3`** (`34.2k` 行回表) | `asterix-lsm DataFusion SQL` | `3.600` | `2.040` | `1.540` | **`1.347`（`2.67×`；冷 `5.61×`）** | SQL 也快 8T Tantivy `6.15×`！ |
+| **`BGL3`** (`34.2k` 行回表) | `Tantivy-MultiSeg` (12 seg) | `17.258` | `10.132` | `8.012` | `8.283`（`2.08×`） | 4T 后即被 DocStore 锁打平 |
+| **`BGL3`** (`34.2k` 行回表) | `DuckDB 2.0.1` | `88.114` | `47.039` | `29.097` | `23.202`（`3.80×`） | 扩展线性，但无倒排底噪太高 |
+| **`BGL4`** (`35.7k` 行 `AND`) | **`asterix-lsm Direct`** | `2.414` | `1.261` | **`0.878`** | `0.923`（`2.62×`） | **快 8T Tantivy `9.2×`、快 8T DuckDB `18.7×`！** |
+| **`HTTP6`** (2.71M `GROUP BY`) | **`DuckDB 2.0.1`** | `7.524` | `4.178` | `2.407` | **`1.645`（`4.57×`）** | 271 万行全表分组仅 **`1.65 ms`**！ |
+| **`HTTP6`** (2.71M `GROUP BY`) | **`asterix-lsm DataFusion SQL`** | `20.059` | `11.441` | `7.478` | **`6.125`（`3.28×`）** | **快 8T Tantivy（`24.38 ms`）`3.98×`！** |
+| **`HTTP6`** (2.71M `GROUP BY`) | `Tantivy-MultiSeg` (2 seg) | `41.145` | `23.970` | `26.453` | `24.378`（`1.69×`） | **受限于仅 2 个段，4T/8T 完全无法再加速！** |
+
+### 6.3 Suite C（10 秒 4 读 + 1 持久化写混合 HTAP 拷打）：诚实揪出 `asterix-lsm` 自身的一处真实并发瓶颈！
+
+![Figure 30: Stage 5.5 Mixed Concurrent Read and Durable Streaming Write HTAP Trade-Off](figures/fig30_concurrency_mixed_htap_tradeoff.png)
+
+| 引擎 | 阶段 | 持久化写吞吐 | 写提交 P50 / P99 (ms) | 4 线程读 QPS | `BGL3` 读 P50 / P99 (ms) | `BGL6` 读 P50 / P99 (ms) | `BGL6` 实时观测行数增长 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `asterix-lsm BlockFst` | `read-only` (4R, 0W) | `0` | — | **`3,481.4`** | **`2.16 / 3.86`** | **`0.002 / 0.122`** | `0 -> 0` |
+| `asterix-lsm BlockFst` | `mixed-htap` (4R, 1W) | **`25,000 rows/s`** (`250` 批) | **`42.9 / 67.6`** | `49.8` (`1.4%`) | `84.0 / 124.9` | `88.3 / 128.9` | **`62,075 -> 264,865`（4/4 单调可见）** |
+| `Tantivy-MultiSeg` | `read-only` (4R, 0W) | `0` | — | `174.4` | `45.7 / 65.1` | `0.121 / 0.324` | `0 -> 0` |
+| `Tantivy-MultiSeg` | `mixed-htap` (4R, 1W) | `15,500 rows/s` (`155` 批) | `54.8 / 120.9` | **`95.8` (`54.9%`)** | **`38.7 / 52.9`** | `36.7 / 157.1` | **`9,229 -> 134,991`（4/4 单调可见）** |
+
+**这场混合 HTAP 压测的价值千金——它双向照出了两套架构最本质的并发权衡**：
+1. **写侧胜负**：哪怕在 4 并发读高压下，`asterix-lsm` 依然交付了 **`25,000 rows/s` 持久化写吞吐与 `67.6 ms` 写 P99**，比 Tantivy（`15,500 rows/s`、`P99 120.9 ms`）快 **`1.61×` 吞吐且 P99 低 `1.79×`**。
+2. **为什么 `asterix-lsm` 读 QPS 从 `3,481` 暴跌至 `49.8`（`BGL3` P99 飙到 `124.9 ms`），而 Tantivy 的 `BGL3` P99 却稳如磐石（`65.1 -> 52.9 ms`）？**
+   - 直接定位到源码 [columnar_scan.rs:188](../crates/lsm-engine/src/db/columnar_scan.rs#L188)：`let state = inner.state.lock();`！
+   - 当写入线程不断往 **`64 MiB` 活跃 `MemTable`** 灌入 25 万行新日志时，（a）活跃 `MemTable` **尚未建内存倒排索引**，导致 4 个读线程每次查 `BGL3` / `BGL6` 都必须**全表线性扫并重新分词 20–30 万行活跃 MemTable**（同时 `BGL6` 自身命中行数也从 0 涨到 `264,865` 行）；（b）更致命的是，读线程在 `inner.state.lock()` 互斥锁内拷贝待扫描的 MemTable 条目，导致 **4 个读线程和 1 个写线程全部串行挤在同一把 `state` `Mutex` 上**（顺带把写 P50 也从无读时的 `4.0 ms` 拖到 `42.9 ms`）！
+   - 反观 Tantivy：读线程**永远只读不可变已刷盘段（`reader.reload()` 原子切指针）**，绝不碰 `IndexWriter` 写缓冲，因此虽然写吞吐更低，但实现了极佳的 **读写隔离（`BGL3` P99 零膨胀）**。
+3. **精准工业级修复路线（直指生产 HTAP 引擎核心）**：
+   - 把 `MemTable` 换成**无锁并发 SkipList / `Arc` 不可变微段**，让 `state.lock()` 退化为纳秒级 `Arc::clone`；
+   - 给活跃 `MemTable` 配一个**轻量内存倒排表**（或把流式日志 MemTable 阈值设为 `4–8 MiB` 快速刷出带 `.inv` 的微型 L0 SSTable），就能在不牺牲任何 `25k+ rows/s` 写吞吐的前提下，把混合 HTAP 读延迟从 `84 ms` 彻底打回 `2–3 ms`！
+
