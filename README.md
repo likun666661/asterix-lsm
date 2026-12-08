@@ -21,7 +21,7 @@ Instead of treating academic LSM theorems or industrial heuristics on faith, `as
 ### Anti-Slop Verification Suite
 - 256-case `proptest` state-machine test against `BTreeMap` with **real child-process `exit()` crashes** and torn WAL tail injection.
 - Real child-process crash/recovery tests for `.bmap` delete bitmaps, multi-threaded `SideFile`/`Lock` compaction stress tests, lock-free `scan_filtered` concurrency test, Side-file ABA (`delete` -> `reinsert` during compaction) test, multi-tree partial-crash reconciliation test, and DataFusion SQL equivalence tests against in-memory `MemTable` + `EXPLAIN` pushdown assertions.
-- Full **943,687-row field-for-field equivalence verification** between `asterix-lsm + DataFusion 56.0` and all four `DuckDB v2.0.1` variants on ClickHouse JSONBench Bluesky 1M.
+- Full **943,687-row field-for-field equivalence verification** between `asterix-lsm + DataFusion 56.0`, all four `DuckDB v2.0.1` variants, and both `Tantivy 0.27.0` segment layouts (`MultiSeg` & `1Seg`) on ClickHouse JSONBench Bluesky 1M.
 - Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
 
 ---
@@ -143,10 +143,30 @@ Adding only lean pure-Rust `fst` and `roaring` to `lsm-engine` (still zero Arrow
 
 ---
 
+### Stage 4.5 — Head-to-Head vs. Tantivy 0.27.0 (`crates/lsm-tantivy-bench`)
+👉 Full architectural showdown, 3 publication figures (`fig22`–`fig24`), and exact parity tables: **[docs/stage4-tantivy-deep-dive-report.md](docs/stage4-tantivy-deep-dive-report.md)**
+
+To test the true boundary between an **AsterixDB-style HTAP LSM** (`asterix-lsm`: WAL + `MutableBitmap` + PAX + Zone Map + 3-Tier `.inv`) and a **Lucene-style native Rust search engine** (`Tantivy 0.27.0` configured at full strength: identical custom ASCII tokenizer, `Basic` postings with scoring norms disabled, `time_us` Fast Field, 16 KiB LZ4 DocStore, tested in both natural 13-segment `Tantivy-MultiSeg` and force-merged `Tantivy-1Seg` modes), we ran a strict single-threaded head-to-head on all **943,687 live Bluesky 1M rows** (100% exact row, length-sum, and sorted-PK parity across all 6 execution paths):
+
+| Dimension / Workload | `asterix-lsm` (Direct Rust) | `Tantivy-MultiSeg` (13 seg) | `Tantivy-1Seg` (Force-Merged) | Winner & Architectural Driver |
+| :--- | :---: | :---: | :---: | :--- |
+| **1M Native Bulk Replay** (1 commit) | `32,789 events/s` (`30.5 s`) | **`350,653 events/s`** (`2.85 s`) | — | **Tantivy `10.69×`** (no WAL, 64 MiB RAM batch, no aux OLTP trees) |
+| **50k Churn (`1k ops/commit`)** | **`35,553 ops/s`** online (`P50 24.1 ms`) | `7,186 ops/s` (`P50 136.0 ms`) | — | **`asterix-lsm` `4.95×` online (`5.6×` lower P50)** |
+| **250 Single-Op Commits (`1 op/commit`)** | **`238.0 ops/s`** online (`P50 4.03 ms`) | `12.7 ops/s` (`P50 84.11 ms`) | — | **`asterix-lsm` `18.7×` online (`20.9×` lower P50; Tantivy has no WAL)** |
+| **Settled Total Disk Footprint** | `745.0 MB` (`7.0 MB` text `.inv`) | `314.5 MB` (`49.7 MB` `.term+.idx`) | **`280.4 MB`** (`39.8 MB` `.term+.idx`) | **Tantivy `2.66×`** (LZ4 DocStore; `.term` also indexes 943k PKs) |
+| **Count `FTQ0`–`FTQ4`** (Warm median) | `0.013 – 0.332 ms` (84 SSTs) | `0.0011 – 0.0186 ms` | **`0.0003 – 0.0058 ms`** | **Tantivy-1Seg** (`0.3 µs` $O(1)$ FST `doc_freq` shortcut on 0 deletes) |
+| **Count `FTQ5`** (`OR` + `time_us>=T1-30s`) | **`0.0644 ms`** (`DirectFst`) | `0.2893 ms` | `0.8383 ms` | **`asterix-lsm` `4.49×` vs MultiSeg / `13.02×` vs 1Seg** (Zone-Map pruning!) |
+| **Payload `FTQ1/2/4/5`** (2–209 rows, Warm) | `0.077 – 3.85 ms` | **`0.0032 – 0.558 ms`** | `0.0020 – 1.525 ms` | **Tantivy `10×–38×`** (16 KiB LZ4 blocks; MultiSeg `13×100` cache > 1Seg `1×100`) |
+| **Payload `FTQ3`** (35,195 rows / 28.5 MB, Warm) | **`17.41 ms`** (`BlockFst`) | `20.11 ms` | `24.26 ms` | **`asterix-lsm` `1.39×` vs 1Seg** (zero-decompression PAX beats LZ4 decode!) |
+
+![Stage 4.5: Query Latency Showdown vs Tantivy 0.27.0](docs/figures/fig23_tantivy_count_and_payload_queries.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (44 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted)
+# Run full workspace tests (48 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted + Tantivy parity)
 cargo test --workspace
 
 # Strict lint check
@@ -174,13 +194,21 @@ cargo run --release -p lsm-ch6-bench
 target/release/lsm-jsonbench run-inverted bench-data/jsonbench-run
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_inverted.py bench-data/jsonbench-run
 
-# Regenerate all 21 publication figures (300 DPI)
+# Run Stage 4.5 head-to-head showdown vs. Tantivy 0.27.0
+cargo build --release -p lsm-tantivy-bench
+work=$(mktemp -d bench-data/stage4-tantivy.XXXXXX)/work
+target/release/lsm-tantivy-bench ingest bench-data/jsonbench-run "$work" docs
+target/release/lsm-tantivy-bench footprint bench-data/jsonbench-run "$work" docs
+target/release/lsm-tantivy-bench queries bench-data/jsonbench-run "$work" docs
+
+# Regenerate all 24 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
 uv run --with matplotlib --with numpy scripts/plot_htap_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage3_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage4_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage4_tantivy_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -195,6 +223,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 2.6 (Bluesky 1M HTAP PAX Columnar Revenge)**: [SPEC-HTAP-REVENGE.md](SPEC-HTAP-REVENGE.md) · [Deep-Dive Report (CN)](docs/jsonbench-htap-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/jsonbench-htap-raw-report.md) · [Three-Way Comparison CSV](docs/jsonbench-htap-comparison.csv)
 - **Stage 3 (Ch. 6 Adaptive Multi-LSM Memory Management)**: [SPEC-STAGE3.md](SPEC-STAGE3.md) · [Deep-Dive Report (CN)](docs/stage3-deep-dive-report.md) · [Raw Report](docs/stage3-ch6-raw-report.md)
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
+- **Stage 4.5 (Head-to-Head vs. Tantivy 0.27.0)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [Raw Report](docs/stage4-tantivy-raw-report.md)
 
 ## Roadmap
 
@@ -204,4 +233,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 2.6**: **HTAP Columnar PAX LSM** — PAX stripes, filter-ordered sub-pages (Lethe key-weaving), merge-free `MutableBitmap` columnar scan (Doris MoW), streaming RFC 8259 JSON path extractor, authoritative single-WAL + 1k Group Commit
 - [x] **Stage 3**: Ch. 6 adaptive memory management — shared multi-LSM write memory pool (`Static`/`MaxMemory`/`MinLsn`/`Optimal`), shared resizable `BlockCache` + Simulated `GhostCache`, and white-box online `MemoryTuner`
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
-- [ ] **Stage 5**: Cloud-native storage (`object_store` / S3 + local NVMe cache) & Arrow Dictionary zero-copy pushdown
+- [x] **Stage 4.5**: **Head-to-Head Empirical Showdown vs. Tantivy 0.27.0** — 1M bulk replay, 50k 1k-microbatch & 250 single-op durable commits, footprint anatomy, and cold/warm count & payload queries (`MultiSeg` & `1Seg`)
+- [ ] **Stage 5**: Cloud-native storage (`object_store` / S3 + local NVMe cache), PAX LZ4 compression & Arrow Dictionary zero-copy pushdown
