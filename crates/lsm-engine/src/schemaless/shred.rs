@@ -9,7 +9,7 @@ use super::{
 use crate::{Result, error::corrupt};
 
 /// A tombstone has a sequence number and no document. JSON null is a document.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Document {
     pub key: Vec<u8>,
     pub seq: u64,

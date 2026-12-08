@@ -961,15 +961,6 @@ fn assert_vector_oracle(leaf: &Leaf, paths: &[Vec<PathStep>]) {
                 "{path:?}"
             );
         }
-        let mut distinct = BTreeSet::new();
-        leaf.visit_distinct_str(path, &mut |key| {
-            assert!(distinct.insert(key.to_owned()), "emitted {key:?} twice");
-        })
-        .unwrap();
-        assert_eq!(
-            distinct,
-            strings.iter().flatten().map(|s| s.to_string()).collect()
-        );
         for selection in selections {
             let chosen: Vec<_> = rows
                 .iter()
@@ -977,6 +968,38 @@ fn assert_vector_oracle(leaf: &Leaf, paths: &[Vec<PathStep>]) {
                 .filter(|(row, _)| selection.is_none_or(|s| s.contains(&(**row as u16))))
                 .map(|(_, strings)| strings)
                 .collect();
+            let mut distinct = BTreeSet::new();
+            leaf.visit_distinct_str_selected(path, selection, &mut |key| {
+                assert!(distinct.insert(key.to_owned()), "emitted {key:?} twice");
+            })
+            .unwrap();
+            assert_eq!(
+                distinct,
+                chosen
+                    .iter()
+                    .flat_map(|s| s.iter())
+                    .map(|s| s.to_string())
+                    .collect()
+            );
+            assert_eq!(
+                leaf.count_variant_selected(path, VariantTag::Str, selection)
+                    .unwrap(),
+                chosen.iter().map(|s| s.len()).sum::<usize>(),
+            );
+            let filtered: Vec<_> = rows
+                .iter()
+                .zip(&ints)
+                .filter(|(row, values)| {
+                    selection.is_none_or(|s| s.contains(&(**row as u16)))
+                        && values.iter().any(|v| (0..=7).contains(v))
+                })
+                .map(|(&row, _)| row as u16)
+                .collect();
+            assert_eq!(
+                leaf.filter_int64_selected(path, Some(0), Some(7), selection)
+                    .unwrap(),
+                filtered,
+            );
             if let Some(selection) = selection {
                 assert_eq!(
                     leaf.count_nonempty_str_selected(path, selection).unwrap(),
@@ -1516,5 +1539,316 @@ fn ad_corrupt_runs_are_rejected() {
             matches!(decoded, Err(Error::Corruption(_))),
             "{reason}: {decoded:?}"
         );
+    }
+}
+
+#[test]
+fn reconcile_fully_shadowed_leaf_reads_no_columns_even_when_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let clean = dir.path().join("clean");
+    let corrupt = dir.path().join("corrupt");
+    let path = [field("s")];
+    let int = [field("n")];
+    let docs: Vec<_> = (0..6)
+        .map(|key| document(key, 1, Some(r#"{"s":"disk","n":20}"#)))
+        .collect();
+    let mut writer = TableWriter::create(&clean, 32).unwrap();
+    writer.append(&docs[..3]).unwrap();
+    writer.append(&docs[3..]).unwrap();
+    writer.finish().unwrap();
+    let pristine = Table::open(&clean, None).unwrap();
+    std::fs::copy(&clean, &corrupt).unwrap();
+    let leaf0 = &pristine.leaves()[0];
+    let col = leaf0.zero.typed_variant(&path, VariantTag::Str).unwrap();
+    let offset = leaf0.zero.columns[col].offset;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&corrupt)
+        .unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, offset).unwrap();
+    file.write_all_at(&[byte[0] ^ 0xff], offset).unwrap();
+    let damaged = Table::open(corrupt, None).unwrap();
+    let mem = MemComponent::new(vec![
+        document(2, 2, Some(r#"{"s":"disk","n":2}"#)),
+        document(1, 2, None),
+        document(0, 2, Some(r#"{"s":"updated","n":30}"#)),
+    ]);
+    let clean_runs = [&pristine];
+    let corrupt_runs = [&damaged];
+    let eager = ComponentStack::new(Some(&mem), &clean_runs);
+    let lazy = ComponentStack::new(Some(&mem), &corrupt_runs);
+
+    macro_rules! check {
+        ($op:ident($($arg:expr),+)) => {{
+            leaf0.reset_read_stats();
+            let (actual, stats) = lazy.$op($($arg,)+ ReconcileMode::LazyBatched).unwrap();
+            let (expected, eager_stats) = eager.$op($($arg,)+ ReconcileMode::EagerCursor).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(stats, ReconcileStats {
+                total_disk_leaves: 2,
+                fully_shadowed_leaves: 1,
+                disjoint_fast_leaves: 1,
+                surviving_disk_rows: 3,
+                skipped_disk_rows: 3,
+                surviving_mem_rows: 2,
+            });
+            assert_eq!(eager_stats.fully_shadowed_leaves, 0);
+            let skipped = &damaged.leaves()[0];
+            for id in 0..skipped.zero.columns.len() {
+                assert_eq!(skipped.column_bytes_read(id), 0, "projected column {id}");
+            }
+            for id in 0..skipped.zero.shared_bucket_count() {
+                assert_eq!(skipped.shared_bucket_bytes_read(id), 0, "bucket {id}");
+            }
+            assert!(leaf0.column_bytes_read(col) > 0);
+        }};
+    }
+    check!(aggregate_str_counts(&path, true));
+    check!(count_distinct_str(&path));
+    check!(filter_int64_and_count_nonempty_str(
+        &int,
+        Some(10),
+        None,
+        &path
+    ));
+    check!(count_rows_containing_str(&path, "disk"));
+    check!(count_union_variants(
+        &path,
+        &[VariantTag::Str, VariantTag::Object]
+    ));
+
+    assert!(matches!(
+        lazy.count_distinct_str(&path, ReconcileMode::EagerCursor),
+        Err(crate::Error::Corruption(_))
+    ));
+}
+
+#[test]
+fn reconcile_disjoint_leaves_never_read_key_sequence_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let tables = [0, 200].map(|start| {
+        let path = dir.path().join(start.to_string());
+        let docs: Vec<_> = (start..start + 100)
+            .map(|key| document(key, key as u64, Some(r#"{"s":"live"}"#)))
+            .collect();
+        write(&path, &docs, 16);
+        Table::open(path, None).unwrap()
+    });
+    let runs = [&tables[0], &tables[1]];
+    let stack = ComponentStack::new(None, &runs);
+    let path = [field("s")];
+    let (counts, stats) = stack
+        .count_union_variants(&path, &[VariantTag::Str], ReconcileMode::LazyBatched)
+        .unwrap();
+    assert_eq!(counts, [200]);
+    assert_eq!(stats.total_disk_leaves, 2);
+    assert_eq!(stats.disjoint_fast_leaves, 2);
+    for table in &tables {
+        let leaf = &table.leaves()[0];
+        assert!(leaf.zero.key_seq_block_bytes() > 0);
+        assert_eq!(leaf.key_seq_bytes_read(), 0);
+        assert!((0..leaf.zero.columns.len()).all(|id| leaf.column_bytes_read(id) == 0));
+    }
+
+    let (eager, stats) = stack
+        .count_union_variants(&path, &[VariantTag::Str], ReconcileMode::EagerCursor)
+        .unwrap();
+    assert_eq!(eager, counts);
+    assert_eq!(stats.disjoint_fast_leaves, 0);
+    assert!(
+        tables
+            .iter()
+            .all(|table| table.leaves()[0].key_seq_bytes_read() > 0)
+    );
+
+    // A bitmap change after stack construction disables only the affected fast path.
+    tables[0].bitmap().mark_deleted(63).unwrap();
+    for table in &tables {
+        table.leaves()[0].reset_read_stats();
+    }
+    let (counts, stats) = stack
+        .count_union_variants(&path, &[VariantTag::Str], ReconcileMode::LazyBatched)
+        .unwrap();
+    assert_eq!(counts, [199]);
+    assert_eq!(stats.disjoint_fast_leaves, 1);
+    assert_eq!(stats.skipped_disk_rows, 1);
+    assert!(tables[0].leaves()[0].key_seq_bytes_read() > 0);
+    assert_eq!(tables[1].leaves()[0].key_seq_bytes_read(), 0);
+}
+
+#[test]
+fn reconcile_four_components_match_compaction_for_queries_and_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let red = r#"{"subject":{"uri":"abc"},"list":["en","en",null],"matrix":[[3,"hot"],[],[8]],"tag":"red","tag":"duplicate"}"#;
+    let blue = r#"{"subject":"did:blue","list":["fr","en"],"matrix":[["",4]],"tag":"blue"}"#;
+    let green =
+        r#"{"subject":"did:green","list":[],"matrix":[[9,{"deep":true}],["cool"]],"tag":null}"#;
+    let white = r#"{"subject":{},"list":["雪"],"matrix":[[],[2,"hot"]],"tag":""}"#;
+    let runs = [
+        vec![
+            document(0, 1, Some(red)),
+            document(1, 1, Some(blue)),
+            document(2, 6, Some(green)),
+            document(3, 3, Some(red)),
+            document(4, 4, Some(blue)),
+            document(6, 3, Some(white)),
+            document(8, 1, Some(red)),
+            document(9, 1, Some(red)),
+        ],
+        vec![
+            document(1, 2, Some(green)),
+            document(2, 5, Some(white)),
+            document(3, 4, Some(blue)),
+            document(4, 4, None),
+            document(5, 4, Some(white)),
+            document(7, 4, Some(red)),
+        ],
+        vec![
+            document(0, 2, Some(blue)),
+            document(3, 4, Some(green)),
+            document(4, 4, Some(white)),
+            document(6, 4, Some(red)),
+            document(7, 6, None),
+            document(9, 2, Some(white)),
+        ],
+    ];
+    let tables: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, docs)| {
+            let path = dir.path().join(format!("run-{i}"));
+            // The first run admits its dynamic paths. Other runs spill.
+            let mut writer = TableWriter::create(&path, if i == 0 { 32 } else { 2 }).unwrap();
+            writer.append(&docs[..4]).unwrap();
+            writer.append(&docs[4..]).unwrap();
+            writer.finish().unwrap();
+            Table::open(path, None).unwrap()
+        })
+        .collect();
+    assert!(
+        tables[1].leaves()[0]
+            .zero
+            .shared_buckets
+            .iter()
+            .any(|bucket| bucket.wire_size > 0)
+    );
+    // A bitmap tombstone at seq 4 wins against another live version at seq 4.
+    tables[1].bitmap().mark_deleted(2).unwrap();
+    // Key 6's higher-sequence disk version invalidates the preceding live row.
+    tables[2].bitmap().mark_deleted(3).unwrap();
+
+    let mem_winners = [
+        document(0, 8, Some(red)),
+        document(5, 4, None),
+        document(9, 2, Some(green)),
+        document(10, 7, Some(blue)),
+    ];
+    let mut docs = vec![
+        document(5, 4, Some(red)),
+        document(9, 2, Some(red)),
+        document(0, 7, Some(white)),
+    ];
+    docs.extend(mem_winners.iter().cloned());
+    docs.push(document(5, 4, Some(white)));
+    let mem = MemComponent::from(docs.as_slice());
+    assert_eq!(mem.len(), 4);
+    assert_eq!(mem.min_key(), Some(mem_winners[0].key.as_slice()));
+    assert_eq!(mem.max_key(), Some(mem_winners[3].key.as_slice()));
+    assert!(!mem.lookup_key(&mem_winners[1].key).unwrap().live);
+
+    let mem_path = dir.path().join("mem-as-disk");
+    write(&mem_path, &mem_winners, 2);
+    let compact_path = dir.path().join("compacted");
+    let disk_mem = Table::open(mem_path, None).unwrap();
+    let refs: Vec<_> = tables.iter().collect();
+    let stack = ComponentStack::new(Some(&mem), &refs);
+    let mut sources = refs.clone();
+    sources.push(&disk_mem);
+    compact(&sources, &compact_path, 64).unwrap();
+    let compacted = Table::open(compact_path, None).unwrap();
+    let leaf = &compacted.leaves()[0];
+
+    let tag = [field("tag")];
+    let list = [field("list"), PathStep::Each];
+    let matrix = [field("matrix"), PathStep::Each, PathStep::Each];
+    let subject = [field("subject")];
+    let kinds = [VariantTag::Object, VariantTag::Str, VariantTag::Null];
+    let mut aggregate = std::collections::BTreeMap::new();
+    leaf.aggregate_str_counts(&tag, true, None, &mut |key, count| {
+        *aggregate.entry(key.map(str::to_owned)).or_insert(0) += count;
+    })
+    .unwrap();
+    let mut distinct = std::collections::BTreeSet::new();
+    leaf.visit_distinct_str(&matrix, &mut |s| {
+        distinct.insert(s.to_owned());
+    })
+    .unwrap();
+    let filter = leaf.filter_int64(&matrix, Some(3), Some(8)).unwrap();
+
+    for mode in [ReconcileMode::LazyBatched, ReconcileMode::EagerCursor] {
+        assert_eq!(
+            stack.aggregate_str_counts(&tag, true, mode).unwrap().0,
+            aggregate
+        );
+        assert_eq!(
+            stack.count_distinct_str(&matrix, mode).unwrap().0,
+            distinct.len()
+        );
+        assert_eq!(
+            stack
+                .filter_int64_and_count_nonempty_str(&matrix, Some(3), Some(8), &matrix, mode)
+                .unwrap()
+                .0,
+            leaf.count_nonempty_str_selected(&matrix, &filter).unwrap(),
+        );
+        assert_eq!(
+            stack
+                .count_rows_containing_str(&list, "en", mode)
+                .unwrap()
+                .0,
+            leaf.count_rows_containing_str(&list, "en", None).unwrap(),
+        );
+        assert_eq!(
+            stack
+                .count_union_variants(&subject, &kinds, mode)
+                .unwrap()
+                .0,
+            kinds.map(|kind| leaf.count_variant(&subject, kind).unwrap()),
+        );
+        assert_eq!(
+            stack.count_union_variants(&matrix, &kinds, mode).unwrap().0,
+            kinds.map(|kind| leaf.count_variant(&matrix, kind).unwrap()),
+        );
+    }
+
+    fn assert_value(actual: Option<JsonValue>, expected: Option<JsonValue>) {
+        match (actual, expected) {
+            (Some(actual), Some(expected)) => {
+                assert!(actual.semantic_eq(&expected), "{actual:?} != {expected:?}")
+            }
+            (actual, expected) => assert_eq!(actual, expected),
+        }
+    }
+    for k in 0u32..12 {
+        let key = k.to_be_bytes();
+        let actual = stack.get_document(&key).unwrap();
+        if [3, 4, 5, 6, 7, 11].contains(&k) {
+            assert!(actual.is_none(), "key {k} must be absent");
+        }
+        assert_value(actual, compacted.get_document(&key).unwrap());
+    }
+    let rows = leaf.rows().unwrap();
+    let ordinals: Vec<_> = (0..rows.len()).collect();
+    let expected = leaf.assemble(&ordinals).unwrap();
+    let actual = stack.assemble_all().unwrap();
+    assert_eq!(actual.len(), rows.len());
+    for ((actual, row), value) in actual.into_iter().zip(rows).zip(expected) {
+        assert_eq!(
+            (actual.key, actual.seq, actual.value.is_some()),
+            (row.key, row.seq, row.live)
+        );
+        assert_value(actual.value, value);
     }
 }

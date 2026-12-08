@@ -14,42 +14,55 @@ impl Leaf {
         lo: Option<i64>,
         hi: Option<i64>,
     ) -> Result<Vec<u16>> {
-        if !self.zero.may_contain_int(path, lo, hi) {
+        self.filter_int64_selected(path, lo, hi, None)
+    }
+
+    /// Filter selected live rows, returning sorted, unique physical ordinals.
+    pub fn filter_int64_selected(
+        &self,
+        path: &[PathStep],
+        lo: Option<i64>,
+        hi: Option<i64>,
+        selected: Option<&[u16]>,
+    ) -> Result<Vec<u16>> {
+        let selected = self.checked_selection(selected)?;
+        let selected = selected.as_deref();
+        if selected.is_some_and(<[u16]>::is_empty) || !self.zero.may_contain_int(path, lo, hi) {
             return Ok(Vec::new());
         }
         let lo = lo.unwrap_or(i64::MIN);
         let hi = hi.unwrap_or(i64::MAX);
         let matches = |value| (lo..=hi).contains(&value);
         let columns = self.variant_columns(path, VariantTag::Int64)?;
-        let mut selected = Vec::new();
+        let mut matches_rows = Vec::new();
         if columns.legacy.is_some() {
-            for row in self.live_ordinals(None) {
+            for row in self.live_ordinals(selected) {
                 let mut found = false;
                 columns.visit_row(row, |_, cell| {
                     found |= matches!(cell, CellRef::Int64(value) if matches(value));
                 })?;
                 if found {
-                    selected.push(row as u16);
+                    matches_rows.push(row as u16);
                 }
             }
         } else if let Some(column) = &columns.column
             && let TypedValues::Int64(values) = &column.values
         {
-            if column.offsets.is_empty() {
+            if column.offsets.is_empty() && selected.is_none() {
                 for (row, &value) in values.iter().enumerate() {
                     if matches(value) && self.zero.is_live(row) {
-                        selected.push(row as u16);
+                        matches_rows.push(row as u16);
                     }
                 }
             } else {
-                for row in self.live_ordinals(None) {
+                for row in self.live_ordinals(selected) {
                     if values[column.range(row)].iter().copied().any(matches) {
-                        selected.push(row as u16);
+                        matches_rows.push(row as u16);
                     }
                 }
             }
         }
-        Ok(selected)
+        Ok(matches_rows)
     }
 
     /// Count selected live rows containing at least one nonempty string.
@@ -201,8 +214,23 @@ impl Leaf {
 
     /// Emit each distinct string in live rows once per leaf.
     pub fn visit_distinct_str(&self, path: &[PathStep], sink: &mut impl FnMut(&str)) -> Result<()> {
+        self.visit_distinct_str_selected(path, None, sink)
+    }
+
+    /// Emit each distinct string among the selected live rows once per leaf.
+    pub fn visit_distinct_str_selected(
+        &self,
+        path: &[PathStep],
+        selected: Option<&[u16]>,
+        sink: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        let selected = self.checked_selection(selected)?;
+        let selected = selected.as_deref();
+        if selected.is_some_and(<[u16]>::is_empty) {
+            return Ok(());
+        }
         let columns = self.variant_columns(path, VariantTag::Str)?;
-        let rows = self.live_ordinals(None);
+        let rows = self.live_ordinals(selected);
         if columns.legacy.is_some() {
             let mut seen = ExactStringSet::default();
             for row in rows {
@@ -248,6 +276,63 @@ impl Leaf {
             }
         }
         Ok(())
+    }
+
+    /// Count defined tuples of an immutable leaf's path variant. The directory
+    /// answers this without reading any pages unless overflow can affect the path.
+    pub fn count_variant(&self, path: &[PathStep], kind: VariantTag) -> Result<usize> {
+        self.count_variant_selected(path, kind, None)
+    }
+
+    /// Count every defined tuple of the variant among the selected live rows.
+    pub fn count_variant_selected(
+        &self,
+        path: &[PathStep],
+        kind: VariantTag,
+        selected: Option<&[u16]>,
+    ) -> Result<usize> {
+        let selected = self.checked_selection(selected)?;
+        let selected = selected.as_deref();
+        if selected.is_some_and(<[u16]>::is_empty) {
+            return Ok(0);
+        }
+        let col = self.zero.typed_variant(path, kind);
+        if selected.is_none()
+            && self.variant_counts_respect_live_mask()
+            && !((col.is_none() || self.zero.legacy_overflow().is_some())
+                && self.zero.overflow_may_affect_value(path))
+        {
+            return Ok(col.map_or(0, |col| self.zero.columns[col].present_count));
+        }
+        let columns = self.variant_columns(path, kind)?;
+        let rows = self.live_ordinals(selected);
+        if columns.legacy.is_some() {
+            let mut count = 0;
+            for row in rows {
+                columns.visit_row(row, |_, _| count += 1)?;
+            }
+            Ok(count)
+        } else {
+            Ok(columns
+                .column
+                .as_ref()
+                .map_or(0, |col| rows.map(|row| col.range(row).len()).sum()))
+        }
+    }
+
+    fn variant_counts_respect_live_mask(&self) -> bool {
+        // With a complete typed root and one root per live document, no
+        // tombstone can own any tuples. Otherwise apply the live mask to
+        // decoded ordinals, including leaves retaining physical dead values.
+        self.zero.all_live()
+            || (!self.zero.overflow_index.may_contain_exact(&[])
+                && self
+                    .zero
+                    .schema
+                    .variants(&[])
+                    .map(|(_, col)| self.zero.columns[col].present_count)
+                    .sum::<usize>()
+                    == self.zero.live_rows)
     }
 
     fn checked_selection<'a>(&self, selected: Option<&'a [u16]>) -> Result<Option<Cow<'a, [u16]>>> {

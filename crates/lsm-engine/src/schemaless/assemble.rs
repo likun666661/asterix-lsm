@@ -222,23 +222,6 @@ impl Leaf {
         Ok(())
     }
 
-    /// Count defined tuples of an immutable leaf's path variant. The directory
-    /// answers this without reading any pages unless overflow can affect the path.
-    pub fn count_variant(&self, path: &[PathStep], kind: VariantTag) -> Result<usize> {
-        let col = self.zero.typed_variant(path, kind);
-        if (col.is_none() || self.zero.legacy_overflow().is_some())
-            && self.zero.overflow_may_affect_value(path)
-        {
-            let columns = self.variant_columns(path, kind)?;
-            let mut count = 0;
-            for row in self.live_ordinals(None) {
-                columns.visit_row(row, |_, _| count += 1)?;
-            }
-            return Ok(count);
-        }
-        Ok(col.map_or(0, |col| self.zero.columns[col].present_count))
-    }
-
     /// Project a single variant without reading sibling or descendant columns.
     /// Containers yield presence markers, and arrays carry their lengths.
     pub fn project_variant(&self, path: &[PathStep], kind: VariantTag) -> Result<ScalarProjection> {

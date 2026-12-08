@@ -13,6 +13,7 @@ mod json;
 pub(crate) mod key_seq;
 mod merge;
 mod overflow;
+mod reconcile;
 mod schema;
 pub(crate) mod shared;
 mod shred;
@@ -31,6 +32,7 @@ pub use format::{
 pub use json::{JsonTextOperations, JsonValue, json_text_operations};
 pub use key_seq::RESTART_INTERVAL;
 pub use merge::{compact, compact_reassemble, compact_with_options, compact_with_policy};
+pub use reconcile::{ComponentStack, MemComponent, ReconcileMode, ReconcileStats};
 pub use schema::{
     ColumnId, ColumnMapping, ColumnPath, DEFAULT_MAX_DYNAMIC_PATHS, NodeId, PathPolicy, PathStep,
     SchemaNode, SchemaTree, VariantTag, merge_schemas,

@@ -4,13 +4,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use lsm_engine::ColumnarScanOptions;
-use lsm_engine::schemaless::{ExactStringSet, PathStep, Table, VariantTag};
+use lsm_engine::schemaless::{
+    ComponentStack, ExactStringSet, PathStep, ReconcileMode, ReconcileStats, Table, VariantTag,
+};
 use lsm_jsonbench::{BlueskyDataset, RAW_JSON};
 use serde_json::{Value, json};
 
 use crate::{LIVE, Result, cache, elapsed, raw_path};
 
-const THRESHOLD: i64 = 1732207132789926;
+pub(crate) const THRESHOLD: i64 = 1732207132789926;
 const QUERIES: usize = 7;
 const PAX_DID: usize = 1;
 const PAX_COLLECTION: usize = 2;
@@ -148,6 +150,57 @@ pub(crate) fn amax(table: &Table, query: usize, path: &[PathStep]) -> Result<(An
         result.answer(query)
     };
     Ok((answer, skipped))
+}
+
+pub(crate) fn stack(
+    stack: &ComponentStack<'_>,
+    query: usize,
+    path: &[PathStep],
+    mode: ReconcileMode,
+) -> Result<(Answer, ReconcileStats)> {
+    let mut result = Aggregate::default();
+    let stats = match query {
+        0 | 4 | 5 => {
+            let (groups, stats) = stack.aggregate_str_counts(path, query == 0, mode)?;
+            for (key, count) in groups {
+                if let Some(key) = key {
+                    result.groups.insert(key, count);
+                } else {
+                    result.null_group = count;
+                }
+            }
+            stats
+        }
+        1 => {
+            let (count, stats) = stack.count_distinct_str(path, mode)?;
+            return Ok((vec![vec![json!(count)]], stats));
+        }
+        2 | 3 => {
+            let (count, stats) = if query == 2 {
+                let time = [PathStep::field("time_us")];
+                stack.filter_int64_and_count_nonempty_str(
+                    &time,
+                    Some(THRESHOLD),
+                    None,
+                    path,
+                    mode,
+                )?
+            } else {
+                stack.count_rows_containing_str(path, "en", mode)?
+            };
+            result.count = count as u64;
+            stats
+        }
+        6 => {
+            let (counts, stats) =
+                stack.count_union_variants(path, &[VariantTag::Str, VariantTag::Object], mode)?;
+            result.add_group("str", counts[0] as u64);
+            result.add_group("object", counts[1] as u64);
+            stats
+        }
+        _ => unreachable!(),
+    };
+    Ok((result.answer(query), stats))
 }
 
 fn pax(db: &BlueskyDataset, query: usize, path: &[PathStep]) -> Result<(Answer, u64, u64)> {

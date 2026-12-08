@@ -261,6 +261,10 @@ impl MutableBitmap {
         Ok(self.inner.mark(pos as u32))
     }
 
+    pub(crate) fn is_deleted(&self, pos: usize) -> bool {
+        self.inner.contains(pos as u32)
+    }
+
     pub(crate) fn snapshot(&self) -> Vec<u64> {
         self.inner.snapshot()
     }

@@ -3,6 +3,7 @@ mod query;
 mod raw_path;
 mod stage67;
 mod stage68;
+mod stage69;
 mod stress;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -31,7 +32,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [phase, source, work] = args.as_slice() else {
         return Err(
-            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68} SOURCE WORK"
+            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68|stage69} SOURCE WORK"
                 .into(),
         );
     };
@@ -48,6 +49,7 @@ fn main() -> Result<()> {
         Some("poison") => poison::run(work),
         Some("stage67") => stage67::run(source, work),
         Some("stage68") => stage68::run(source, work),
+        Some("stage69") => stage69::run(source, work),
         _ => Err("unknown Stage 6 benchmark phase".into()),
     }
 }

@@ -98,7 +98,7 @@ fn bluesky(source: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_bluesky(source: &Path, table: &Table) -> Result<()> {
+pub(crate) fn verify_bluesky(source: &Path, table: &Table) -> Result<()> {
     let mut model = rows(source, "live-model.csv")?;
     let mut live = 0;
     let mut physical = 0;
@@ -138,7 +138,7 @@ struct RecordedAnswer {
     exact_result_json: String,
 }
 
-fn bluesky_answers() -> Result<[query::Answer; 7]> {
+pub(crate) fn bluesky_answers() -> Result<[query::Answer; 7]> {
     let mut answers: [Option<query::Answer>; 7] = Default::default();
     for row in csv::Reader::from_reader(BASELINE.as_bytes()).deserialize::<RecordedAnswer>() {
         let row = row?;

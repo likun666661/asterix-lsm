@@ -1,0 +1,720 @@
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::iter::Enumerate;
+use std::vec::IntoIter;
+
+use super::assemble::VariantColumns;
+use super::typed::CellRef;
+use super::{
+    Document, ExactStringSet, JsonValue, Leaf, LookupHit, PathStep, RowMeta, Table, VariantTag,
+};
+use crate::{Result, bitmap::is_deleted};
+
+/// Immutable row-major snapshot sorted by primary key.
+pub struct MemComponent {
+    docs: Vec<Document>,
+}
+
+impl MemComponent {
+    pub fn new(mut docs: Vec<Document>) -> Self {
+        // Reverse input order so stable sorting keeps the last equally ranked
+        // version, as if the input documents were separate runs in that order.
+        docs.reverse();
+        docs.sort_by(|a, b| {
+            a.key
+                .cmp(&b.key)
+                .then_with(|| (b.seq, b.value.is_none()).cmp(&(a.seq, a.value.is_none())))
+        });
+        docs.dedup_by(|a, b| a.key == b.key);
+        Self { docs }
+    }
+
+    pub fn min_key(&self) -> Option<&[u8]> {
+        self.docs.first().map(|doc| doc.key.as_slice())
+    }
+
+    pub fn max_key(&self) -> Option<&[u8]> {
+        self.docs.last().map(|doc| doc.key.as_slice())
+    }
+
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    pub fn lookup_key(&self, key: &[u8]) -> Option<LookupHit> {
+        let ordinal = self
+            .docs
+            .binary_search_by(|doc| doc.key.as_slice().cmp(key))
+            .ok()?;
+        let doc = &self.docs[ordinal];
+        Some(LookupHit {
+            ordinal,
+            seq: doc.seq,
+            live: doc.value.is_some(),
+        })
+    }
+
+    fn overlaps(&self, min: &[u8], max: &[u8]) -> bool {
+        let first = self.docs.partition_point(|doc| doc.key.as_slice() < min);
+        self.docs
+            .get(first)
+            .is_some_and(|doc| doc.key.as_slice() <= max)
+    }
+}
+
+impl From<&[Document]> for MemComponent {
+    fn from(docs: &[Document]) -> Self {
+        Self::new(docs.to_vec())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReconcileMode {
+    #[default]
+    LazyBatched,
+    EagerCursor,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileStats {
+    pub total_disk_leaves: usize,
+    /// Leaves with no surviving rows whose column pages were never requested.
+    pub fully_shadowed_leaves: usize,
+    pub disjoint_fast_leaves: usize,
+    pub surviving_disk_rows: usize,
+    pub skipped_disk_rows: usize,
+    pub surviving_mem_rows: usize,
+}
+
+/// A query view of immutable runs and an optional row-major snapshot.
+/// On equally sequenced live versions, later runs take precedence, then mem.
+pub struct ComponentStack<'a> {
+    mem: Option<&'a MemComponent>,
+    tables: &'a [&'a Table],
+}
+
+type SelectionVector = Vec<u16>;
+
+impl<'a> ComponentStack<'a> {
+    pub fn new(mem: Option<&'a MemComponent>, tables: &'a [&'a Table]) -> Self {
+        Self { mem, tables }
+    }
+
+    pub fn aggregate_str_counts(
+        &self,
+        path: &[PathStep],
+        include_missing_as_null: bool,
+        mode: ReconcileMode,
+    ) -> Result<(BTreeMap<Option<String>, u64>, ReconcileStats)> {
+        let mut counts = StringCounts::default();
+        let stats = self.scan(
+            mode,
+            Scan::Aggregate(path, include_missing_as_null, &mut counts),
+        )?;
+        let mut groups: BTreeMap<_, _> = counts
+            .groups
+            .into_iter()
+            .map(|(k, v)| (Some(k), v))
+            .collect();
+        if counts.missing != 0 {
+            groups.insert(None, counts.missing);
+        }
+        Ok((groups, stats))
+    }
+
+    pub fn count_distinct_str(
+        &self,
+        path: &[PathStep],
+        mode: ReconcileMode,
+    ) -> Result<(usize, ReconcileStats)> {
+        let mut seen = ExactStringSet::default();
+        let stats = self.scan(mode, Scan::Distinct(path, &mut seen))?;
+        Ok((seen.len(), stats))
+    }
+
+    pub fn filter_int64_and_count_nonempty_str(
+        &self,
+        int_path: &[PathStep],
+        lo: Option<i64>,
+        hi: Option<i64>,
+        str_path: &[PathStep],
+        mode: ReconcileMode,
+    ) -> Result<(usize, ReconcileStats)> {
+        let mut count = 0;
+        let stats = self.scan(mode, Scan::Filter(int_path, lo, hi, str_path, &mut count))?;
+        Ok((count, stats))
+    }
+
+    pub fn count_rows_containing_str(
+        &self,
+        path: &[PathStep],
+        needle: &str,
+        mode: ReconcileMode,
+    ) -> Result<(usize, ReconcileStats)> {
+        let mut count = 0;
+        let stats = self.scan(mode, Scan::Contains(path, needle, &mut count))?;
+        Ok((count, stats))
+    }
+
+    /// Count defined tuples of each requested variant in input order.
+    pub fn count_union_variants(
+        &self,
+        path: &[PathStep],
+        variants: &[VariantTag],
+        mode: ReconcileMode,
+    ) -> Result<(Vec<usize>, ReconcileStats)> {
+        let mut counts = vec![0; variants.len()];
+        let stats = self.scan(mode, Scan::Variants(path, variants, &mut counts))?;
+        Ok((counts, stats))
+    }
+
+    /// Assemble only the winning live version of an exact key.
+    pub fn get_document(&self, key: &[u8]) -> Result<Option<JsonValue>> {
+        let mut best = self
+            .mem
+            .and_then(|mem| mem.lookup_key(key))
+            .map(|hit| Version {
+                source: self.tables.len(),
+                leaf: 0,
+                ordinal: hit.ordinal,
+                seq: hit.seq,
+                live: hit.live,
+            });
+        for (source, table) in self.tables.iter().enumerate() {
+            if let Some((leaf, hit)) = table.lookup_key(key)? {
+                let pos = table.leaves()[leaf].zero.first_pos as usize + hit.ordinal;
+                let version = Version {
+                    source,
+                    leaf,
+                    ordinal: hit.ordinal,
+                    seq: hit.seq,
+                    live: hit.live && !table.bitmap().is_deleted(pos),
+                };
+                if best.is_none_or(|best| version.rank() > best.rank()) {
+                    best = Some(version);
+                }
+            }
+        }
+        let Some(best) = best.filter(|best| best.live) else {
+            return Ok(None);
+        };
+        if let Some(table) = self.tables.get(best.source) {
+            Ok(table.leaves()[best.leaf]
+                .assemble(&[best.ordinal])?
+                .pop()
+                .unwrap())
+        } else {
+            Ok(self.mem.unwrap().docs[best.ordinal].value.clone())
+        }
+    }
+
+    /// Assemble winners in primary-key order, retaining versioned tombstones
+    /// so the result can be written as a run and merged with older runs.
+    pub fn assemble_all(&self) -> Result<Vec<Document>> {
+        let masks = self.snapshot_bitmaps();
+        let mut docs = Vec::new();
+        let mut picks = self.per_leaf(Vec::<(usize, usize)>::new);
+        self.merge_keys(&masks, None, None, |key, version| {
+            let mut value = None;
+            if version.live {
+                if let Some(run) = picks.get_mut(version.source) {
+                    run[version.leaf].push((docs.len(), version.ordinal));
+                } else {
+                    value = self.mem.unwrap().docs[version.ordinal].value.clone();
+                }
+            }
+            docs.push(Document {
+                key: key.into_owned(),
+                seq: version.seq,
+                value,
+            });
+        })?;
+        for (table, run) in self.tables.iter().zip(picks) {
+            for (leaf, rows) in table.leaves().iter().zip(run) {
+                if !rows.is_empty() {
+                    let ordinals: Vec<_> = rows.iter().map(|&(_, ordinal)| ordinal).collect();
+                    for ((index, _), value) in rows.into_iter().zip(leaf.assemble(&ordinals)?) {
+                        docs[index].value = value;
+                    }
+                }
+            }
+        }
+        Ok(docs)
+    }
+
+    fn scan(&self, mode: ReconcileMode, mut scan: Scan<'_>) -> Result<ReconcileStats> {
+        let masks = self.snapshot_bitmaps();
+        let mut stats = ReconcileStats::default();
+        for leaf in self.tables.iter().flat_map(|table| table.leaves()) {
+            stats.total_disk_leaves += 1;
+            stats.skipped_disk_rows += leaf.zero.row_count;
+        }
+        let lazy = mode == ReconcileMode::LazyBatched;
+        let bypass = lazy.then(|| self.disjoint_leaves(&masks));
+        let mut survivors = lazy.then(|| self.per_leaf(SelectionVector::new));
+        let mut mem_survivors = Vec::new();
+        self.merge_keys(
+            &masks,
+            bypass.as_deref(),
+            (!lazy).then_some(&mut scan),
+            |_, winner| {
+                if winner.live {
+                    if winner.source == self.tables.len() {
+                        stats.surviving_mem_rows += 1;
+                        if lazy {
+                            mem_survivors.push(winner.ordinal);
+                        }
+                    } else {
+                        stats.surviving_disk_rows += 1;
+                        if let Some(rows) = &mut survivors {
+                            rows[winner.source][winner.leaf].push(winner.ordinal as u16);
+                        }
+                    }
+                }
+            },
+        )?;
+        if let Some(survivors) = survivors {
+            if let Some(mem) = self.mem {
+                for ordinal in mem_survivors {
+                    scan.mem_row(mem.docs[ordinal].value.as_ref().unwrap());
+                }
+            }
+            let bypass = bypass.unwrap();
+            for (source, table) in self.tables.iter().enumerate() {
+                for (index, leaf) in table.leaves().iter().enumerate() {
+                    let rows = &survivors[source][index];
+                    let fast = bypass[source][index];
+                    let live = if fast {
+                        stats.disjoint_fast_leaves += 1;
+                        stats.surviving_disk_rows += leaf.zero.live_rows;
+                        leaf.zero.live_rows
+                    } else {
+                        rows.len()
+                    };
+                    if live == 0 {
+                        stats.fully_shadowed_leaves += 1;
+                        continue;
+                    }
+                    let selected = (live != leaf.zero.live_rows).then_some(rows.as_slice());
+                    scan.batch(leaf, selected)?;
+                }
+            }
+        }
+        stats.skipped_disk_rows -= stats.surviving_disk_rows;
+        Ok(stats)
+    }
+
+    fn snapshot_bitmaps(&self) -> Vec<Vec<u64>> {
+        self.tables
+            .iter()
+            .map(|table| table.bitmap().snapshot())
+            .collect()
+    }
+
+    fn per_leaf<T>(&self, create: impl Fn() -> T) -> Vec<Vec<T>> {
+        self.tables
+            .iter()
+            .map(|table| table.leaves().iter().map(|_| create()).collect())
+            .collect()
+    }
+
+    fn disjoint_leaves(&self, masks: &[Vec<u64>]) -> Vec<Vec<bool>> {
+        self.tables
+            .iter()
+            .enumerate()
+            .map(|(source, table)| {
+                table
+                    .leaves()
+                    .iter()
+                    .map(|leaf| {
+                        let min = leaf.zero.min_key();
+                        let max = leaf.zero.max_key();
+                        !self.mem.is_some_and(|mem| mem.overlaps(min, max))
+                            && !self.tables.iter().enumerate().any(|(other, table)| {
+                                other != source && overlaps(table.leaves(), min, max)
+                            })
+                            && !leaf_has_deletes(leaf, &masks[source])
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn merge_keys<'q>(
+        &self,
+        masks: &[Vec<u64>],
+        bypass: Option<&[Vec<bool>]>,
+        mut eager: Option<&mut Scan<'q>>,
+        mut visit: impl FnMut(Cow<'a, [u8]>, Version),
+    ) -> Result<()> {
+        let mut cursors: Vec<_> = self
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(source, table)| DiskCursor {
+                leaves: table.leaves(),
+                mask: &masks[source],
+                bypass: bypass.map(|runs| runs[source].as_slice()),
+                next_leaf: 0,
+                rows: Vec::new().into_iter().enumerate(),
+                columns: Vec::new(),
+            })
+            .collect();
+        let mut mem = self.mem.into_iter().flat_map(|mem| &mem.docs).enumerate();
+        let mut queue = BinaryHeap::new();
+        let mut advance = |source: usize,
+                           cursors: &mut [DiskCursor<'_, 'q>],
+                           queue: &mut BinaryHeap<_>,
+                           eager: Option<&Scan<'q>>|
+         -> Result<()> {
+            if let Some(cursor) = cursors.get_mut(source) {
+                if let Some((key, version)) = cursor.next(source, eager)? {
+                    queue.push(Reverse((Cow::Owned(key), version)));
+                }
+            } else if let Some((ordinal, doc)) = mem.next() {
+                queue.push(Reverse((
+                    Cow::Borrowed(doc.key.as_slice()),
+                    Version {
+                        source,
+                        leaf: 0,
+                        ordinal,
+                        seq: doc.seq,
+                        live: doc.value.is_some(),
+                    },
+                )));
+            }
+            Ok(())
+        };
+        for source in 0..=self.tables.len() {
+            advance(source, &mut cursors, &mut queue, eager.as_deref())?;
+        }
+        let mut ties = Vec::new();
+        while let Some(Reverse((key, first))) = queue.pop() {
+            let mut winner = first;
+            while queue.peek().is_some_and(|Reverse((next, _))| *next == key) {
+                let Reverse((_, next)) = queue.pop().unwrap();
+                ties.push(next.source);
+                if next.rank() > winner.rank() {
+                    winner = next;
+                }
+            }
+            // The winning cursor's projections remain pinned until after evaluation.
+            if winner.live {
+                if let Some(cursor) = cursors.get(winner.source) {
+                    if let Some(scan) = eager.as_deref_mut() {
+                        scan.eager_row(&cursor.columns, winner.ordinal)?;
+                    }
+                } else if let Some(scan) = eager.as_deref_mut() {
+                    scan.mem_row(
+                        self.mem.unwrap().docs[winner.ordinal]
+                            .value
+                            .as_ref()
+                            .unwrap(),
+                    );
+                }
+            }
+            visit(key, winner);
+            for source in std::iter::once(first.source).chain(ties.drain(..)) {
+                advance(source, &mut cursors, &mut queue, eager.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn overlaps(leaves: &[Leaf], min: &[u8], max: &[u8]) -> bool {
+    let first = leaves.partition_point(|leaf| leaf.zero.max_key() < min);
+    leaves
+        .get(first)
+        .is_some_and(|leaf| leaf.zero.min_key() <= max)
+}
+
+fn leaf_has_deletes(leaf: &Leaf, mask: &[u64]) -> bool {
+    let first = leaf.zero.first_pos as usize;
+    let last = first + leaf.zero.row_count - 1;
+    let first_bits = u64::MAX << (first % 64);
+    let last_bits = u64::MAX >> (63 - last % 64);
+    let (tail, rest) = mask[first / 64..=last / 64].split_last().unwrap();
+    match rest.split_first() {
+        None => tail & first_bits & last_bits != 0,
+        Some((head, middle)) => {
+            head & first_bits != 0 || tail & last_bits != 0 || middle.iter().any(|&word| word != 0)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Version {
+    source: usize,
+    leaf: usize,
+    ordinal: usize,
+    seq: u64,
+    live: bool,
+}
+
+impl Version {
+    fn rank(self) -> (u64, bool, usize) {
+        (self.seq, !self.live, self.source)
+    }
+}
+
+struct DiskCursor<'a, 'q> {
+    leaves: &'a [Leaf],
+    mask: &'a [u64],
+    bypass: Option<&'a [bool]>,
+    next_leaf: usize,
+    rows: Enumerate<IntoIter<RowMeta>>,
+    columns: Vec<VariantColumns<'q>>,
+}
+
+impl<'q> DiskCursor<'_, 'q> {
+    fn next(
+        &mut self,
+        source: usize,
+        eager: Option<&Scan<'q>>,
+    ) -> Result<Option<(Vec<u8>, Version)>> {
+        let (ordinal, row) = loop {
+            if let Some(row) = self.rows.next() {
+                break row;
+            }
+            self.columns.clear();
+            let Some(leaf) = self.leaves.get(self.next_leaf) else {
+                return Ok(None);
+            };
+            let index = self.next_leaf;
+            self.next_leaf += 1;
+            if self.bypass.is_some_and(|bypass| bypass[index]) {
+                continue;
+            }
+            if let Some(scan) = eager {
+                scan.open_columns(leaf, &mut self.columns)?;
+            }
+            self.rows = leaf.rows()?.into_iter().enumerate();
+        };
+        let leaf = self.next_leaf - 1;
+        let pos = self.leaves[leaf].zero.first_pos as u32 + ordinal as u32;
+        let version = Version {
+            source,
+            leaf,
+            ordinal,
+            seq: row.seq,
+            live: row.live && !is_deleted(self.mask, pos),
+        };
+        Ok(Some((row.key, version)))
+    }
+}
+
+#[derive(Default)]
+struct StringCounts {
+    groups: BTreeMap<String, u64>,
+    missing: u64,
+}
+
+impl StringCounts {
+    fn add(&mut self, text: Option<&str>, count: u64) {
+        if let Some(text) = text {
+            if let Some(total) = self.groups.get_mut(text) {
+                *total += count;
+            } else {
+                self.groups.insert(text.to_owned(), count);
+            }
+        } else {
+            self.missing += count;
+        }
+    }
+}
+
+enum Scan<'a> {
+    Aggregate(&'a [PathStep], bool, &'a mut StringCounts),
+    Distinct(&'a [PathStep], &'a mut ExactStringSet),
+    Filter(
+        &'a [PathStep],
+        Option<i64>,
+        Option<i64>,
+        &'a [PathStep],
+        &'a mut usize,
+    ),
+    Contains(&'a [PathStep], &'a str, &'a mut usize),
+    Variants(&'a [PathStep], &'a [VariantTag], &'a mut [usize]),
+}
+
+impl<'a> Scan<'a> {
+    fn batch(&mut self, leaf: &Leaf, selected: Option<&[u16]>) -> Result<()> {
+        match self {
+            Self::Aggregate(path, missing, counts) => {
+                leaf.aggregate_str_counts(path, *missing, selected, &mut |text, count| {
+                    counts.add(text, count)
+                })?;
+            }
+            Self::Distinct(path, seen) => {
+                leaf.visit_distinct_str_selected(path, selected, &mut |text| {
+                    seen.insert(text);
+                })?;
+            }
+            Self::Filter(int, lo, hi, text, count) => {
+                let matches = leaf.filter_int64_selected(int, *lo, *hi, selected)?;
+                **count += leaf.count_nonempty_str_selected(text, &matches)?;
+            }
+            Self::Contains(path, needle, count) => {
+                **count += leaf.count_rows_containing_str(path, needle, selected)?;
+            }
+            Self::Variants(path, kinds, counts) => {
+                for (&kind, count) in kinds.iter().zip(counts.iter_mut()) {
+                    *count += leaf.count_variant_selected(path, kind, selected)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_columns(&self, leaf: &Leaf, columns: &mut Vec<VariantColumns<'a>>) -> Result<()> {
+        let mut open = |path: &'a [PathStep], kind| -> Result<()> {
+            columns.push(leaf.variant_columns(path, kind)?);
+            Ok(())
+        };
+        match self {
+            Self::Aggregate(path, ..) | Self::Distinct(path, ..) | Self::Contains(path, ..) => {
+                open(path, VariantTag::Str)?;
+            }
+            Self::Filter(int, _, _, text, _) => {
+                open(int, VariantTag::Int64)?;
+                open(text, VariantTag::Str)?;
+            }
+            Self::Variants(path, kinds, _) => {
+                for &kind in *kinds {
+                    open(path, kind)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn eager_row(&mut self, columns: &[VariantColumns<'_>], row: usize) -> Result<()> {
+        match self {
+            Self::Aggregate(_, missing, counts) => {
+                let mut present = false;
+                columns[0].visit_row(row, |_, cell| {
+                    if let CellRef::Str(text) = cell {
+                        counts.add(Some(text), 1);
+                        present = true;
+                    }
+                })?;
+                if *missing && !present {
+                    counts.add(None, 1);
+                }
+            }
+            Self::Distinct(_, seen) => {
+                columns[0].visit_row(row, |_, cell| {
+                    if let CellRef::Str(text) = cell {
+                        seen.insert(text);
+                    }
+                })?;
+            }
+            Self::Filter(_, lo, hi, _, count) => {
+                let mut found = false;
+                columns[0].visit_row(row, |_, cell| {
+                    found |= matches!(cell, CellRef::Int64(val) if in_range(val, *lo, *hi));
+                })?;
+                if found {
+                    let mut nonempty = false;
+                    columns[1].visit_row(row, |_, cell| {
+                        nonempty |= matches!(cell, CellRef::Str(text) if !text.is_empty());
+                    })?;
+                    **count += usize::from(nonempty);
+                }
+            }
+            Self::Contains(_, needle, count) => {
+                let mut found = false;
+                columns[0].visit_row(row, |_, cell| {
+                    found |= matches!(cell, CellRef::Str(text) if text == *needle);
+                })?;
+                **count += usize::from(found);
+            }
+            Self::Variants(_, _, counts) => {
+                for (column, count) in columns.iter().zip(counts.iter_mut()) {
+                    column.visit_row(row, |_, _| *count += 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mem_row(&mut self, doc: &JsonValue) {
+        match self {
+            Self::Aggregate(path, missing, counts) => {
+                let mut present = false;
+                any_at(doc, path, &mut |value| {
+                    if let JsonValue::Str(text) = value {
+                        counts.add(Some(text), 1);
+                        present = true;
+                    }
+                    false
+                });
+                if *missing && !present {
+                    counts.add(None, 1);
+                }
+            }
+            Self::Distinct(path, seen) => {
+                any_at(doc, path, &mut |value| {
+                    if let JsonValue::Str(text) = value {
+                        seen.insert(text);
+                    }
+                    false
+                });
+            }
+            Self::Filter(int, lo, hi, text, count) => {
+                let found = any_at(
+                    doc,
+                    int,
+                    &mut |value| matches!(value, JsonValue::Int64(val) if in_range(*val, *lo, *hi)),
+                ) && any_at(
+                    doc,
+                    text,
+                    &mut |value| matches!(value, JsonValue::Str(text) if !text.is_empty()),
+                );
+                **count += usize::from(found);
+            }
+            Self::Contains(path, needle, count) => {
+                **count += usize::from(any_at(
+                    doc,
+                    path,
+                    &mut |value| matches!(value, JsonValue::Str(text) if text == *needle),
+                ));
+            }
+            Self::Variants(path, kinds, counts) => {
+                any_at(doc, path, &mut |value| {
+                    let kind = VariantTag::of(value);
+                    for (&requested, count) in kinds.iter().zip(counts.iter_mut()) {
+                        *count += usize::from(kind == requested);
+                    }
+                    false
+                });
+            }
+        }
+    }
+}
+
+fn in_range(value: i64, lo: Option<i64>, hi: Option<i64>) -> bool {
+    (lo.unwrap_or(i64::MIN)..=hi.unwrap_or(i64::MAX)).contains(&value)
+}
+
+fn any_at(
+    value: &JsonValue,
+    path: &[PathStep],
+    visit: &mut impl FnMut(&JsonValue) -> bool,
+) -> bool {
+    match path.split_first() {
+        None => visit(value),
+        Some((PathStep::Field(name), rest)) => value
+            .field(name)
+            .is_some_and(|child| any_at(child, rest, visit)),
+        Some((PathStep::Each, rest)) => {
+            matches!(value, JsonValue::Array(items) if items.iter().any(|child| any_at(child, rest, visit)))
+        }
+    }
+}
