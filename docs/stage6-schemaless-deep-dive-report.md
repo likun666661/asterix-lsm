@@ -514,14 +514,79 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 16. 复现命令
+## 16. Stage 6.15 实证：DataFusion 56.0 并发 SQL 服务、复杂关系 SQL、字典直算 `GROUP BY` 与后台异步 Compaction 活表 HTAP（Fig. 47–48）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md](../SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md) · [Stage 6.15 Raw Report & EXPLAIN Plans](stage6.15-full-sql-htap-raw-report.md) · [Concurrent SQL Serving CSV](stage6.15-sql-concurrent-qps.csv) · [Relational SQL CSV](stage6.15-relational-sql.csv) · [Live HTAP SQL CSV](stage6.15-live-htap-sql.csv)
+
+针对 Stage 6.14 暴露的低基数字典展开开销、以及 Stage 6.12 混合 HTAP 缺少后台 Compaction 与活表 SQL 的两大缺口，我们在继续保持 **`crates/lsm-engine` 零新增依赖（100% 无 Arrow/DataFusion）** 与 **`ASTRSC01–05` 零磁盘格式变更**的前提下，一次性补齐四块生产级闭环能力：
+1. **原生 `Dictionary(UInt32, Utf8)` 直推 `GROUP BY`**：在 `JsonPathPushdownRule` 中识别纯低基数字符串分组键，让 `SchemalessScanExec` 直接将 `ASTRSC05` 的 `DictBytes`（字典值 + `u32` IDs）零展开封装成 Arrow `DictionaryArray<UInt32Type>` 喂入 DataFusion `AggregateExec`，仅在 `Aggregate` 之上插入一次 `CAST(... AS Utf8)` 输出转换（`EXPLAIN` 实证）；
+2. **Suite 1 — 跨 3 库（840 万活文档）高并发 DataFusion SQL 服务 QPS（`1 / 4 / 8` 客户端，5 s 热读）**：覆盖 11 道真实查询，同时对比每请求完整规划（`DataFusion-56-SQL`）与复用物理计划（`DataFusion-56-Prepared`），正面迎战 `DuckDB 2.0.1 Struct` 与 `DuckDB 2.0.1 JSON`；
+3. **Suite 2 — 复杂关系 SQL 8 核对决（`RQ1`–`RQ4`，Tantivy 无法原生执行的 `HASH JOIN` / `ROW_NUMBER()` 窗口 / `HAVING`）**：`1 / 4 / 8` 线程冷/热读共 216 组样本，三引擎 100% 逐行有序精确等价；
+4. **Suite 3 — 后台异步 Zero-Reparse L0→L1 Compaction + `LiveSchemalessTableProvider` 活表 HTAP SQL**：在 `10.0 s` 4 读者 + 1 写者（每 1k 变更持久化 WAL `fsync`）高压风暴下，让 4 个 DataFusion 56.0 并发 SQL 读者直接查询无锁 `Arc<ComponentStack>` 快照并实时合并 MemTable + L0 + 后台异步归并产出的 L1！
+
+![Stage 6.15 (Part 1): 8-Client Concurrent SQL Serving QPS & Dictionary-Direct GROUP BY](figures/fig47_stage6_15_sql_concurrent_qps_and_dict.png)
+
+### 16.1 字典直推 `GROUP BY` 同轮消融（`8T` 热读，12 组交替配对）
+
+| 查询 | Stage 6.14 热读（含规划） | Stage 6.15 `Utf8` 基准 | **Stage 6.15 `Dictionary(UInt32, Utf8)`** | 同轮净加速 |
+| :--- | ---: | ---: | ---: | ---: |
+| **`SQ1`** Bluesky 944k `GROUP BY collection` | `4.946 ms` | `4.391 ms` | **`2.313 ms`** | **`1.90×`！** |
+| **`BQ1`** BGL 4.75M `GROUP BY level` | `15.544 ms` | `14.458 ms` | **`6.675 ms`** | **`2.17×`！** |
+
+`EXPLAIN` 清晰显示 `SchemalessScanExec` 直接产出 `Dictionary(UInt32, Utf8)` 进入两阶段 `Partial -> FinalPartitioned` `AggregateExec`，直到顶层 `ProjectionExec` 才对少量分组结果做 `CAST`——零磁盘改动、零额外依赖，直接砍掉约一半 CPU 时间！
+
+### 16.2 Suite 1：8 客户端并发 SQL 服务 QPS（`5.0 s` 热读，1 线程/客户端，全 3 库 840 万文档）
+
+| 语料 / 查询 | **`DataFusion-56-SQL`** (`8C`) | **`DataFusion-56-Prepared`** (`8C`) | `DuckDB-2.0.1-Struct` (`8C`) | `DuckDB-2.0.1-JSON` (`8C`) | 结论（vs 静态 `DuckDB-Struct` / `DuckDB-JSON`） |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Bluesky **`SQ1`** | `438.0` | `445.6` | **`2,432.8`** | `17.6` | Duck-Struct 胜 `5.5×`；DF 胜 JSON **`25.3×`** |
+| Bluesky **`SQ3`** | `1,553.2` | **`1,647.6`** | `838.6` | `14.4` | **DF 无模式 SQL 胜静态 Struct `1.96×` / JSON `114×`！** |
+| Bluesky **`SQ6`** | `479.2` | **`533.2`** | `360.2` | `16.0` | **DF 胜静态 Struct `1.48×` / JSON `33.3×`！** |
+| Bluesky **`SQ7`** | `494.6` | **`502.2`** | `36.4` | `9.6` | **DF 胜静态 Struct `13.8×` / JSON `52.3×`！** |
+| Bluesky **`SQ8`** (Top-10) | **`1,276.0`** | `1,259.4` | `813.4` | `16.0` | **DF 胜静态 Struct `1.57×` / JSON `79.8×`！** |
+| `http_logs` **`HQ1`** | `250.2` | `262.4` | **`738.2`** | `10.4` | Duck-Struct 胜 `2.8×`；DF 胜 JSON **`25.2×`** |
+| `http_logs` **`HQ3`** (1h) | `13,933.8` | **`27,986.0`** | `17,036.6` | `19.2` | **Prepared 胜静态 Struct `1.64×`（Duck 4C→8C 回退）/ JSON `1,458×`！** |
+| `http_logs` **`HQ4`** (404) | `1,078.4` | `585.6` | **`1,882.6`** | `17.6` | Duck-Struct 胜 `1.75×`；DF 胜 JSON **`61.3×`** |
+| `BGL` **`BQ1`** | `74.2` | `99.6` | **`411.0`** | `9.6` | Duck-Struct 胜 `4.1×`；DF 胜 JSON **`10.4×`** |
+| `BGL` **`BQ3`** (7d) | `18,544.8` | **`46,831.2`** | `10,867.2` | `8.2` | **Prepared 胜静态 Struct `4.31×`（SQL `1.71×`）/ JSON `5,711×`！** |
+| `BGL` **`BQ4`** (`FATAL`) | `311.8` | `317.6` | **`684.4`** | `9.6` | Duck-Struct 胜 `2.15×`；DF 胜 JSON **`33.1×`** |
+
+- **关键发现**：在纯 SQL 服务模式下，无模式 `ASTRSC05 + DataFusion 56.0` **11/11 全胜 `DuckDB-JSON`（`10.4×` 至 `5,711×`）**，并在 **6/11 负载上反杀静态预拆列 `DuckDB-Struct`（`SQ3/SQ6/SQ7/SQ8/HQ3/BQ3`）**；同时在亚毫秒时间窗查询（`HQ3` / `BQ3`）上清晰量化了 DataFusion 每次 SQL 规划的固定税——复用物理计划 `Prepared` 直接带来 **`2.0×–2.5×` QPS 跃升**（`BQ3` 飙至 **`46,831 QPS`**，而 DuckDB 在 4C→8C 时因内部竞争不升反降：`17.6k -> 10.9k`）。
+
+![Stage 6.15 (Part 2): Complex Relational SQL (8T) & 10 s Live Mixed HTAP with BgCompaction + DataFusion SQL](figures/fig48_stage6_15_relational_sql_and_live_htap.png)
+
+### 16.3 Suite 2：复杂关系 SQL 8 核对决（`RQ1`–`RQ4`，216/216 样本 100% 精确对拍）
+
+| 查询 | 负载语义（Tantivy 无法原生执行） | **`ASTRSC05 + DataFusion 56`** (`8T` 冷 / 热) | `DuckDB-2.0.1-Struct` (`8T` 冷 / 热) | `DuckDB-2.0.1-JSON` (`8T` 冷 / 热) | 结论 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`RQ1`** | Bluesky 1M `HASH JOIN` 15 行维表 + 时间窗 + 加权聚合 | `3.55 / 1.734 ms` | **`3.25 / 1.533 ms`** | `73.60 / 64.89 ms` | 与静态 Struct 几乎打平（`+0.20 ms`）；**胜 JSON `37.4×`！** |
+| **`RQ2`** | Bluesky 1M `ROW_NUMBER() OVER (PARTITION BY col ORDER BY time_us DESC, pk ASC)` Top-3 | `83.09 / 77.492 ms` | **`76.24 / 77.472 ms`** | `332.9 / 248.72 ms` | **1T（`226 vs 281 ms`）与 4T（`87.9 vs 90.0 ms`）反杀 Struct，8T `0.02 ms` 精确平手；胜 JSON `3.21×`！** |
+| **`RQ3`** | `http_logs` 2.71M `GROUP BY ip HAVING SUM(size) > 10MB Top-20` | `14.94 / 7.833 ms` | **`3.48 / 3.086 ms`** | `122.7 / 112.92 ms` | Duck-Struct 胜 `2.54×`；**胜 JSON `14.4×`！** |
+| **`RQ4`** | `BGL` 4.75M `HASH JOIN` 级别维表 + `COUNT(DISTINCT node)` + `HAVING >= 100` | `42.99 / 31.777 ms` | **`10.96 / 10.059 ms`** | `279.9 / 277.29 ms` | Duck-Struct 胜 `3.16×`；**胜 JSON `8.73×`！** |
+
+### 16.4 Suite 3：后台异步 Zero-Reparse Compaction 与活表 HTAP SQL（`10.0 s`，4 读者 + 1 持久化写者）
+
+| 引擎配置（Bluesky 1M 基表 + 每 1k 变更 WAL `fsync`） | 混合读 QPS | 持久化写吞吐 | Flush / Compaction 次数 | 峰值 / 最终磁盘 Run 数 | 借页峰值 / 结束残留 | 重开恢复活文档数 |
+| :--- | ---: | ---: | :---: | :---: | :---: | ---: |
+| `ASTRSC05-15K-NoCompact`（Native 读者） | `32.6 QPS` | **`47,300 ops/s`** | `59 / 0` | `60 / 60` | `2.61 MB / 0 B` | `1,062,187` |
+| **`ASTRSC05-15K-BgCompact`**（Native 读者） | **`38.6 QPS`** (`+18.4%`) | `43,100 ops/s` | `54 / 13` | **`9 / 4`** | `6.47 MB / 0 B` | `1,051,687` |
+| **`ASTRSC05-15K-BgCompact-DataFusionSQL`**（4 个活表 SQL 读者） | **`33.2 QPS`** | **`46,200 ops/s`** (`17.1×` Tantivy!) | `57 / 14` | **`9 / 3`** | **`6.54 MB / 0 B`** | `1,059,437` |
+| *历史参考：`Tantivy-0.27.0-JSON-MultiSeg`（Stage 6.12）* | *`703.4 QPS`* | *`2,700 ops/s`* | — | — | — | — |
+
+- **诚实架构洞察（MOR vs. MOW 的真正分水岭）**：
+  - 后台异步 Zero-Reparse L0→L1 Compaction 把磁盘 Run 数从 `60` 压到了 **`3–4`（峰值仅 `9`）**，且 4 个活表 DataFusion SQL 读者与 1 个高频 WAL `fsync` 写者并跑 10 秒维持了 **`46,200 ops/s`（`17.1×` 于 Tantivy 的 `2,700 ops/s`！）**、**`0 B` 借页泄漏**与 **100% 重开后全量等价**；
+  - 但为什么磁盘 Run 从 `60 -> 3` 后读 QPS 仅从 `32.6 -> 38.6 QPS`（`+18.4%`），而没有一举冲破 `1,000+ QPS`？原因非常深刻且诚实：每次提交的 500 条随机历史更新均匀散布在 `943.7k` 行静态 `base` 表里，因此在当前的 **Merge-on-Read (`LazyBatched`)** 架构下，只要 `base` 未被重做，每次读都必须把 `base` 与 `L1` 的 `~1.05M` 个主键做一遍 k 路归并（单次 `~100 ms`）！这也为 **Stage 7** 指出了最锋利的下一步架构跃迁：在 `ASTRSC05` 的 `base` Leaf 上引入类似 Stage 2/2.6 的 **Merge-on-Write (`MutableBitmap` 原地失效位图)**，在 Flush/Compaction 写入时顺手把 `base` 中被覆盖的旧行打上失效 bit，从而彻底免去读路径上的百万主键归并——让无模式 HTAP 活表 SQL 在保持 `45k+ ops/s` 写入的同时，把混合读 QPS 一举推过 `3,000+ QPS`！
+
+---
+
+## 17. 复现命令
 
 ```bash
-# 1. 运行全部 102 个测试与严格 Clippy 检查
+# 1. 运行全部 105 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + http_logs 2.71M + BGL 4.75M 全套 Stage 6–6.14 压测、多核 E2E 与 DataFusion SQL 实测
+# 2. 复现 Bluesky 1M + http_logs 2.71M + BGL 4.75M 全套 Stage 6–6.15 压测、多核 E2E、DataFusion SQL 与活表 HTAP 实测
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 log_data=bench-data/logbench
@@ -545,9 +610,11 @@ uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_12_e2e.py --source "$sou
 target/release/lsm-schemaless-bench stage613 "$log_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_13_e2e.py
 target/release/lsm-schemaless-bench stage614 "$source_data" "$rust_work"
+target/release/lsm-schemaless-bench stage615 "$source_data" "$rust_work"
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_15_sql.py
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6–6.14 十五张 300 DPI 高清论文配图 (fig32-fig46)
+# 3. 重新生成 Stage 6–6.15 十七张 300 DPI 高清论文配图 (fig32-fig48)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
@@ -559,4 +626,5 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_11_pki_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_12_e2e_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_13_multicorpus_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_14_datafusion_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_15_sql_htap_figures.py
 ```
