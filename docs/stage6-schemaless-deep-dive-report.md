@@ -579,14 +579,53 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 17. 复现命令
+## 17. Stage 6.16 实证：Merge-on-Write (`MutableBitmap`) 活表 HTAP 彻底破壁——`41.0×` 读暴涨与 Tantivy 全面双杀（Fig. 49）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.16-MOW-LIVE-HTAP.md](../SPEC-STAGE6.16-MOW-LIVE-HTAP.md) · [Stage 6.16 Raw Report & EXPLAIN Plans](stage6.16-mow-htap-raw-report.md) · [Live HTAP Showdown CSV](stage6.16-mow-live-htap.csv) · [Update-Ratio Sweep CSV](stage6.16-mow-update-sweep.csv)
+
+针对 Stage 6.15 暴露的 MOR（Merge-on-Read）`~100 ms` 百万主键归并墙，我们在 **`crates/lsm-engine/src/schemaless/mow.rs`**、**`snapshot.rs`**、**`reconcile.rs`** 与 **`crates/lsm-table/src/schemaless_sql/`** 中将陈洛（Chen Luo）第四章的 **`MutableBitmap` + 算法 3 `SideFile` Compaction 并发控制** 直接融进了无模式列存 `ASTRSC05`（继续保持 **`crates/lsm-engine` 0 新增外部依赖**、**`ASTRSC01–05` 0 磁盘格式变更**，且所有 CRC32 `.bmap` 检查点严格存放在 `SnapshotStore` 的 `root` 内，绝不污染共享 `base` 文件）：
+
+- **版本化写时复制 `LeafMask` / `TableBitmap`（100% 无锁 MVCC 快照隔离）**：提交时脱锁调用 Stage 6.11 `lookup_sorted_keys_physical` 探测 `base + runs`（`seq >= entry_seq` 精确防 ABA），仅对命中的 Leaf 做 CoW 克隆（`< 15 µs`）并原子发布新快照，彻底杜绝旧 generation 读者读到未来失效位；
+- **Chen Luo 算法 3 `SideFile` 后台 Compaction**：一次性归并当前全部 `runs`（起点零更新盘 Run），归并期间把并发写入的 `(key, seq)` 记录进 `side_log`，切入 `L1_new` 前用 `initial_mem ∪ side_log` 补打失效位图并落盘 CRC32 `mow-*.bmap`（若崩溃丢失 `.bmap` 自动按 Run 精确重建）；
+- **读路径零归并 + 活表 SQL 全加速**：MOW 模式下 `ComponentStack` 与 `LiveSchemalessTableProvider` 完全跳过 `lazy_selections()` / `merge_keys()`（**0 次 `KeySeqBlock` 读、0 `BinaryHeap`**），先走 PageZero Zone Map 裁剪，`SQ7` 走 `PageZero - deleted_ordinals` 稀疏减法，并为活表开启 `Dictionary(UInt32, Utf8)` 直推 `GROUP BY`（`EXPLAIN` 实证 `leaves=live (MOW)`）。
+
+![Stage 6.16: Merge-on-Write (MutableBitmap) Live Schemaless HTAP Revenge](figures/fig49_stage6_16_mow_live_htap_revenge.png)
+
+### 17.1 Suite 1：10 秒五路活表 HTAP 正面对决（Bluesky 1M，`4R + 1W`，每批 1k 变更持久化 WAL `fsync`）
+
+| 引擎（`500` 更新 / `375` 插入 / `125` 删除每批，`FLUSH_AT=8,000`，`trigger=4`） | 活表读 QPS | 读延迟 `P50 / P95 / P99` | 持久化写吞吐 | 写提交 `P50 / P99` | Flush / Compaction / 最终 Run | 借页残留 / 验证读数 |
+| :--- | ---: | :---: | ---: | :---: | :---: | :---: |
+| `ASTRSC05-15K-BgCompact-MOR`（Native 基线） | `47.4 QPS` | `87.29 / 115.48 / 145.51 ms` | `46,200 ops/s` | `11.04 / 67.25 ms` | `57 / 14 / 3` | `0 B` / `478` |
+| `ASTRSC05-15K-BgCompact-MOR-DataFusionSQL` | `35.6 QPS` | `110.05 / 156.97 / 173.98 ms` | `46,300 ops/s` | `10.71 / 66.26 ms` | `58 / 14 / 4` | `0 B` / `360` |
+| **`ASTRSC05-15K-BgCompact-MOW`（Native）** | **`1,942.3 QPS` (`41.0×`!)** | **`2.15 / 3.90 / 5.28 ms` (`40.6×`!)** | **`44,700 ops/s`** (`-3.2%`) | `10.72 / 70.54 ms` | `56 / 14 / 2` | **`0 B` / `19,427`!** |
+| **`ASTRSC05-15K-BgCompact-MOW-DataFusionSQL`** | **`244.5 QPS` (`6.87×`!)** | `15.95 / 27.72 / 40.47 ms` | `43,200 ops/s` | `10.55 / 82.72 ms` | `54 / 13 / 4` | **`0 B` / `2,449`!** |
+| **`ASTRSC05-15K-BgCompact-MOW-DataFusionPrepared`** | **`267.2 QPS` (`7.51×`!)** | **`15.09 / 23.09 / 33.98 ms`** | **`46,300 ops/s` (`0.0%` 损耗!)** | **`9.98 / 70.36 ms`** | `58 / 14 / 4` | **`0 B` / `2,676`!** |
+| *历史参考：`Tantivy-0.27.0-JSON-MultiSeg`（Stage 6.12）* | *`703.4 QPS`* | — | *`2,700 ops/s`* | — | — | — |
+
+- **里程碑级双杀**：**`ASTRSC05-15K-BgCompact-MOW`** 以 **`1,942.3 QPS`（`41.0×` 暴涨、`P50 2.15 ms`、`P99 5.28 ms`）** 与 **`44,700 mutations/s`**，在无模式 JSON 活表 HTAP 战场上首次**同时双杀 `Tantivy-0.27.0-JSON-MultiSeg`：活表读快 `2.76×`、持久化写快 `16.6×`！**
+- **DataFusion 56.0 活表 SQL 彻底消除归并墙**：`DataFusionPrepared` 暴涨 **`7.51×`** 至 **`267.2 QPS`（`P50 15.09 ms`，写吞吐 `46,300 ops/s` 零损耗）**，已经逼近静态只读单线程 DataFusion SQL 的全表执行上限（~`10–15 ms`）；全套测试共 **`71,796` 次并发读 100% 精确匹配 pinned generation 真值**，且所有 MOW 实例在保留 `.bmap` 与删除 `.bmap`（强制崩溃重建）两种重开路径下全部通过 `192` 主键 + `4` 道 SQL 完整校验！
+
+### 17.2 Suite 2：更新比例敏感性扫描（`0% / 20% / 50% / 100%`，`5.0 s`，`4R + 1W`）
+
+| 更新比例（每批 1k 变更） | Native MOW 读 QPS (`P50`) | Native MOW 写吞吐 | DataFusion Prepared 读 QPS (`P50`) | DataFusion Prepared 写吞吐 |
+| :---: | :---: | ---: | :---: | ---: |
+| **`0%`**（纯追加 `1,000 ins`） | **`2,393.0 QPS`** (`1.71 ms`) | **`61,400 ops/s`** | `259.4 QPS` (`15.92 ms`) | **`64,600 ops/s`** |
+| **`20%`**（`200 upd / 750 ins / 50 del`） | `1,655.0 QPS` (`2.44 ms`) | `48,000 ops/s` | `272.2 QPS` (`15.30 ms`) | `55,800 ops/s` |
+| **`50%`**（`500 upd / 375 ins / 125 del`） | `1,937.2 QPS` (`2.15 ms`) | `44,600 ops/s` | `296.2 QPS` (`14.10 ms`) | `48,200 ops/s` |
+| **`100%`**（纯原地改删 `800 upd / 200 del`） | **`2,131.6 QPS`** (`2.00 ms`) | `39,800 ops/s` | **`330.2 QPS`** (`12.65 ms`) | `45,400 ops/s` |
+
+- **诚实权衡量化**：从纯追加（`0%`）走到极端纯原地改删（`100%`），由于每批 1,000 个主键全部需要探测 `base + L1` 的 `KeySeqBlock`，写吞吐平滑回落 `-30% ~ -35%`（`61.4k–64.6k` → **`39.8k–45.4k ops/s`**，依然是 Tantivy 的 `15×–17×`！），而活表读 QPS 全程坚如磐石（Native MOW **`1,655–2,393 QPS`**、DataFusion Prepared **`259–330 QPS`**），彻底告别 MOR 时代的读悬崖！
+
+---
+
+## 18. 复现命令
 
 ```bash
-# 1. 运行全部 105 个测试与严格 Clippy 检查
+# 1. 运行全部 110 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + http_logs 2.71M + BGL 4.75M 全套 Stage 6–6.15 压测、多核 E2E、DataFusion SQL 与活表 HTAP 实测
+# 2. 复现 Bluesky 1M + http_logs 2.71M + BGL 4.75M 全套 Stage 6–6.16 压测、多核 E2E、DataFusion SQL 与 MOW 活表 HTAP 实测
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 log_data=bench-data/logbench
@@ -612,9 +651,10 @@ uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_13_e2e.py
 target/release/lsm-schemaless-bench stage614 "$source_data" "$rust_work"
 target/release/lsm-schemaless-bench stage615 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_15_sql.py
+target/release/lsm-schemaless-bench stage616 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6–6.15 十七张 300 DPI 高清论文配图 (fig32-fig48)
+# 3. 重新生成 Stage 6–6.16 十八张 300 DPI 高清论文配图 (fig32-fig49)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
@@ -627,4 +667,5 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_12_e2e_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_13_multicorpus_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_14_datafusion_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_15_sql_htap_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_16_mow_figures.py
 ```
