@@ -41,7 +41,7 @@ pub(super) struct Corpus {
     pub(super) answers: BTreeMap<String, Answer>,
 }
 
-fn latest(work: &Path, stage: &str) -> Result<Option<PathBuf>> {
+pub(super) fn latest(work: &Path, stage: &str) -> Result<Option<PathBuf>> {
     let path = work.join(format!("{stage}-latest"));
     match fs::read_to_string(path) {
         Ok(name) => {
@@ -214,7 +214,7 @@ pub(super) fn bluesky_sql() -> Queries {
     ]
 }
 
-fn log_sql(dataset: Dataset) -> Queries {
+pub(super) fn log_sql(dataset: Dataset) -> Queries {
     let time = |field| format!("json_get_i64(_doc,'$.{field}')");
     let get = |field| format!("json_get_str(_doc,'$.{field}')");
     match dataset {

@@ -198,6 +198,69 @@ impl<'a> ComponentStack<'a> {
         Ok((groups, stats))
     }
 
+    /// Group live string values after an integer lower bound and a string equality.
+    /// Rows without a string at the group path contribute to the null group.
+    pub fn aggregate_str_counts_filtered(
+        &self,
+        group: &[PathStep],
+        time: &[PathStep],
+        lower: i64,
+        filter: &[PathStep],
+        needle: &str,
+    ) -> Result<BTreeMap<Option<String>, u64>> {
+        let mut counts = StringCounts::default();
+        let selections = self.lazy_selections()?;
+        if let Some(mem) = self.mem {
+            for ordinal in selections.mem {
+                let doc = mem.docs[ordinal].value.as_ref().unwrap();
+                if any_at(
+                    doc,
+                    time,
+                    &mut |v| matches!(v, JsonValue::Int64(n) if *n >= lower),
+                ) && any_at(
+                    doc,
+                    filter,
+                    &mut |v| matches!(v, JsonValue::Str(s) if s == needle),
+                ) {
+                    let mut present = false;
+                    any_at(doc, group, &mut |v| {
+                        if let JsonValue::Str(s) = v {
+                            counts.add(Some(s), 1);
+                            present = true;
+                        }
+                        false
+                    });
+                    if !present {
+                        counts.add(None, 1);
+                    }
+                }
+            }
+        }
+        for (table, run) in self.tables.iter().zip(selections.disk) {
+            for (leaf, live) in table.leaves().iter().zip(run) {
+                let selected = match &live {
+                    LiveLeafRows::Shadowed => continue,
+                    LiveLeafRows::Whole => None,
+                    LiveLeafRows::Selected(rows) => Some(rows.as_slice()),
+                };
+                let recent = leaf.filter_int64_selected(time, Some(lower), None, selected)?;
+                let matched = leaf.filter_str_eq_selected(filter, needle, Some(&recent))?;
+                leaf.aggregate_str_counts(group, true, Some(&matched), &mut |key, count| {
+                    counts.add(key, count);
+                })?;
+            }
+        }
+        let mut result: BTreeMap<_, _> = counts
+            .groups
+            .into_iter()
+            .map(|(k, v)| (Some(k), v))
+            .collect();
+        if counts.missing != 0 {
+            result.insert(None, counts.missing);
+        }
+        Ok(result)
+    }
+
     pub fn count_distinct_str(
         &self,
         path: &[PathStep],

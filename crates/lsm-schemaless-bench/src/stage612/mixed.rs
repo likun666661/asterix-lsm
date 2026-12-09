@@ -49,16 +49,16 @@ impl Workload {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Mutation {
-    pk: String,
-    raw: Option<String>,
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Mutation {
+    pub pk: String,
+    pub raw: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Commit {
-    generation: usize,
-    ops: Vec<Mutation>,
+    pub generation: usize,
+    pub ops: Vec<Mutation>,
 }
 
 pub(crate) struct Ledger<'a> {

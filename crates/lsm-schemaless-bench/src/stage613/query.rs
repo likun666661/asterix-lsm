@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use lsm_engine::schemaless::{ExactStringSet, Leaf, PathStep, Table};
+use lsm_engine::schemaless::{ExactStringSet, JsonValue, Leaf, PathStep, Table};
 use lsm_logbench::corpus::Dataset;
 use serde_json::json;
 use tantivy::columnar::Column;
@@ -15,7 +15,7 @@ pub(crate) const BGL_WINDOW: i64 = 1_135_785_605;
 type Metric = (usize, i128);
 
 #[derive(Clone, Copy)]
-pub(super) enum Query {
+pub(crate) enum Query {
     Hq1,
     Hq2,
     Hq3,
@@ -89,15 +89,81 @@ impl Query {
 
     pub fn amax(self, table: &Table, threads: usize) -> Result<Answer> {
         let paths = Paths::new();
-        Ok(self.combine(table.par_for_each_leaf(threads, |leaf| self.leaf(leaf, &paths))?))
+        Ok(self.combine(table.par_for_each_leaf(threads, |leaf| self.leaf(leaf, &paths, None))?))
     }
 
-    fn leaf(self, leaf: &Leaf, paths: &Paths) -> lsm_engine::Result<Partial> {
+    pub(crate) fn live_amax(
+        self,
+        snapshot: &lsm_engine::schemaless::ComponentSnapshot,
+    ) -> Result<Answer> {
+        let paths = Paths::new();
+        let bitmaps = snapshot
+            .mow_bitmaps
+            .as_ref()
+            .ok_or("expected live MOW bitmaps")?;
+        let mut parts = Vec::new();
+        for (table, bitmap) in snapshot.tables.iter().zip(bitmaps) {
+            for (index, leaf) in table.leaves().iter().enumerate() {
+                let selected = bitmap.leaf(index).map(|mask| mask.live_ordinals(leaf));
+                if !selected.is_some_and(<[u16]>::is_empty) {
+                    parts.push(self.leaf(leaf, &paths, selected)?);
+                }
+            }
+        }
+        let mut metrics = HashMap::new();
+        let mut groups = BTreeMap::new();
+        let mut total = (0, 0);
+        for doc in snapshot
+            .mem
+            .iter()
+            .flat_map(|mem| mem.documents())
+            .filter_map(|row| row.value.as_ref())
+        {
+            let int = |field| match doc.field(field) {
+                Some(JsonValue::Int64(n)) => *n,
+                _ => unreachable!("log integer {field}"),
+            };
+            let string = |field| match doc.field(field) {
+                Some(JsonValue::Str(s)) => s.as_str(),
+                _ => unreachable!("log string {field}"),
+            };
+            match self {
+                Self::Hq1 => add_metric(
+                    metrics.entry(int("status")).or_default(),
+                    (1, i128::from(int("size"))),
+                ),
+                Self::Hq3 if int("@timestamp") >= HTTP_WINDOW => {
+                    add_metric(&mut total, (1, i128::from(int("size"))))
+                }
+                Self::Hq4 if int("status") == 404 => {
+                    add_metric(&mut total, (1, i128::from(int("size"))))
+                }
+                Self::Bq1 => *groups.entry(string("level").to_owned()).or_default() += 1,
+                Self::Bq3 if int("timestamp") >= BGL_WINDOW => {
+                    *groups.entry(string("level").to_owned()).or_default() += 1
+                }
+                Self::Bq4 if string("level") == "FATAL" => {
+                    *groups.entry(string("component").to_owned()).or_default() += 1
+                }
+                Self::Hq3 | Self::Hq4 | Self::Bq3 | Self::Bq4 => (),
+                _ => unreachable!(),
+            }
+        }
+        parts.push(match self {
+            Self::Hq1 => Partial::IntGroups(metrics),
+            Self::Hq3 | Self::Hq4 => Partial::CountSum(total),
+            Self::Bq1 | Self::Bq3 | Self::Bq4 => Partial::StringGroups(groups),
+            _ => unreachable!(),
+        });
+        Ok(self.combine(parts))
+    }
+
+    fn leaf(self, leaf: &Leaf, paths: &Paths, live: Option<&[u16]>) -> lsm_engine::Result<Partial> {
         Ok(match self {
             Self::Hq1 => Partial::IntGroups(leaf.aggregate_int64_sum_by_int64(
                 &paths.status,
                 &paths.size,
-                None,
+                live,
             )?),
             Self::Hq2 | Self::Bq2 => {
                 let mut set = ExactStringSet::default();
@@ -113,19 +179,22 @@ impl Query {
             }
             Self::Hq3 | Self::Hq4 => {
                 let selected = if matches!(self, Self::Hq3) {
-                    leaf.filter_int64(&paths.http_time, Some(HTTP_WINDOW), None)?
+                    leaf.filter_int64_selected(&paths.http_time, Some(HTTP_WINDOW), None, live)?
                 } else {
-                    leaf.filter_int64(&paths.status, Some(404), Some(404))?
+                    leaf.filter_int64_selected(&paths.status, Some(404), Some(404), live)?
                 };
                 Partial::CountSum(leaf.sum_int64_selected(&paths.size, Some(&selected))?)
             }
             Self::Bq1 | Self::Bq3 | Self::Bq4 => {
                 let selected = match self {
-                    Self::Bq3 => {
-                        Some(leaf.filter_int64(&paths.bgl_time, Some(BGL_WINDOW), None)?)
-                    }
-                    Self::Bq4 => Some(leaf.filter_str_eq_selected(&paths.level, "FATAL", None)?),
-                    _ => None,
+                    Self::Bq3 => Some(leaf.filter_int64_selected(
+                        &paths.bgl_time,
+                        Some(BGL_WINDOW),
+                        None,
+                        live,
+                    )?),
+                    Self::Bq4 => Some(leaf.filter_str_eq_selected(&paths.level, "FATAL", live)?),
+                    _ => live.map(<[u16]>::to_vec),
                 };
                 let path = if matches!(self, Self::Bq4) {
                     &paths.component
@@ -169,15 +238,24 @@ impl Query {
     }
 
     fn segment(self, segment: &SegmentReader, field: Field) -> tantivy::Result<Partial> {
-        // All rows are live and these fields have exactly one value per document.
+        // The log fields have exactly one value per document.
         let fast = segment.fast_fields();
         Ok(match self {
             Self::Hq1 => {
                 let status = fast.i64("doc.status")?;
                 let size = fast.i64("doc.size")?;
                 let mut groups = HashMap::new();
-                for (status, size) in status.values.iter().zip(size.values.iter()) {
-                    add_metric(groups.entry(status).or_default(), (1, i128::from(size)));
+                if segment.num_deleted_docs() == 0 {
+                    for (status, size) in status.values.iter().zip(size.values.iter()) {
+                        add_metric(groups.entry(status).or_default(), (1, i128::from(size)));
+                    }
+                } else {
+                    for id in segment.doc_ids_alive() {
+                        add_metric(
+                            groups.entry(status.first(id).unwrap()).or_default(),
+                            (1, i128::from(size.first(id).unwrap())),
+                        );
+                    }
                 }
                 Partial::IntGroups(groups)
             }
@@ -194,7 +272,8 @@ impl Query {
                 } else {
                     ("doc.status", 404, 404)
                 };
-                let ids = range_ids(&fast.i64(column)?, min, max, segment.max_doc());
+                let mut ids = range_ids(&fast.i64(column)?, min, max, segment.max_doc());
+                ids.retain(|&id| !segment.is_deleted(id));
                 let sum = if ids.is_empty() {
                     0
                 } else {
@@ -205,6 +284,11 @@ impl Query {
                 };
                 Partial::CountSum((ids.len(), sum))
             }
+            Self::Bq1 if segment.num_deleted_docs() != 0 => Partial::StringGroups(selected_counts(
+                segment,
+                "doc.level",
+                segment.doc_ids_alive(),
+            )?),
             Self::Bq1 => {
                 let level = fast.str("doc.level")?.expect("BGL level field");
                 let inverted = segment.inverted_index(field)?;
@@ -218,12 +302,13 @@ impl Query {
                 Partial::StringGroups(groups)
             }
             Self::Bq3 => {
-                let ids = range_ids(
+                let mut ids = range_ids(
                     &fast.i64("doc.timestamp")?,
                     BGL_WINDOW,
                     i64::MAX,
                     segment.max_doc(),
                 );
+                ids.retain(|&id| !segment.is_deleted(id));
                 Partial::StringGroups(selected_counts(segment, "doc.level", ids)?)
             }
             Self::Bq4 => {
@@ -239,7 +324,11 @@ impl Query {
                     posting.advance();
                     Some(id)
                 });
-                Partial::StringGroups(selected_counts(segment, "doc.component", ids)?)
+                Partial::StringGroups(selected_counts(
+                    segment,
+                    "doc.component",
+                    ids.filter(|&id| !segment.is_deleted(id)),
+                )?)
             }
             Self::HttpPoint | Self::BglPoint => unreachable!(),
         })

@@ -1,5 +1,5 @@
 mod corpus;
-mod query;
+pub(super) mod query;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};

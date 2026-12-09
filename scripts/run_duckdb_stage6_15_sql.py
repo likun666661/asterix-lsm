@@ -299,16 +299,16 @@ def report(docs, run, qps, timings, live, ablation, specs):
     return "\n".join(lines)
 
 
-def publish(docs, files, markdown):
-    with tempfile.TemporaryDirectory(dir=docs, prefix=".stage615-") as folder:
+def publish(docs, files, markdown, report_name=REPORT):
+    with tempfile.TemporaryDirectory(dir=docs, prefix=".stage6-") as folder:
         staging = Path(folder)
         for name, rows in files.items():
             with (staging / name).open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=list(rows[0]), lineterminator="\n")
                 writer.writeheader()
                 writer.writerows(rows)
-        (staging / REPORT).write_text(markdown, encoding="utf-8")
-        for name in (*files, REPORT):
+        (staging / report_name).write_text(markdown, encoding="utf-8")
+        for name in (*files, report_name):
             (staging / name).replace(docs / name)
 
 

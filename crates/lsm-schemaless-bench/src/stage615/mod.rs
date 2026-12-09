@@ -1,5 +1,5 @@
 pub(crate) mod live;
-mod relational;
+pub(super) mod relational;
 
 use std::fs;
 use std::path::Path;

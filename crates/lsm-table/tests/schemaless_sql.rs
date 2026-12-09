@@ -640,3 +640,131 @@ async fn live_sql_mow_uses_mow_and_dictionary_pushdown_across_compaction() {
     }
     check(&reopened_ctx, &reopened_plans).await;
 }
+
+#[tokio::test]
+async fn live_mow_hash_join_and_top_k_keep_exact_prepared_answers() {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::physical_plan::{collect, execution_plan::reset_plan_states};
+    use lsm_engine::{
+        BlockCache,
+        schemaless::{SnapshotMode, SnapshotStore},
+    };
+    use lsm_table::LiveSchemalessTableProvider;
+
+    let ada = r#"{"collection":"post","time_us":12,"did":"ada"}"#;
+    let ben = r#"{"collection":"post","time_us":14,"did":"ben"}"#;
+    let follow = r#"{"collection":"follow","time_us":11,"did":"ben"}"#;
+    let old = r#"{"collection":"post","time_us":2,"did":"cy"}"#;
+    let base = table(&[Some(ada), Some(ben), Some(follow), Some(old)], 2, 32);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SnapshotStore::open_with_mode(
+        dir.path(),
+        base,
+        Arc::new(BlockCache::new(8 << 20, 4)),
+        TableOptions {
+            max_leaf_rows: 2,
+            ..TableOptions::default()
+        },
+        2,
+        Some(2),
+        SnapshotMode::Mow,
+    )
+    .unwrap();
+    let ctx = create_schemaless_session(2, true);
+    ctx.register_table(
+        "events",
+        Arc::new(LiveSchemalessTableProvider::new(store.live())),
+    )
+    .unwrap();
+    let dim = Arc::new(Schema::new(vec![
+        Field::new("collection", DataType::Utf8, false),
+        Field::new("category", DataType::Utf8, false),
+        Field::new("weight", DataType::Int64, false),
+    ]));
+    let values = RecordBatch::try_new(
+        Arc::clone(&dim),
+        vec![
+            Arc::new(StringArray::from(vec!["post", "follow"])),
+            Arc::new(StringArray::from(vec!["content", "graph"])),
+            Arc::new(Int64Array::from(vec![5, 2])),
+        ],
+    )
+    .unwrap();
+    ctx.register_table(
+        "collections",
+        Arc::new(MemTable::try_new(dim, vec![vec![values]]).unwrap()),
+    )
+    .unwrap();
+
+    let join = "WITH recent AS (
+        SELECT json_get_str(_doc,'$.collection') AS collection FROM events
+        WHERE json_get_i64(_doc,'$.time_us') >= 10)
+        SELECT category, sum(weight) FROM recent JOIN collections USING (collection)
+        GROUP BY category ORDER BY category";
+    let top = "SELECT json_get_str(_doc,'$.did') AS did, count(*) AS n FROM events
+        WHERE json_get_str(_doc,'$.collection') = 'post' AND json_get_i64(_doc,'$.time_us') >= 10
+        GROUP BY did ORDER BY n DESC, did ASC LIMIT 2";
+    for (sql, operator) in [(join, "HashJoinExec"), (top, "SortExec")] {
+        let plan = explain(&ctx, sql).await;
+        assert!(
+            plan.contains(operator)
+                && plan.contains("live (MOW)")
+                && plan.contains("materialize_doc=false"),
+            "{plan}"
+        );
+    }
+    let mut plans = Vec::new();
+    for sql in [join, top] {
+        plans.push(
+            ctx.sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap(),
+        );
+    }
+    let check = async |weighted: &[(&str, i64)], posters: &[(&str, i64)]| {
+        for (plan, expected) in plans.iter().zip([weighted, posters]) {
+            let batches = collect(reset_plan_states(Arc::clone(plan)).unwrap(), ctx.task_ctx())
+                .await
+                .unwrap();
+            let actual: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        let label = ScalarValue::try_from_array(batch.column(0), row).unwrap();
+                        let sum = ScalarValue::try_from_array(batch.column(1), row).unwrap();
+                        (label.to_string(), sum.to_string().parse::<i64>().unwrap())
+                    })
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                expected
+                    .iter()
+                    .map(|(key, n)| ((*key).to_owned(), *n))
+                    .collect::<Vec<_>>()
+            );
+        }
+    };
+    let doc = |key: u32, seq, raw: Option<&str>| Document {
+        key: [vec![0xff], key.to_be_bytes().to_vec()].concat(),
+        seq,
+        value: raw.map(|value| JsonValue::parse(value).unwrap()),
+    };
+    check(&[("content", 10), ("graph", 2)], &[("ada", 1), ("ben", 1)]).await;
+    store.commit(vec![doc(0, 2, Some(ben))]).unwrap();
+    check(&[("content", 10), ("graph", 2)], &[("ben", 2)]).await;
+    store.commit(vec![doc(1, 3, None)]).unwrap();
+    check(&[("content", 5), ("graph", 2)], &[("ben", 1)]).await;
+    store
+        .commit(vec![doc(2, 4, Some(ada)), doc(4, 4, Some(ada))])
+        .unwrap();
+    check(&[("content", 15)], &[("ada", 2), ("ben", 1)]).await;
+    let stats = store.finish().unwrap();
+    assert_eq!((stats.flushes, stats.compactions), (2, 1));
+    check(&[("content", 15)], &[("ada", 2), ("ben", 1)]).await;
+}

@@ -11,28 +11,29 @@ use crate::{
 
 use super::{CLIENTS, RELATIONAL};
 
-const COLLECTIONS: &str = "
-    ('app.bsky.actor.profile', 'profile', 4),
-    ('app.bsky.feed.generator', 'social', 2),
-    ('app.bsky.feed.like', 'engagement', 1),
-    ('app.bsky.feed.post', 'social', 5),
-    ('app.bsky.feed.postgate', 'moderation', 3),
-    ('app.bsky.feed.repost', 'engagement', 2),
-    ('app.bsky.feed.threadgate', 'moderation', 3),
-    ('app.bsky.graph.block', 'moderation', 4),
-    ('app.bsky.graph.follow', 'social', 2),
-    ('app.bsky.graph.list', 'social', 3),
-    ('app.bsky.graph.listblock', 'moderation', 4),
-    ('app.bsky.graph.listitem', 'social', 1),
-    ('app.bsky.graph.starterpack', 'social', 3),
-    ('app.bsky.labeler.service', 'other', 1),
-    ('app.bsky.notification.declaration', 'other', 1)";
+pub(crate) const COLLECTIONS: [(&str, &str, i64); 15] = [
+    ("app.bsky.actor.profile", "profile", 4),
+    ("app.bsky.feed.generator", "social", 2),
+    ("app.bsky.feed.like", "engagement", 1),
+    ("app.bsky.feed.post", "social", 5),
+    ("app.bsky.feed.postgate", "moderation", 3),
+    ("app.bsky.feed.repost", "engagement", 2),
+    ("app.bsky.feed.threadgate", "moderation", 3),
+    ("app.bsky.graph.block", "moderation", 4),
+    ("app.bsky.graph.follow", "social", 2),
+    ("app.bsky.graph.list", "social", 3),
+    ("app.bsky.graph.listblock", "moderation", 4),
+    ("app.bsky.graph.listitem", "social", 1),
+    ("app.bsky.graph.starterpack", "social", 3),
+    ("app.bsky.labeler.service", "other", 1),
+    ("app.bsky.notification.declaration", "other", 1),
+];
 const SEVERITY: &str = "
     ('INFO', 1, 'routine'), ('WARNING', 2, 'routine'), ('ERROR', 3, 'high'),
     ('SEVERE', 4, 'high'), ('FATAL', 5, 'critical'), ('FAILURE', 6, 'critical')";
 
 #[derive(Clone, Copy)]
-enum Layout {
+pub(crate) enum Layout {
     Amax,
     DuckStruct,
     DuckJson,
@@ -65,7 +66,7 @@ impl Layout {
         }
     }
 
-    fn queries(self) -> [String; 4] {
+    pub(crate) fn queries(self) -> [String; 4] {
         let collection = self.field("commit.collection", false);
         let time = self.field("time_us", true);
         let did = self.field("did", false);
@@ -79,8 +80,11 @@ impl Layout {
         } else {
             "pk"
         };
+        let collections = COLLECTIONS
+            .map(|(name, category, weight)| format!("('{name}', '{category}', BIGINT '{weight}')"))
+            .join(", ");
         [
-            format!("WITH collections_dim(collection, category, weight) AS (VALUES {COLLECTIONS}),
+            format!("WITH collections_dim(collection, category, weight) AS (VALUES {collections}),
                 projected AS (SELECT {collection} AS collection FROM events WHERE {time} >= {THRESHOLD})
                 SELECT category, COUNT(*) AS events_count, SUM(weight) AS total_weight
                 FROM projected JOIN collections_dim USING (collection)
@@ -100,7 +104,7 @@ impl Layout {
         ]
     }
 
-    fn sq8(self) -> String {
+    pub(crate) fn sq8(self) -> String {
         let collection = self.field("commit.collection", false);
         let time = self.field("time_us", true);
         let did = self.field("did", false);

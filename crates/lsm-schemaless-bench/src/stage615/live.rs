@@ -108,7 +108,7 @@ fn generation(plan: &dyn ExecutionPlan, task: &Arc<TaskContext>) -> Option<usize
     }
 }
 
-async fn sql_query(
+pub(crate) async fn sql_query(
     session: &SessionContext,
     sql: &str,
     prepared: Option<&Arc<dyn ExecutionPlan>>,
