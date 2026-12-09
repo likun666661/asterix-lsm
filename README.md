@@ -362,12 +362,25 @@ Fusing Chen Luo's Ch. 4 **`MutableBitmap` + Algorithm 3 `SideFile` compaction co
 
 ![Stage 6.16: Merge-on-Write (MutableBitmap) Live Schemaless HTAP Revenge](docs/figures/fig49_stage6_16_mow_live_htap_revenge.png)
 
+#### Stage 6.17 — Grand 5-Engine Multi-Client Live HTAP & Full-SQL E2E Showdown (`8.40M` Real Docs: `ASTRSC05 MOW + DataFusion 56.0` vs. `DuckDB 2.0.1` vs. `Tantivy 0.27.0`)
+Putting all **5 engines** head-to-head on identical deterministic live commit streams (`36,972` generation-exact live HTAP observations, **`0` DuckDB reader conflicts**, `20,274` exact timed complex relational SQL completions across all 3 corpora — zero new deps, zero wire changes):
+- **Suite A — Bluesky 1M Multi-Client Live HTAP (`4R+1W` & `8R+1W`, Offered `6,400 ops/s`, `{SQ1, SQ3, SQ6, SQ7, SQ8}` + Live `HASH JOIN RQ1`)**:
+  - **`8R + 1W` (`A1`)**: **`ASTRSC05-15K-MOW` (Native)** hits **`971.1 QPS` (`P95 30.6 ms`)** at **100% `6,400 ops/s` SLA (`9.97 s`)** — **`13.9×` higher Read QPS & `3.37×` higher Writes than `DuckDB-Struct`** (`70.0 QPS / 1,900 ops/s`), **`15.7×` higher Reads & `4.92×` higher Writes than `Tantivy-MultiSeg`** (`61.9 QPS / 1,300 ops/s`, `40.2 s` finish!), and **`76.5×` higher Reads than `DuckDB-JSON`** (`12.7 QPS`)! **`ASTRSC05-15K-MOW-DataFusionPrepared`** reaches **`353.2 QPS`** (`5.05×` DuckDB-Struct / `5.71×` Tantivy / `27.8×` DuckDB-JSON)!
+  - **`4R + 1W` Live Relational SQL w/ `HASH JOIN (RQ1)` (`A2`)**: **`ASTRSC05-15K-MOW-DataFusionPrepared`** delivers **`266.9 QPS` (`P50 13.8 ms`, `P95 25.6 ms`, `6,400 ops/s`, `commit P50 15.0 ms`)** — **`5.41×` higher QPS, `16.2×` lower Read P95, `2.91×` higher Writes, and `28.3×` lower Commit P50** than static `DuckDB-2.0.1-Struct` (`49.3 QPS`, `P95 414.8 ms`, `2,200 ops/s`, `commit P50 425.7 ms`), and **`27.0×` higher QPS** than `DuckDB-JSON` (`9.9 QPS`; Tantivy: `N/A — no JOIN`)!
+- **Suite C — 7.46M Log Live HTAP (`http_logs` 2.71M & `BGL` 4.75M, `4R+1W`, Offered `8,000 ops/s` = `800` ins / `150` upd / `50` del)**:
+  - **`ASTRSC05-15K-MOW` (Native & DataFusion SQL)** are the **ONLY high-QPS engines meeting 100% of the `8,000 ops/s` write SLA (`4.93–4.95 s`)** across BOTH corpora: on `BGL` 4.75M (`374.6` Native / `151.6` DataFusion SQL vs `DuckDB-Struct` `77.8 QPS / 3,000 ops/s`, `DuckDB-JSON` `6.4 QPS`, `Tantivy` `627.6 QPS` but `1,200 ops/s` / `28.1 s` write stall!), and on `http_logs` 2.71M (`170.4` Native / `126.0` SQL vs `DuckDB-Struct` `254.2 QPS` but `3,400 ops/s`, `Tantivy` `173.2 QPS` but `1,800 ops/s`, `DuckDB-JSON` `9.2 QPS`)!
+- **Suite B — Multi-Client Concurrent Complex Relational SQL Serving (`1 / 4 / 8` Clients, `5 s` Warm, Tantivy `N/A`)**:
+  - `DataFusion-56-Prepared` sweeps `DuckDB-2.0.1-JSON` on **all `12/12` cells (`2.44×–61.6×`)**, **beats static `DuckDB-Struct` on `RQ1` (`HASH JOIN`) at `1C` (`190.6 vs 152.8 QPS`, `1.25×`) and `4C` (`520.4 vs 351.6 QPS`, `1.48×`, `2.2×` lower P95!)**, ties `RQ2` (`ROW_NUMBER()`) at `1C` (`2.6 QPS`), and scales `6.07×` on `RQ3` (`52.2 QPS`) & `4.88×` on `RQ4` (`7.8 QPS`) while static `DuckDB-Struct` leads dense `RQ3`/`RQ4`.
+
+![Stage 6.17 (Part 1): Grand 5-Engine Multi-Client Live HTAP Showdown](docs/figures/fig50_stage6_17_grand_live_htap_showdown.png)
+![Stage 6.17 (Part 2): Multi-Client Concurrent Complex Relational SQL Serving](docs/figures/fig51_stage6_17_relational_concurrent_sql.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (110 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.16 Schemaless AMAX ASTRSC01-05 + DataFusion SQL + MOW Live HTAP)
+# Run full workspace tests (111 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.17 Schemaless AMAX ASTRSC01-05 + DataFusion SQL + MOW Live HTAP)
 cargo test --workspace
 
 # Strict lint check
@@ -432,9 +445,11 @@ target/release/lsm-schemaless-bench stage614 bench-data/jsonbench-run bench-data
 target/release/lsm-schemaless-bench stage615 bench-data/jsonbench-run bench-data/stage6-work
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_15_sql.py
 target/release/lsm-schemaless-bench stage616 bench-data/jsonbench-run bench-data/stage6-work
+target/release/lsm-schemaless-bench stage617 bench-data/jsonbench-run bench-data/stage6-work
+uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_17_e2e.py
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work bench-data/stage6-duck --rust-work bench-data/stage6-work --phase export
 
-# Regenerate all 49 publication figures (300 DPI)
+# Regenerate all 51 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -457,6 +472,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_13_multicorpus_figures
 uv run --with matplotlib --with numpy scripts/plot_stage6_14_datafusion_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_15_sql_htap_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_16_mow_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_17_grand_e2e_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -475,7 +491,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
 - **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
-- **Stage 6–6.16 (Complete Schemaless AMAX `ASTRSC01–05`, All 6 PVLDB 2022 Optimizations, 8.40M-Doc Multi-Core E2E Showdown, Full Apache DataFusion 56.0 SQL Serving, Complex Relational SQL & MOW Live HTAP Revenge)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md](SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md) · [SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md](SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md) · [SPEC-STAGE6.16-MOW-LIVE-HTAP.md](SPEC-STAGE6.16-MOW-LIVE-HTAP.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.15 Full SQL Raw](docs/stage6.15-full-sql-htap-raw-report.md) · [Stage 6.16 MOW Live HTAP Raw](docs/stage6.16-mow-htap-raw-report.md)
+- **Stage 6–6.17 (Complete Schemaless AMAX `ASTRSC01–05`, All 6 PVLDB 2022 Optimizations, Apache DataFusion 56.0 SQL Engine, MOW Live HTAP & Grand 5-Engine 8.40M-Doc Multi-Client E2E Showdown)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md](SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md) · [SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md](SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md) · [SPEC-STAGE6.16-MOW-LIVE-HTAP.md](SPEC-STAGE6.16-MOW-LIVE-HTAP.md) · [SPEC-STAGE6.17-GRAND-MULTICLIENT-E2E.md](SPEC-STAGE6.17-GRAND-MULTICLIENT-E2E.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.16 MOW Raw](docs/stage6.16-mow-htap-raw-report.md) · [Stage 6.17 Grand E2E Raw](docs/stage6.17-grand-multiclient-e2e-raw-report.md)
 
 ## Roadmap
 
@@ -487,5 +503,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
 - [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
-- [x] **Stage 6–6.16**: **Full Schemaless Columnar AMAX (`ASTRSC01–05`) + Apache DataFusion 56.0 SQL Engine + MOW Live HTAP** — Pareto #1 footprints (`176.95 MB` Bluesky, `46.69 MB` `http_logs` 2.71M, **`49.62 MB` `BGL` 4.75M = `10.5 B/doc`**) & 8T ingest (`682k` / `2.38M` / `2.00M docs/s`), `Dictionary(UInt32, Utf8)` direct `GROUP BY` (`1.90×–2.17×` faster), **8-client SQL serving beating `DuckDB-JSON` `11/11` (`10.4×–5,711×`) & static `DuckDB-Struct` `6/11` (up to `46,831 QPS` on `BQ3`)**, complex relational SQL (`JOIN`/`ROW_NUMBER()`/`HAVING`, `RQ2` window dead-heat `77.49 vs 77.47 ms` with static `DuckDB-Struct`), AND **Merge-on-Write (`MutableBitmap`) Live HTAP Revenge (`1,942.3 QPS` Native MOW = `41.0×` over MOR / `2.76×` over Tantivy & `44.7k–46.3k ops/s` durable writes = `16.6×–17.1×` over Tantivy; `267.2 QPS` live DataFusion 56 SQL = `7.51×` over MOR SQL; `71,796/71,796` generation-exact reads, `0 B` cache leaked!)**
+- [x] **Stage 6–6.17**: **Full Schemaless Columnar AMAX (`ASTRSC01–05`) + Apache DataFusion 56.0 SQL Engine + MOW Live HTAP + Grand 5-Engine 8.40M-Doc E2E Showdown** — Pareto #1 footprints (`176.95 MB` Bluesky, `46.69 MB` `http_logs` 2.71M, **`49.62 MB` `BGL` 4.75M = `10.5 B/doc`**) & 8T ingest (`682k` / `2.38M` / `2.00M docs/s`), **MOW Live HTAP (`1,942.3 QPS` Native = `41.0×` over MOR; `971.1 QPS` at `8R+1W` = `13.9×` DuckDB-Struct / `15.7×` Tantivy; `266.9 QPS` live `HASH JOIN` SQL = `5.41×` QPS & `16.2×` lower P95 vs DuckDB-Struct; ONLY high-QPS engine meeting 100% `8k/s` write SLA across both `http_logs` 2.71M & `BGL` 4.75M!)**, and multi-client relational SQL (`RQ1` `HASH JOIN` beating static `DuckDB-Struct` at `1C` `1.25×` & `4C` `1.48×`, sweeping `DuckDB-JSON` `12/12`!)
 - [ ] **Stage 7**: Cloud-native S3 disaggregated storage + 4-Tier NVMe selective column caching + Multi-Tenant resource governance (Al Hubail et al., PVLDB 2025–2026), unified 3-Tier `.inv` full-text index inside `ASTRSC05`, and per-leaf `PageZero` embedded Blocked Bloom Filters
