@@ -431,6 +431,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 
 ## Documentation & Artifacts
 
+- **AsterixDB 12-Year Reference Paper Archive (2014–2026, 11 Open-Access PDFs)**: **[docs/papers/README.md](docs/papers/README.md)**
 - **Unified VLDB-Format Paper (Stages 1–5.6 Synthesis, CN)**: **[docs/paper/asterix-lsm-vldb-paper.md](docs/paper/asterix-lsm-vldb-paper.md)**
 - **Stage 1 (Ch. 5 Write Stability)**: [SPEC.md](SPEC.md) · [Deep-Dive Report (CN)](docs/stage1-deep-dive-report.md) · [Exp 1 Raw Report](docs/stage1-benchmark-report.md) · [Exp 2 Cache-Miss Report](docs/stage1-cache-miss-mixed-report.md)
 - **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
