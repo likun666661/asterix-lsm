@@ -1,4 +1,4 @@
-mod live;
+pub(crate) mod live;
 mod relational;
 
 use std::fs;

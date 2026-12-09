@@ -84,6 +84,75 @@ impl Leaf {
             counts,
         })
     }
+
+    /// Subtract the types at sparse invalidated live ordinals from Page Zero.
+    pub fn page_zero_type_summary_with_deleted(
+        &self,
+        path: &[PathStep],
+        deleted_ordinals: &[u16],
+    ) -> Option<PageZeroTypeSummary> {
+        let deleted = self.summary_deletes(path, deleted_ordinals)?;
+        let mut counts = Vec::new();
+        for (tag, id) in self.zero.schema.variants(path) {
+            let present = self.count_present_after_deletes(id, deleted).ok()?;
+            if present != 0 {
+                counts.push((tag.json_type(), present));
+            }
+        }
+        Some(PageZeroTypeSummary {
+            live_rows: self.zero.live_rows - deleted.len(),
+            counts,
+        })
+    }
+
+    /// Count the requested scalar variants using metadata and sparse deletions.
+    pub fn count_union_variants_with_deleted(
+        &self,
+        path: &[PathStep],
+        variants: &[VariantTag],
+        deleted_ordinals: &[u16],
+    ) -> Result<Option<Vec<usize>>> {
+        let Some(deleted) = self.summary_deletes(path, deleted_ordinals) else {
+            return Ok(None);
+        };
+        variants
+            .iter()
+            .map(|&tag| {
+                self.zero
+                    .typed_variant(path, tag)
+                    .map_or(Ok(0), |id| self.count_present_after_deletes(id, deleted))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    fn summary_deletes<'a>(&self, path: &[PathStep], deleted: &'a [u16]) -> Option<&'a [u16]> {
+        (!path.contains(&PathStep::Each)
+            && !self.zero.overflow_may_affect_value(path)
+            && self.live_row_count() == self.zero.live_rows
+            && deleted.len() <= self.zero.live_rows / 4
+            && deleted.windows(2).all(|rows| rows[0] < rows[1])
+            && deleted
+                .iter()
+                .all(|&row| self.zero.is_live(usize::from(row))))
+        .then_some(deleted)
+    }
+
+    fn count_present_after_deletes(&self, id: ColumnId, deleted: &[u16]) -> Result<usize> {
+        let present = self.zero.columns[id].present_count;
+        if deleted.is_empty() || present == 0 {
+            return Ok(present);
+        }
+        if present == self.zero.live_rows {
+            return Ok(present - deleted.len());
+        }
+        let column = self.read(id, ReadOrigin::Query)?;
+        Ok(present
+            - deleted
+                .iter()
+                .filter(|&&row| !column.range(usize::from(row)).is_empty())
+                .count())
+    }
 }
 
 /// Metadata-only type counts. The difference between live rows and the sum

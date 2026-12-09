@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{self, Formatter};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5,7 +6,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use datafusion::arrow::array::{
     ArrayRef, BinaryBuilder, BooleanArray, DictionaryArray, Float64Array, Int64Array, ListArray,
-    StringArray, StringBuilder, UInt32Array, new_null_array,
+    StringArray, StringBuilder, StringDictionaryBuilder, UInt32Array, new_null_array,
 };
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
@@ -23,8 +24,9 @@ use datafusion::physical_plan::{
 };
 use futures::stream;
 use lsm_engine::schemaless::{
-    CellRef, ComponentSnapshot, FlatBytes, JsonValue, Leaf, LiveLeafRows, LiveSelections,
-    MemComponent, PathStep, TypedColumn, TypedPath, TypedProjection, TypedValues, VariantTag,
+    CellRef, ComponentSnapshot, FlatBytes, JsonValue, Leaf, LeafMask, LiveLeafRows, LiveSelections,
+    MAX_LEAF_ROWS_LIMIT, MemComponent, PathStep, TypedColumn, TypedPath, TypedProjection,
+    TypedValues, VariantTag,
 };
 use parking_lot::Mutex;
 
@@ -226,25 +228,48 @@ struct ScanExecution {
 
 struct LiveWork {
     snapshot: Arc<ComponentSnapshot>,
-    selections: LiveSelections,
+    selections: Option<LiveSelections>,
     leaves: Vec<(usize, usize)>,
 }
 
 impl LiveWork {
     fn new(snapshot: Arc<ComponentSnapshot>) -> Result<Self> {
-        let selections = snapshot
-            .with_stack(|stack| stack.lazy_selections())
-            .map_err(external)?;
-        let leaves = selections
-            .disk
-            .iter()
-            .enumerate()
-            .flat_map(|(run, leaves)| {
-                leaves.iter().enumerate().filter_map(move |(leaf, rows)| {
-                    (!matches!(rows, LiveLeafRows::Shadowed)).then_some((run, leaf))
-                })
-            })
-            .collect();
+        let mut leaves = Vec::new();
+        let selections = if let Some(bitmaps) = &snapshot.mow_bitmaps {
+            leaves.reserve(
+                snapshot
+                    .tables
+                    .iter()
+                    .map(|table| table.leaves().len())
+                    .sum(),
+            );
+            for (run, (table, bitmap)) in snapshot.tables.iter().zip(bitmaps).enumerate() {
+                leaves.extend(
+                    table
+                        .leaves()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, leaf)| {
+                            (bitmap
+                                .leaf(index)
+                                .map_or(leaf.zero.live_rows, |mask| mask.live_rows())
+                                != 0)
+                                .then_some((run, index))
+                        }),
+                );
+            }
+            None
+        } else {
+            let selections = snapshot
+                .with_stack(|stack| stack.lazy_selections())
+                .map_err(external)?;
+            for (run, rows) in selections.disk.iter().enumerate() {
+                leaves.extend(rows.iter().enumerate().filter_map(|(index, rows)| {
+                    (!matches!(rows, LiveLeafRows::Shadowed)).then_some((run, index))
+                }));
+            }
+            Some(selections)
+        };
         Ok(Self {
             snapshot,
             selections,
@@ -380,6 +405,7 @@ impl DisplayAs for SchemalessScanExec {
             .any(|column| matches!(column, SchemalessProjection::RawDoc));
         let leaves = match &self.source.input {
             ScanInput::Settled(table) => table.leaves().len().to_string(),
+            ScanInput::Live(live) if live.snapshot().mow_bitmaps.is_some() => "live (MOW)".into(),
             ScanInput::Live(_) => "live (LazyBatched)".into(),
         };
         write!(
@@ -455,6 +481,13 @@ impl ExecutionPlan for SchemalessScanExec {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LeafRows<'a> {
+    Whole,
+    Selected(&'a [u16]),
+    Mow(Option<&'a LeafMask>),
+}
+
 impl ScanSource {
     fn next_batch(&self, execution: &ScanExecution) -> Result<Option<RecordBatch>> {
         let live = match &self.input {
@@ -471,16 +504,27 @@ impl ScanSource {
             let index = execution.cursor.fetch_add(1, Ordering::Relaxed);
             let result = if let Some(live) = live {
                 if let Some(&(run, leaf)) = live.leaves.get(index) {
-                    let rows = match &live.selections.disk[run][leaf] {
-                        LiveLeafRows::Whole => None,
-                        LiveLeafRows::Selected(rows) => Some(rows.as_slice()),
-                        LiveLeafRows::Shadowed => unreachable!(),
+                    let rows = match (&live.snapshot.mow_bitmaps, &live.selections) {
+                        (Some(bitmaps), _) => {
+                            LeafRows::Mow(bitmaps[run].leaf(leaf).map(Arc::as_ref))
+                        }
+                        (_, Some(selections)) => match &selections.disk[run][leaf] {
+                            LiveLeafRows::Whole => LeafRows::Whole,
+                            LiveLeafRows::Selected(rows) => LeafRows::Selected(rows),
+                            LiveLeafRows::Shadowed => unreachable!(),
+                        },
+                        _ => unreachable!(),
                     };
                     self.read(&live.snapshot.tables[run].leaves()[leaf], rows)?
                 } else if index == live.leaves.len()
                     && let Some(mem) = &live.snapshot.mem
                 {
-                    self.read_mem(mem, &live.selections.mem)?
+                    self.read_mem(
+                        mem,
+                        live.selections
+                            .as_ref()
+                            .map(|selection| selection.mem.as_slice()),
+                    )?
                 } else {
                     return Ok(None);
                 }
@@ -488,7 +532,7 @@ impl ScanSource {
                 let Some(leaf) = table.leaves().get(index) else {
                     return Ok(None);
                 };
-                self.read(leaf, None)?
+                self.read(leaf, LeafRows::Whole)?
             } else {
                 unreachable!();
             };
@@ -498,13 +542,21 @@ impl ScanSource {
         }
     }
 
-    fn read_mem(&self, mem: &MemComponent, rows: &[usize]) -> Result<Option<RecordBatch>> {
-        let docs: Vec<_> = rows
+    fn read_mem(&self, mem: &MemComponent, rows: Option<&[usize]>) -> Result<Option<RecordBatch>> {
+        let all = mem
+            .documents()
             .iter()
-            .map(|&index| &mem.documents()[index])
+            .take(if rows.is_none() { mem.len() } else { 0 });
+        let selected = rows
+            .into_iter()
+            .flatten()
+            .map(|&index| &mem.documents()[index]);
+        let docs: Vec<_> = all
+            .chain(selected)
             .filter(|doc| {
-                let value = doc.value.as_ref().unwrap();
-                self.filters.iter().all(|filter| filter.matches_mem(value))
+                doc.value.as_ref().is_some_and(|value| {
+                    self.filters.iter().all(|filter| filter.matches_mem(value))
+                })
             })
             .collect();
         if docs.is_empty() {
@@ -531,6 +583,30 @@ impl ScanSource {
                         }
                         Arc::new(builder.finish())
                     }
+                    SchemalessProjection::VirtualJsonPath {
+                        json,
+                        dictionary: true,
+                        ..
+                    } => {
+                        let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
+                        for doc in &docs {
+                            let doc = doc.value.as_ref().unwrap();
+                            let mut value = None;
+                            visit_json(doc, &json.path, &mut |cell| {
+                                value = match (json.kind, cell) {
+                                    (JsonExtractKind::Type, cell) => {
+                                        Some(VariantTag::of(cell).json_type())
+                                    }
+                                    (JsonExtractKind::Str, JsonValue::Str(text)) => {
+                                        Some(text.as_str())
+                                    }
+                                    _ => None,
+                                };
+                            });
+                            builder.append_option(value);
+                        }
+                        Arc::new(builder.finish())
+                    }
                     SchemalessProjection::VirtualJsonPath { json, .. } => {
                         let mut builder = JsonArrayBuilder::new(json.kind, docs.len());
                         for doc in &docs {
@@ -549,30 +625,56 @@ impl ScanSource {
         self.batch(columns, docs.len()).map(Some)
     }
 
-    fn read(&self, leaf: &Leaf, survivors: Option<&[u16]>) -> Result<Option<RecordBatch>> {
+    fn read(&self, leaf: &Leaf, selection: LeafRows<'_>) -> Result<Option<RecordBatch>> {
         if self.filters.iter().any(|filter| !filter.may_match(leaf)) {
             return Ok(None);
         }
         if self.type_summary
             && self.filters.is_empty()
-            && let [SchemalessProjection::VirtualJsonPath { json, .. }] = self.projection.as_slice()
+            && let [
+                SchemalessProjection::VirtualJsonPath {
+                    json, dictionary, ..
+                },
+            ] = self.projection.as_slice()
             && json.kind == JsonExtractKind::Type
-            && let Some(summary) = leaf.page_zero_type_summary(&json.path)
+            && let Some(summary) = match selection {
+                LeafRows::Mow(Some(mask)) => {
+                    leaf.page_zero_type_summary_with_deleted(&json.path, mask.deleted_ordinals())
+                }
+                LeafRows::Whole | LeafRows::Mow(None) => leaf.page_zero_type_summary(&json.path),
+                LeafRows::Selected(_) => None,
+            }
         {
             let present: usize = summary.counts.iter().map(|&(_, count)| count).sum();
-            let types = summary
-                .counts
-                .into_iter()
-                .flat_map(|(name, count)| std::iter::repeat_n(Some(name), count))
-                .chain(std::iter::repeat_n(None, summary.live_rows - present));
-            return self
-                .batch(
-                    vec![Arc::new(StringArray::from_iter(types))],
-                    summary.live_rows,
-                )
-                .map(Some);
+            let counts = summary.counts;
+            let missing = summary.live_rows - present;
+            let array: ArrayRef = if *dictionary {
+                let values = Arc::new(StringArray::from_iter_values(
+                    counts.iter().map(|&(name, _)| name),
+                ));
+                let keys = UInt32Array::from_iter(
+                    counts
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(key, &(_, count))| std::iter::repeat_n(Some(key as u32), count))
+                        .chain(std::iter::repeat_n(None, missing)),
+                );
+                Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values)?)
+            } else {
+                let types = counts
+                    .into_iter()
+                    .flat_map(|(name, count)| std::iter::repeat_n(Some(name), count))
+                    .chain(std::iter::repeat_n(None, missing));
+                Arc::new(StringArray::from_iter(types))
+            };
+            return self.batch(vec![array], summary.live_rows).map(Some);
         }
 
+        let survivors = match selection {
+            LeafRows::Mow(Some(mask)) => Some(mask.live_ordinals(leaf)),
+            LeafRows::Selected(rows) => Some(rows),
+            LeafRows::Whole | LeafRows::Mow(None) => None,
+        };
         let mut selected = None;
         for filter in &self.filters {
             let rows = filter
@@ -583,9 +685,26 @@ impl ScanSource {
             }
             selected = Some(rows);
         }
-        let rows = leaf
-            .live_selection(selected.as_deref().or(survivors))
-            .map_err(external)?;
+        let rows = if matches!(selection, LeafRows::Mow(_)) {
+            if let Some(rows) = selected {
+                Cow::Owned(rows)
+            } else if let Some(rows) = survivors {
+                Cow::Borrowed(rows)
+            } else if leaf.zero.all_live() {
+                static DENSE: OnceLock<Vec<u16>> = OnceLock::new();
+                Cow::Borrowed(
+                    &DENSE.get_or_init(|| (0..MAX_LEAF_ROWS_LIMIT).map(|row| row as u16).collect())
+                        [..leaf.zero.row_count],
+                )
+            } else {
+                Cow::Owned(leaf.live_selection(None).map_err(external)?)
+            }
+        } else {
+            Cow::Owned(
+                leaf.live_selection(selected.as_deref().or(survivors))
+                    .map_err(external)?,
+            )
+        };
         if rows.is_empty() {
             return Ok(None);
         }
@@ -607,7 +726,7 @@ impl ScanSource {
                 SchemalessProjection::RawPk => {
                     let keys = leaf.rows().map_err(external)?;
                     let mut builder = BinaryBuilder::new();
-                    for &row in &rows {
+                    for &row in rows.iter() {
                         builder.append_value(&keys[usize::from(row)].key);
                     }
                     Arc::new(builder.finish()) as ArrayRef
@@ -652,16 +771,36 @@ fn extract_dictionary(
     json: &JsonPath,
     rows: &[u16],
 ) -> Result<ArrayRef> {
+    if json.kind == JsonExtractKind::Type {
+        let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
+        visit_types(typed, json, rows, |name| builder.append_option(name))?;
+        return Ok(Arc::new(builder.finish()));
+    }
     let path = typed
         .variant(&json.path, VariantTag::Str)
         .map_err(external)?;
-    let Some(column) = path.column() else {
-        return Ok(new_null_array(&dictionary_type(), rows.len()));
-    };
-    let TypedValues::DictStrings(bytes) = column.values() else {
-        return Err(DataFusionError::Internal(
-            "Expected Page Zero string dictionary".into(),
-        ));
+    let Some((column, bytes)) = path.column().and_then(|column| match column.values() {
+        TypedValues::DictStrings(bytes) => Some((column, bytes)),
+        _ => None,
+    }) else {
+        if path.is_empty() {
+            return Ok(new_null_array(&dictionary_type(), rows.len()));
+        }
+        let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
+        for &row in rows {
+            let mut present = false;
+            path.visit_row(row.into(), |_, cell| {
+                if let CellRef::Str(text) = cell {
+                    present = true;
+                    builder.append_value(text);
+                }
+            })
+            .map_err(external)?;
+            if !present {
+                builder.append_null();
+            }
+        }
+        return Ok(Arc::new(builder.finish()));
     };
     let dictionary = bytes.dictionary();
     let values = Arc::new(flat_strings(
@@ -675,6 +814,8 @@ fn extract_dictionary(
             ScalarBuffer::new(share(column, bytes.codes()), start, rows.len()),
             None,
         )
+    } else if column.row_offsets().is_empty() {
+        UInt32Array::from_iter_values(rows.iter().map(|&row| bytes.codes()[usize::from(row)]))
     } else {
         UInt32Array::from_iter(rows.iter().map(|&row| {
             let range = column.range(usize::from(row));
@@ -686,6 +827,43 @@ fn extract_dictionary(
     )?))
 }
 
+fn visit_types(
+    typed: &mut TypedProjection<'_>,
+    json: &JsonPath,
+    rows: &[u16],
+    mut visit: impl FnMut(Option<&'static str>),
+) -> Result<()> {
+    let variants = VariantTag::ALL
+        .into_iter()
+        .map(|tag| {
+            Ok((
+                tag.json_type(),
+                typed.variant(&json.path, tag).map_err(external)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let variants: Vec<_> = variants
+        .iter()
+        .filter(|(_, path)| !path.is_empty())
+        .collect();
+    let mut coords = Vec::new();
+    for &row in rows {
+        let mut name = None;
+        for (tag, path) in &variants {
+            path.visit_row(row.into(), |at, _| {
+                if name.is_none() || at < coords.as_slice() {
+                    coords.clear();
+                    coords.extend_from_slice(at);
+                    name = Some(*tag);
+                }
+            })
+            .map_err(external)?;
+        }
+        visit(name);
+    }
+    Ok(())
+}
+
 fn extract(typed: &mut TypedProjection<'_>, json: &JsonPath, rows: &[u16]) -> Result<ArrayRef> {
     if json.kind.scalar() && json.path.contains(&PathStep::Each) {
         return Ok(new_null_array(&json.kind.data_type(), rows.len()));
@@ -695,29 +873,7 @@ fn extract(typed: &mut TypedProjection<'_>, json: &JsonPath, rows: &[u16]) -> Re
     let mut output = JsonArrayBuilder::new(json.kind, rows.len());
     match (&mut output, json.kind) {
         (JsonArrayBuilder::Str(builder), JsonExtractKind::Type) => {
-            let variants = VariantTag::ALL
-                .into_iter()
-                .map(|tag| Ok((tag.json_type(), variant(typed, tag)?)))
-                .collect::<Result<Vec<_>>>()?;
-            let variants: Vec<_> = variants
-                .iter()
-                .filter(|(_, path)| !path.is_empty())
-                .collect();
-            let mut coords = Vec::new();
-            for &row in rows {
-                let mut name = None;
-                for (tag, path) in &variants {
-                    path.visit_row(row.into(), |at, _| {
-                        if name.is_none() || at < coords.as_slice() {
-                            coords.clear();
-                            coords.extend_from_slice(at);
-                            name = Some(*tag);
-                        }
-                    })
-                    .map_err(external)?;
-                }
-                builder.append_option(name);
-            }
+            visit_types(typed, json, rows, |name| builder.append_option(name))?;
         }
         (JsonArrayBuilder::Str(builder), JsonExtractKind::Str) => {
             let path = variant(typed, VariantTag::Str)?;

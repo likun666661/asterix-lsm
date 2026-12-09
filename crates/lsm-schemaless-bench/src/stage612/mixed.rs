@@ -30,6 +30,25 @@ const DELETE: usize = BATCH - UPDATE - INSERT;
 pub(crate) const GROWTH: usize = INSERT - DELETE;
 pub(crate) const FLUSH_AT: usize = 8000;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Workload {
+    pub updates: usize,
+    pub inserts: usize,
+    pub deletes: usize,
+}
+
+impl Workload {
+    pub const STANDARD: Self = Self {
+        updates: UPDATE,
+        inserts: INSERT,
+        deletes: DELETE,
+    };
+
+    pub fn final_docs(self, commits: usize) -> usize {
+        LIVE + commits * self.inserts - commits * self.deletes
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Mutation {
     pk: String,
@@ -48,10 +67,19 @@ pub(crate) struct Ledger<'a> {
     counts: [Groups; 7],
     pub(crate) changed: HashMap<String, Option<String>>,
     random: u64,
+    workload: Workload,
 }
 
 impl<'a> Ledger<'a> {
     pub(crate) fn new(corpus: &'a Corpus) -> Self {
+        Self::with_workload(corpus, Workload::STANDARD)
+    }
+
+    pub(crate) fn with_workload(corpus: &'a Corpus, workload: Workload) -> Self {
+        assert_eq!(
+            workload.updates + workload.inserts + workload.deletes,
+            BATCH
+        );
         let mut counts = [(); 7].map(|_| Groups::new());
         for id in [0, 5, 6] {
             accumulate_answer(&mut counts[id], corpus.answers[id].clone());
@@ -63,6 +91,7 @@ impl<'a> Ledger<'a> {
             counts,
             changed: HashMap::new(),
             random: 0x49d2ab72136e53f1,
+            workload,
         }
     }
 
@@ -70,8 +99,13 @@ impl<'a> Ledger<'a> {
         let batch = self.expected.len() - 1;
         let generation = batch + 1;
         let mut ops = Vec::with_capacity(BATCH);
-        for offset in 0..UPDATE {
-            let source = &self.corpus.edits[(batch * UPDATE + offset) % self.corpus.edits.len()];
+        let Workload {
+            updates,
+            inserts,
+            deletes,
+        } = self.workload;
+        for offset in 0..updates {
+            let source = &self.corpus.edits[(batch * updates + offset) % self.corpus.edits.len()];
             let mut value: Value = serde_json::from_str(&source.raw)?;
             let time = value["time_us"]
                 .as_i64()
@@ -82,16 +116,16 @@ impl<'a> Ledger<'a> {
                 raw: Some(serde_json::to_string(&value)?),
             });
         }
-        for offset in 0..INSERT {
+        for offset in 0..inserts {
             let source = &self.corpus.live[random_index(&mut self.random, LIVE)];
             ops.push(Mutation {
                 pk: format!("stage612/{generation}/{offset}/{}", source.pk),
                 raw: Some(source.raw.clone()),
             });
         }
-        for offset in 0..DELETE {
+        for offset in 0..deletes {
             // Each position is unique until the benchmark exhausts the input.
-            let position = batch * DELETE + offset;
+            let position = batch * deletes + offset;
             assert!(
                 position < self.corpus.deletable.len(),
                 "delete stream exhausted"
@@ -204,6 +238,7 @@ impl AmaxWriter {
         let cache = cache();
         let tables = vec![open_base(base, Arc::clone(&cache))?];
         let live = Arc::new(LiveComponentStack::new(Arc::new(ComponentSnapshot {
+            mow_bitmaps: None,
             generation: 0,
             mem: None,
             tables: tables.clone(),
@@ -262,6 +297,7 @@ impl AmaxWriter {
 
     fn publish(&self, generation: usize, mem: Option<Arc<MemComponent>>) {
         self.live.publish(Arc::new(ComponentSnapshot {
+            mow_bitmaps: None,
             generation,
             mem,
             tables: self.tables.clone(),
@@ -287,6 +323,7 @@ impl AmaxWriter {
         assert_eq!(generation, expected);
         Ok(Readers::Amax(Arc::new(LiveComponentStack::new(Arc::new(
             ComponentSnapshot {
+                mow_bitmaps: None,
                 generation,
                 mem: Some(Arc::new(MemComponent::new(documents))),
                 tables,

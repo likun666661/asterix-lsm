@@ -1,13 +1,15 @@
 use std::borrow::Cow;
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
 use std::iter::Enumerate;
+use std::sync::Arc;
 use std::vec::IntoIter;
 
 use super::assemble::VariantColumns;
 use super::typed::CellRef;
 use super::{
-    Document, ExactStringSet, JsonValue, Leaf, LookupHit, PathStep, RowMeta, Table, VariantTag,
+    Document, ExactStringSet, JsonValue, Leaf, LookupHit, PathStep, RowMeta, Table, TableBitmap,
+    VariantTag,
 };
 use crate::{Result, bitmap::is_deleted};
 
@@ -27,6 +29,34 @@ impl MemComponent {
                 .then_with(|| (b.seq, b.value.is_none()).cmp(&(a.seq, a.value.is_none())))
         });
         docs.dedup_by(|a, b| a.key == b.key);
+        Self { docs }
+    }
+
+    /// Merge already sorted mem winners. A batch row dominated by a durable
+    /// version can be dropped because that version survives every compaction.
+    pub(super) fn merge_visible(previous: Option<&Self>, batch: Self, dominated: &[bool]) -> Self {
+        let mut older = previous
+            .into_iter()
+            .flat_map(|mem| mem.docs.iter())
+            .peekable();
+        let mut docs = Vec::with_capacity(older.size_hint().1.unwrap_or(0) + batch.docs.len());
+        for (doc, &dominated) in batch.docs.into_iter().zip(dominated) {
+            if dominated {
+                continue;
+            }
+            while older.peek().is_some_and(|old| old.key < doc.key) {
+                docs.push(older.next().unwrap().clone());
+            }
+            if older.peek().is_some_and(|old| old.key == doc.key) {
+                let old = older.next().unwrap();
+                if (old.seq, old.value.is_none()) > (doc.seq, doc.value.is_none()) {
+                    docs.push(old.clone());
+                    continue;
+                }
+            }
+            docs.push(doc);
+        }
+        docs.extend(older.cloned());
         Self { docs }
     }
 
@@ -100,6 +130,7 @@ pub struct ReconcileStats {
 pub struct ComponentStack<'a> {
     mem: Option<&'a MemComponent>,
     tables: &'a [&'a Table],
+    mow_bitmaps: Option<&'a [Arc<TableBitmap>]>,
 }
 
 type SelectionVector = Vec<u16>;
@@ -121,7 +152,28 @@ pub struct LiveSelections {
 
 impl<'a> ComponentStack<'a> {
     pub fn new(mem: Option<&'a MemComponent>, tables: &'a [&'a Table]) -> Self {
-        Self { mem, tables }
+        Self {
+            mem,
+            tables,
+            mow_bitmaps: None,
+        }
+    }
+
+    pub fn new_mow(
+        mem: Option<&'a MemComponent>,
+        tables: &'a [&'a Table],
+        bitmaps: &'a [Arc<TableBitmap>],
+    ) -> Self {
+        assert_eq!(tables.len(), bitmaps.len());
+        Self {
+            mem,
+            tables,
+            mow_bitmaps: Some(bitmaps),
+        }
+    }
+
+    pub fn is_mow(&self) -> bool {
+        self.mow_bitmaps.is_some()
     }
 
     pub fn aggregate_str_counts(
@@ -194,6 +246,27 @@ impl<'a> ComponentStack<'a> {
 
     /// Assemble only the winning live version of an exact key.
     pub fn get_document(&self, key: &[u8]) -> Result<Option<JsonValue>> {
+        if let Some(bitmaps) = self.mow_bitmaps {
+            if let Some(mem) = self.mem
+                && let Some(hit) = mem.lookup_key(key)
+            {
+                return Ok(mem.docs[hit.ordinal].value.clone());
+            }
+            for (table, bitmap) in self.tables.iter().zip(bitmaps).rev() {
+                // A winning tombstone masks all physical live versions. A
+                // lower-sequence tombstone can coexist with a surviving row.
+                if let Some((leaf, hit)) = table.lookup_key(key)?
+                    && hit.live
+                    && !bitmap.is_deleted(leaf, hit.ordinal)
+                {
+                    return Ok(table.leaves()[leaf]
+                        .assemble(&[hit.ordinal])?
+                        .pop()
+                        .unwrap());
+                }
+            }
+            return Ok(None);
+        }
         let mut best = self
             .mem
             .and_then(|mem| mem.lookup_key(key))
@@ -234,6 +307,20 @@ impl<'a> ComponentStack<'a> {
 
     /// Count live winning versions without reading document columns.
     pub fn live_row_count(&self) -> Result<usize> {
+        if let Some(bitmaps) = self.mow_bitmaps {
+            return Ok(self
+                .tables
+                .iter()
+                .zip(bitmaps)
+                .map(|(table, bitmap)| bitmap.live_rows(table))
+                .sum::<usize>()
+                + self
+                    .mem
+                    .into_iter()
+                    .flat_map(|mem| &mem.docs)
+                    .filter(|doc| doc.value.is_some())
+                    .count());
+        }
         let masks = self.snapshot_bitmaps();
         let mut count = 0;
         self.merge_keys(&masks, None, None, |_, winner| {
@@ -245,10 +332,9 @@ impl<'a> ComponentStack<'a> {
     /// Assemble winners in primary-key order, retaining versioned tombstones
     /// so the result can be written as a run and merged with older runs.
     pub fn assemble_all(&self) -> Result<Vec<Document>> {
-        let masks = self.snapshot_bitmaps();
         let mut docs = Vec::new();
         let mut picks = self.per_leaf(Vec::<(usize, usize)>::new);
-        self.merge_keys(&masks, None, None, |key, version| {
+        let mut visit = |key: Cow<'a, [u8]>, version: Version| {
             let mut value = None;
             if version.live {
                 if let Some(run) = picks.get_mut(version.source) {
@@ -262,7 +348,50 @@ impl<'a> ComponentStack<'a> {
                 seq: version.seq,
                 value,
             });
-        })?;
+        };
+        if let Some(bitmaps) = self.mow_bitmaps {
+            // Full export explicitly requests keys and versioned tombstones.
+            let mut versions = BTreeMap::new();
+            for (source, (table, bitmap)) in self.tables.iter().zip(bitmaps).enumerate() {
+                for (leaf, disk) in table.leaves().iter().enumerate() {
+                    for (ordinal, row) in disk.rows()?.into_iter().enumerate() {
+                        if !row.live || !bitmap.is_deleted(leaf, ordinal) {
+                            insert_version(
+                                &mut versions,
+                                Cow::Owned(row.key),
+                                Version {
+                                    source,
+                                    leaf,
+                                    ordinal,
+                                    seq: row.seq,
+                                    live: row.live,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(mem) = self.mem {
+                for (ordinal, doc) in mem.docs.iter().enumerate() {
+                    insert_version(
+                        &mut versions,
+                        Cow::Borrowed(&doc.key),
+                        Version {
+                            source: self.tables.len(),
+                            leaf: 0,
+                            ordinal,
+                            seq: doc.seq,
+                            live: doc.value.is_some(),
+                        },
+                    );
+                }
+            }
+            for (key, version) in versions {
+                visit(key, version);
+            }
+        } else {
+            self.merge_keys(&self.snapshot_bitmaps(), None, None, visit)?;
+        }
         for (table, run) in self.tables.iter().zip(picks) {
             for (leaf, rows) in table.leaves().iter().zip(run) {
                 if !rows.is_empty() {
@@ -277,6 +406,34 @@ impl<'a> ComponentStack<'a> {
     }
 
     pub fn lazy_selections(&self) -> Result<LiveSelections> {
+        if let Some(bitmaps) = self.mow_bitmaps {
+            let mem = self
+                .mem
+                .into_iter()
+                .flat_map(|mem| mem.docs.iter().enumerate())
+                .filter_map(|(row, doc)| doc.value.is_some().then_some(row))
+                .collect();
+            let disk = self
+                .tables
+                .iter()
+                .zip(bitmaps)
+                .map(|(table, bitmap)| {
+                    table
+                        .leaves()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, leaf)| match bitmap.leaf(index) {
+                            Some(mask) if mask.live_rows() != 0 => {
+                                LiveLeafRows::Selected(mask.live_ordinals(leaf).to_vec())
+                            }
+                            None if leaf.zero.live_rows != 0 => LiveLeafRows::Whole,
+                            _ => LiveLeafRows::Shadowed,
+                        })
+                        .collect()
+                })
+                .collect();
+            return Ok(LiveSelections { mem, disk });
+        }
         let masks = self.snapshot_bitmaps();
         let bypass = self.disjoint_leaves(&masks);
         let mut disk = self.per_leaf(SelectionVector::new);
@@ -322,7 +479,47 @@ impl<'a> ComponentStack<'a> {
             stats.total_disk_leaves += 1;
             stats.skipped_disk_rows += leaf.zero.row_count;
         }
-        if mode == ReconcileMode::LazyBatched {
+        if let Some(bitmaps) = self.mow_bitmaps {
+            for value in self
+                .mem
+                .into_iter()
+                .flat_map(|mem| &mem.docs)
+                .filter_map(|doc| doc.value.as_ref())
+            {
+                stats.surviving_mem_rows += 1;
+                scan.mem_row(value);
+            }
+            for (table, bitmap) in self.tables.iter().zip(bitmaps) {
+                for (index, leaf) in table.leaves().iter().enumerate() {
+                    let mask = bitmap.leaf(index);
+                    let live = mask.map_or(leaf.zero.live_rows, |mask| mask.live_rows());
+                    stats.surviving_disk_rows += live;
+                    if live == 0 {
+                        stats.fully_shadowed_leaves += 1;
+                        continue;
+                    }
+                    stats.disjoint_fast_leaves += usize::from(mask.is_none());
+                    if let Scan::Filter(path, lo, hi, ..) = &scan
+                        && !leaf.zero.may_contain_int(path, *lo, *hi)
+                    {
+                        continue;
+                    }
+                    if let Scan::Variants(path, variants, counts) = &mut scan
+                        && let Some(summary) = leaf.count_union_variants_with_deleted(
+                            path,
+                            variants,
+                            mask.map_or(&[], |mask| mask.deleted_ordinals()),
+                        )?
+                    {
+                        for (count, add) in counts.iter_mut().zip(summary) {
+                            *count += add;
+                        }
+                        continue;
+                    }
+                    scan.batch(leaf, mask.map(|mask| mask.live_ordinals(leaf)))?;
+                }
+            }
+        } else if mode == ReconcileMode::LazyBatched {
             let selections = self.lazy_selections()?;
             stats.surviving_mem_rows = selections.mem.len();
             if let Some(mem) = self.mem {
@@ -520,6 +717,21 @@ impl Version {
     fn rank(self) -> (u64, bool, usize) {
         (self.seq, !self.live, self.source)
     }
+}
+
+fn insert_version<'a>(
+    versions: &mut BTreeMap<Cow<'a, [u8]>, Version>,
+    key: Cow<'a, [u8]>,
+    version: Version,
+) {
+    versions
+        .entry(key)
+        .and_modify(|best| {
+            if version.rank().cmp(&best.rank()) == Ordering::Greater {
+                *best = version;
+            }
+        })
+        .or_insert(version);
 }
 
 struct DiskCursor<'a, 'q> {

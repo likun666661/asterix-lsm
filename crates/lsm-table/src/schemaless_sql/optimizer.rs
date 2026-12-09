@@ -62,7 +62,7 @@ fn rewrite_paths(plan: LogicalPlan, dictionary: bool) -> Result<Transformed<Logi
         if dictionary && let LogicalPlan::Aggregate(agg) = node {
             for expr in &agg.group_expr {
                 if let Some((_, json)) = extraction(&expr.clone().unalias_nested().data)
-                    && json.kind == JsonExtractKind::Str
+                    && matches!(json.kind, JsonExtractKind::Str | JsonExtractKind::Type)
                     && !json.path.contains(&lsm_engine::schemaless::PathStep::Each)
                 {
                     grouped.insert(json);
@@ -173,12 +173,7 @@ impl Rewrite {
                         dictionary: false,
                     });
                     if let Some(name) = &column.dictionary
-                        && let ScanInput::Settled(table) = &provider.input
-                        && !table.leaves().is_empty()
-                        && table
-                            .leaves()
-                            .iter()
-                            .all(|leaf| leaf.zero.has_string_dictionary(&column.json.path))
+                        && supports_dictionary(&provider.input, &column.json)
                     {
                         projection.push(SchemalessProjection::VirtualJsonPath {
                             name: name.clone(),
@@ -299,9 +294,12 @@ impl Rewrite {
             projection.expr.extend(hidden);
         }
         let node = node.recompute_schema()?;
-        if summary {
-            Ok(enable_type_summary(node))
-        } else if let LogicalPlan::Aggregate(aggregate) = node {
+        let node = if summary {
+            enable_type_summary(node)
+        } else {
+            node
+        };
+        if let LogicalPlan::Aggregate(aggregate) = node {
             self.dictionary_aggregate(aggregate)
         } else {
             Ok(node)
@@ -443,13 +441,33 @@ fn is_count_rows(expr: &Expr) -> bool {
         && matches!(func.params.args.as_slice(), [Expr::Literal(value, _)] if !value.is_null())
 }
 
+fn supports_dictionary(input: &ScanInput, json: &JsonPath) -> bool {
+    let has_dictionary = |table: &lsm_engine::schemaless::Table| {
+        !table.leaves().is_empty()
+            && table
+                .leaves()
+                .iter()
+                .all(|leaf| leaf.zero.has_string_dictionary(&json.path))
+    };
+    match input {
+        ScanInput::Settled(table) => json.kind == JsonExtractKind::Str && has_dictionary(table),
+        ScanInput::Live(live) => {
+            json.kind == JsonExtractKind::Type
+                || live
+                    .snapshot()
+                    .tables
+                    .first()
+                    .is_some_and(|table| has_dictionary(table))
+        }
+    }
+}
+
 fn enable_type_summary(node: LogicalPlan) -> LogicalPlan {
     let LogicalPlan::Aggregate(mut aggregate) = node else {
         return node;
     };
     if let LogicalPlan::TableScan(scan) = aggregate.input.as_ref()
         && let Some(mut provider) = schemaless(scan)
-        && matches!(provider.input, ScanInput::Settled(_))
         && scan.filters.is_empty()
         && scan.fetch.is_none()
     {

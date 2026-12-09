@@ -4,20 +4,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::physical_plan::{ExecutionPlan, collect, execution_plan::reset_plan_states};
 use datafusion::prelude::SessionContext;
 use lsm_engine::schemaless::{
-    ComponentSnapshot, ReconcileMode, SnapshotStore, SnapshotStoreStats, Table, TableOptions,
+    ComponentSnapshot, ReconcileMode, SnapshotMode, SnapshotStore, SnapshotStoreStats, Table,
+    TableOptions,
 };
 use lsm_table::{LiveSchemalessTableProvider, SchemalessScanExec, create_schemaless_session};
 use serde::Serialize;
 
 use crate::{
-    LIVE, Result, cache, elapsed, query,
+    Result, cache, elapsed, query,
     query::Answer,
     stage612::{
         check_doc,
-        mixed::{BATCH, FLUSH_AT, GROWTH, Ledger, QUERIES, decode},
+        mixed::{BATCH, FLUSH_AT, Ledger, QUERIES, Workload, decode},
         oracle, percentiles, random_index, workers,
     },
     stage614::{Corpus, answer, answer_batches, explain, runtime},
@@ -41,41 +42,41 @@ enum Worker<'a> {
 }
 
 #[derive(Serialize)]
-struct Sample<'a> {
-    engine: &'a str,
-    readers: usize,
-    reader_mode: &'a str,
-    duration_s: f64,
-    read_requests: usize,
-    read_qps: f64,
-    sq1_qps: f64,
-    sq3_qps: f64,
-    sq6_qps: f64,
-    sq7_qps: f64,
-    read_p50_ms: f64,
-    read_p95_ms: f64,
-    read_p99_ms: f64,
-    commits: usize,
-    all_commits: usize,
-    write_docs_per_s: f64,
-    commit_p50_ms: f64,
-    commit_p95_ms: f64,
-    commit_p99_ms: f64,
-    flushes: usize,
-    compactions: usize,
-    peak_disk_runs: usize,
-    final_disk_runs: usize,
-    peak_confiscated_bytes: usize,
-    confiscated_after_bytes: usize,
-    final_docs: usize,
-    checked_documents: usize,
-    verified_reads: usize,
+pub(crate) struct Sample<'a> {
+    pub engine: &'a str,
+    pub readers: usize,
+    pub reader_mode: &'a str,
+    pub duration_s: f64,
+    pub read_requests: usize,
+    pub read_qps: f64,
+    pub sq1_qps: f64,
+    pub sq3_qps: f64,
+    pub sq6_qps: f64,
+    pub sq7_qps: f64,
+    pub read_p50_ms: f64,
+    pub read_p95_ms: f64,
+    pub read_p99_ms: f64,
+    pub commits: usize,
+    pub all_commits: usize,
+    pub write_docs_per_s: f64,
+    pub commit_p50_ms: f64,
+    pub commit_p95_ms: f64,
+    pub commit_p99_ms: f64,
+    pub flushes: usize,
+    pub compactions: usize,
+    pub peak_disk_runs: usize,
+    pub final_disk_runs: usize,
+    pub peak_confiscated_bytes: usize,
+    pub confiscated_after_bytes: usize,
+    pub final_docs: usize,
+    pub checked_documents: usize,
+    pub verified_reads: usize,
 }
 
-fn open(root: &Path, table: &Path, compact: bool) -> Result<SnapshotStore> {
+fn open(root: &Path, table: &Path, compact: bool, mode: SnapshotMode) -> Result<SnapshotStore> {
     let cache = cache();
     let base = Arc::new(Table::open(table, Some(Arc::clone(&cache)))?);
-    Ok(SnapshotStore::open(
+    Ok(SnapshotStore::open_with_mode(
         root,
         base,
         cache,
@@ -85,10 +86,13 @@ fn open(root: &Path, table: &Path, compact: bool) -> Result<SnapshotStore> {
         },
         FLUSH_AT,
         compact.then_some(4),
+        mode,
     )?)
 }
 
-fn session(live: Arc<lsm_engine::schemaless::LiveComponentStack>) -> Result<SessionContext> {
+pub(crate) fn session(
+    live: Arc<lsm_engine::schemaless::LiveComponentStack>,
+) -> Result<SessionContext> {
     let session = create_schemaless_session(1, true);
     session.register_table("events", Arc::new(LiveSchemalessTableProvider::new(live)))?;
     Ok(session)
@@ -104,8 +108,16 @@ fn generation(plan: &dyn ExecutionPlan, task: &Arc<TaskContext>) -> Option<usize
     }
 }
 
-async fn sql_query(session: &SessionContext, sql: &str) -> Result<(usize, Answer)> {
-    let plan = session.sql(sql).await?.create_physical_plan().await?;
+async fn sql_query(
+    session: &SessionContext,
+    sql: &str,
+    prepared: Option<&Arc<dyn ExecutionPlan>>,
+) -> Result<(usize, Answer)> {
+    let plan = if let Some(plan) = prepared {
+        reset_plan_states(Arc::clone(plan))?
+    } else {
+        session.sql(sql).await?.create_physical_plan().await?
+    };
     let task = session.task_ctx();
     let batches = collect(Arc::clone(&plan), Arc::clone(&task)).await?;
     let generation =
@@ -128,7 +140,6 @@ fn validate_pks(snapshot: &ComponentSnapshot, ledger: &Ledger<'_>) -> Result<usi
                     _ => raw.is_some() && !pk.starts_with("stage612/"),
                 })
                 .collect();
-            assert!(!candidates.is_empty());
             let checks = 64.min(candidates.len());
             for index in 0..checks {
                 let start = index * candidates.len() / checks;
@@ -142,41 +153,87 @@ fn validate_pks(snapshot: &ComponentSnapshot, ledger: &Ledger<'_>) -> Result<usi
     })
 }
 
-fn storm<'a>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReaderMode {
+    Native,
+    Sql,
+    Prepared,
+}
+
+pub(crate) struct Storm<'a> {
+    pub engine: &'a str,
+    pub mode: SnapshotMode,
+    pub reader: ReaderMode,
+    pub compact: bool,
+    pub duration: Duration,
+    pub workload: Workload,
+}
+
+pub(crate) fn storm<'a>(
     root: &Path,
-    corpus: &Corpus,
+    table: &Path,
+    queries: [&str; 4],
     oracle: &oracle::Corpus,
-    engine: &'a str,
-    compact: bool,
-    sql: bool,
+    config: Storm<'a>,
 ) -> Result<Sample<'a>> {
+    let Storm {
+        engine,
+        mode,
+        reader,
+        compact,
+        duration,
+        workload,
+    } = config;
     fs::create_dir(root)?;
-    let store = open(root, &corpus.table, compact)?;
+    let store = open(root, table, compact, mode)?;
     let live = store.live();
     let writer = Mutex::new(Some(store));
     let paths = query::paths();
-    let queries = QUERIES.map(|index| &corpus.queries[index].1);
     let rt = runtime(READERS)?;
     let sessions = (0..READERS)
         .map(|_| session(Arc::clone(&live)))
         .collect::<Result<Vec<_>>>()?;
-    if sql {
-        for (index, statement) in queries.iter().enumerate() {
+    let mut prepared = vec![Vec::new(); READERS];
+    for (index, statement) in queries.iter().enumerate() {
+        if reader == ReaderMode::Native {
+            let id = QUERIES[index];
+            let snapshot = live.snapshot();
+            let (answer, _) = snapshot.with_stack(|stack| {
+                query::stack(stack, id, &paths[id], ReconcileMode::LazyBatched)
+            })?;
+            assert_eq!(answer, oracle.answers[id]);
+        } else {
             let plan = rt.block_on(explain(&sessions[index], statement))?;
+            let path = if mode == SnapshotMode::Mow {
+                "live (MOW)"
+            } else {
+                "LazyBatched"
+            };
             assert!(
-                plan.contains("LazyBatched") && plan.contains("materialize_doc=false"),
+                plan.contains(path) && plan.contains("materialize_doc=false"),
                 "{plan}"
             );
+            if reader == ReaderMode::Prepared {
+                for (session, plans) in sessions.iter().zip(&mut prepared) {
+                    plans.push(rt.block_on(async {
+                        session.sql(statement).await?.create_physical_plan().await
+                    })?);
+                }
+            }
             assert_eq!(
-                rt.block_on(sql_query(&sessions[index], statement))?,
+                rt.block_on(sql_query(
+                    &sessions[index],
+                    statement,
+                    prepared[index].get(index)
+                ))?,
                 (0, oracle.answers[QUERIES[index]].clone())
             );
         }
     }
-    let results = workers(READERS + 1, DURATION, |client, deadline| {
+    let results = workers(READERS + 1, duration, |client, deadline| {
         if client == READERS {
             let mut writer = writer.lock().unwrap().take().unwrap();
-            let mut ledger = Ledger::new(oracle);
+            let mut ledger = Ledger::with_workload(oracle, workload);
             let mut times = Vec::new();
             while Instant::now() < deadline {
                 let batch = ledger.next()?;
@@ -196,8 +253,12 @@ fn storm<'a>(
         while Instant::now() < deadline {
             let index = iteration % QUERIES.len();
             let start = Instant::now();
-            let (generation, answer) = if sql {
-                rt.block_on(sql_query(&sessions[client], queries[index]))?
+            let (generation, answer) = if reader != ReaderMode::Native {
+                rt.block_on(sql_query(
+                    &sessions[client],
+                    queries[index],
+                    prepared[client].get(index),
+                ))?
             } else {
                 let snapshot = live.snapshot();
                 let id = QUERIES[index];
@@ -251,32 +312,51 @@ fn storm<'a>(
     assert_eq!(stats.compactions > 0, compact);
     assert_eq!(stats.confiscated_after_bytes, 0);
     assert_eq!(live.snapshot().generation, all_commits);
-    let reopened = open(root, &corpus.table, false)?;
-    let snapshot = reopened.live().snapshot();
-    assert_eq!(snapshot.generation, all_commits);
-    assert_eq!(snapshot.tables.len(), stats.final_disk_runs);
-    let final_docs = snapshot.with_stack(|stack| stack.live_row_count())?;
-    assert_eq!(final_docs, LIVE + all_commits * GROWTH);
-    let sql_session = session(reopened.live())?;
-    for (index, sql) in queries.iter().enumerate() {
-        assert_eq!(
-            rt.block_on(answer(&sql_session, sql))?,
-            ledger.expected[all_commits][index],
-            "{engine} reopened SQL"
-        );
+    let verify_reopened = || -> Result<(usize, usize)> {
+        let reopened = open(root, table, false, mode)?;
+        let snapshot = reopened.live().snapshot();
+        assert_eq!(snapshot.generation, all_commits);
+        assert_eq!(snapshot.tables.len(), stats.final_disk_runs);
+        let final_docs = snapshot.with_stack(|stack| stack.live_row_count())?;
+        assert_eq!(final_docs, workload.final_docs(all_commits));
+        let sql_session = session(reopened.live())?;
+        for (index, sql) in queries.iter().enumerate() {
+            assert_eq!(
+                rt.block_on(answer(&sql_session, sql))?,
+                ledger.expected[all_commits][index],
+                "{engine} reopened SQL"
+            );
+        }
+        Ok((final_docs, validate_pks(&snapshot, &ledger)?))
+    };
+    let (final_docs, checked_documents) = verify_reopened()?;
+    if mode == SnapshotMode::Mow {
+        let mut checkpoints = 0;
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "bmap")
+            {
+                fs::remove_file(path)?;
+                checkpoints += 1;
+            }
+        }
+        assert_eq!(checkpoints, 1);
+        assert_eq!(verify_reopened()?, (final_docs, checked_documents));
     }
-    let checked_documents = validate_pks(&snapshot, &ledger)?;
     let [read_p50_ms, read_p95_ms, read_p99_ms] = percentiles(&mut read_times);
     let [commit_p50_ms, commit_p95_ms, commit_p99_ms] = percentiles(&mut commits);
-    let duration_s = DURATION.as_secs_f64();
+    let duration_s = duration.as_secs_f64();
     let [sq1_qps, sq3_qps, sq6_qps, sq7_qps] = counts.map(|count| count as f64 / duration_s);
     Ok(Sample {
         engine,
         readers: READERS,
-        reader_mode: if sql {
-            "DataFusion SQL"
-        } else {
-            "Native LazyBatched"
+        reader_mode: match (reader, mode) {
+            (ReaderMode::Sql, _) => "DataFusion SQL",
+            (ReaderMode::Prepared, _) => "DataFusion Prepared",
+            (ReaderMode::Native, SnapshotMode::Mor) => "Native LazyBatched",
+            (ReaderMode::Native, SnapshotMode::Mow) => "Native MOW",
         },
         duration_s,
         read_requests: read_times.len(),
@@ -319,7 +399,24 @@ pub(super) fn run(source: &Path, corpus: &Corpus, run: &Path) -> Result<()> {
         ("ASTRSC05-15K-BgCompact", true, false),
         ("ASTRSC05-15K-BgCompact-DataFusionSQL", true, true),
     ] {
-        let sample = storm(&run.join(engine), corpus, &oracle, engine, compact, sql)?;
+        let sample = storm(
+            &run.join(engine),
+            &corpus.table,
+            QUERIES.map(|index| corpus.queries[index].1.as_str()),
+            &oracle,
+            Storm {
+                engine,
+                compact,
+                mode: SnapshotMode::Mor,
+                duration: DURATION,
+                workload: Workload::STANDARD,
+                reader: if sql {
+                    ReaderMode::Sql
+                } else {
+                    ReaderMode::Native
+                },
+            },
+        )?;
         println!(
             "{engine}: {} verified reads, {} flushes, {} compactions, {} reopened docs",
             sample.verified_reads, sample.flushes, sample.compactions, sample.final_docs

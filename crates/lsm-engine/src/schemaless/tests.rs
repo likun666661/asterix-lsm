@@ -3065,6 +3065,7 @@ fn concurrent_readers_and_live_writer_preserve_exact_semantics_with_zero_cache_l
     let cache = Arc::new(BlockCache::new(1 << 20, 16));
     let base = Arc::new(Table::open(&path, Some(Arc::clone(&cache))).unwrap());
     let live = LiveComponentStack::new(Arc::new(ComponentSnapshot {
+        mow_bitmaps: None,
         generation: 0,
         mem: None,
         tables: vec![Arc::clone(&base)],
@@ -3132,6 +3133,7 @@ fn concurrent_readers_and_live_writer_preserve_exact_semantics_with_zero_cache_l
             });
         }
         live.publish(Arc::new(ComponentSnapshot {
+            mow_bitmaps: None,
             generation: 1,
             mem: Some(Arc::new(MemComponent::from(pending.as_slice()))),
             tables: vec![Arc::clone(&base)],
@@ -3151,6 +3153,7 @@ fn concurrent_readers_and_live_writer_preserve_exact_semantics_with_zero_cache_l
         writer.finish().unwrap();
         let run = Arc::new(Table::open(&path, Some(Arc::clone(&cache))).unwrap());
         live.publish(Arc::new(ComponentSnapshot {
+            mow_bitmaps: None,
             generation: 1,
             mem: None,
             tables: vec![Arc::clone(&base), run],
@@ -3297,4 +3300,484 @@ fn snapshot_store_compacts_during_writes_without_losing_versions_or_cache_leases
         );
     }
     assert_eq!(snapshot.generation, 41);
+}
+
+fn write_mow_fixture(path: &Path, docs: &[Document], max_leaf_rows: usize) {
+    let mut writer = TableWriter::create_with_options(
+        path,
+        TableOptions {
+            max_leaf_rows,
+            ..TableOptions::default()
+        },
+    )
+    .unwrap();
+    writer.append(docs).unwrap();
+    writer.finish().unwrap();
+}
+
+#[test]
+fn mow_matches_mor_across_updates_deletes_aba_and_seq_order() {
+    let base_dir = tempfile::tempdir().unwrap();
+    let path = base_dir.path().join("base.amax");
+    let a = r#"{"s":"red","n":7,"v":"subject"}"#;
+    let b = r#"{"s":"blue","n":11,"v":{}}"#;
+    let c = r#"{"s":"green","n":3,"v":null}"#;
+    let docs: Vec<_> = (0..64)
+        .map(|key| {
+            document(
+                key,
+                10,
+                (key != 6).then_some(if key % 3 == 0 { a } else { b }),
+            )
+        })
+        .collect();
+    write_mow_fixture(&path, &docs, 16);
+    let mor_root = tempfile::tempdir().unwrap();
+    let mow_root = tempfile::tempdir().unwrap();
+    let open = |root: &Path, mode| {
+        SnapshotStore::open_with_mode(
+            root,
+            Arc::new(Table::open(&path, None).unwrap()),
+            Arc::new(BlockCache::new(1 << 20, 4)),
+            TableOptions::default(),
+            4,
+            None,
+            mode,
+        )
+        .unwrap()
+    };
+    let mut mor = open(mor_root.path(), SnapshotMode::Mor);
+    let mut mow = open(mow_root.path(), SnapshotMode::Mow);
+    let pinned = mow.live().snapshot();
+    let s = [field("s")];
+    let n = [field("n")];
+    let v = [field("v")];
+    let query = |stack: &ComponentStack<'_>| {
+        let lazy = ReconcileMode::LazyBatched;
+        (
+            stack.live_row_count().unwrap(),
+            stack.aggregate_str_counts(&s, true, lazy).unwrap().0,
+            stack.count_distinct_str(&s, lazy).unwrap().0,
+            stack
+                .filter_int64_and_count_nonempty_str(&n, Some(5), Some(9), &s, lazy)
+                .unwrap()
+                .0,
+            stack
+                .count_rows_containing_str(&s, "green", lazy)
+                .unwrap()
+                .0,
+            stack
+                .count_union_variants(&v, &VariantTag::ALL, lazy)
+                .unwrap()
+                .0,
+        )
+    };
+    let initial = pinned.with_stack(query);
+    for batch in [
+        vec![
+            document(1, 9, None),
+            document(2, 10, Some(c)),
+            document(6, 10, Some(a)),
+        ],
+        vec![
+            document(3, 11, None),
+            document(4, 12, Some(c)),
+            document(66, 11, Some(a)),
+        ],
+        vec![
+            document(3, 11, Some(b)),
+            document(4, 11, Some(a)),
+            document(66, 12, None),
+        ],
+        vec![
+            document(3, 12, Some(c)),
+            document(4, 12, Some(a)),
+            document(66, 13, Some(b)),
+        ],
+        vec![
+            document(2, 10, None),
+            document(2, 10, Some(b)),
+            document(6, 11, Some(c)),
+        ],
+        vec![
+            document(2, 9, Some(b)),
+            document(6, 8, None),
+            document(66, 14, Some(c)),
+        ],
+        vec![document(4, 12, None), document(69, 12, Some(a))],
+    ] {
+        let generation = mor.commit(batch.clone()).unwrap();
+        assert_eq!(mow.commit(batch).unwrap(), generation);
+        let mor = mor.live().snapshot();
+        let mow = mow.live().snapshot();
+        for leaf in mow.tables.iter().flat_map(|table| table.leaves()) {
+            leaf.reset_read_stats();
+        }
+        let result = mow.with_stack(|stack| {
+            assert!(stack.is_mow());
+            query(stack)
+        });
+        assert_eq!(result, mor.with_stack(query));
+        for leaf in mow.tables.iter().flat_map(|table| table.leaves()) {
+            assert_eq!(leaf.key_seq_bytes_read(), 0);
+        }
+        let points = |snapshot: &ComponentSnapshot| {
+            snapshot.with_stack(|stack| {
+                (0..70u32)
+                    .map(|key| stack.get_document(&key.to_be_bytes()).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        for (actual, expected) in points(&mow).iter().zip(points(&mor).iter()) {
+            assert!(
+                match (actual, expected) {
+                    (Some(actual), Some(expected)) => actual.semantic_eq(expected),
+                    (None, None) => true,
+                    _ => false,
+                },
+                "expected {expected:?}, found {actual:?}"
+            );
+        }
+    }
+    assert_eq!(pinned.with_stack(query), initial);
+    assert!(pinned.mow_bitmaps.as_ref().unwrap()[0].leaf(0).is_none());
+    assert!(
+        mow.live().snapshot().mow_bitmaps.as_ref().unwrap()[0]
+            .leaf(0)
+            .is_some()
+    );
+}
+
+#[test]
+fn mow_leaf_masks_share_untouched_leaves_and_subtract_sparse_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base.amax");
+    let docs: Vec<_> = (0..50)
+        .map(|key| {
+            let value = match key % 4 {
+                0 => Some(r#"{"v":"str"}"#),
+                1 => Some(r#"{"v":{}}"#),
+                2 => Some(r#"{"absent":true}"#),
+                _ => None,
+            };
+            document(key, 1, value)
+        })
+        .collect();
+    write_mow_fixture(&path, &docs, 16);
+    let table = Table::open(path, None).unwrap();
+    let leaf = &table.leaves()[0];
+    let v = [field("v")];
+    let types = [VariantTag::Str, VariantTag::Object];
+    let summary = leaf.page_zero_type_summary_with_deleted(&v, &[]).unwrap();
+    assert_eq!(summary.live_rows, 12);
+    assert_eq!(
+        summary
+            .counts
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        [("object", 4), ("str", 4)].into()
+    );
+    assert!((0..leaf.zero.columns.len()).all(|id| leaf.column_bytes_read(id) == 0));
+    let mut bitmap = TableBitmap::new(&table);
+    bitmap.mark_leaf_ordinals(&table, 0, &[0, 0, 1, 3, 99]);
+    bitmap.mark_leaf_ordinals(&table, 1, &[0]);
+    let pinned = bitmap.clone();
+    {
+        let mask = bitmap.leaf(0).unwrap();
+        assert_eq!(mask.deleted_ordinals(), &[0, 1]);
+        assert_eq!(mask.live_rows(), 10);
+        assert_eq!(
+            mask.live_ordinals(leaf),
+            &[2, 4, 5, 6, 8, 9, 10, 12, 13, 14]
+        );
+        assert_eq!(
+            leaf.count_union_variants_with_deleted(&v, &types, mask.deleted_ordinals())
+                .unwrap(),
+            Some(vec![3, 3])
+        );
+    }
+    bitmap.mark_leaf_ordinals(&table, 0, &[2]);
+    assert_eq!(bitmap.leaf(0).unwrap().deleted_ordinals(), &[0, 1, 2]);
+    assert_eq!(bitmap.leaf(0).unwrap().live_ordinals(leaf).len(), 9);
+    assert_eq!(pinned.leaf(0).unwrap().deleted_ordinals(), &[0, 1]);
+    assert!(Arc::ptr_eq(
+        bitmap.leaf(1).unwrap(),
+        pinned.leaf(1).unwrap()
+    ));
+    assert!(
+        leaf.page_zero_type_summary_with_deleted(&v, &[0, 1, 2, 4])
+            .is_none()
+    );
+    assert!(leaf.page_zero_type_summary_with_deleted(&v, &[3]).is_none());
+    assert!(
+        leaf.page_zero_type_summary_with_deleted(&[field("v"), PathStep::Each], &[])
+            .is_none()
+    );
+
+    table.bitmap().mark_deleted(0).unwrap();
+    assert!(leaf.page_zero_type_summary_with_deleted(&v, &[]).is_none());
+    let key = 0u32.to_be_bytes();
+    assert!(table.lookup_sorted_keys(&[&key]).unwrap().is_empty());
+    assert_eq!(
+        table.lookup_sorted_keys_physical(&[&key]).unwrap()[0].2.seq,
+        1
+    );
+    leaf.reset_read_stats();
+    let outside = 100u32.to_be_bytes();
+    assert!(
+        table
+            .lookup_sorted_keys_physical(&[&outside])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(leaf.key_seq_bytes_read(), 0);
+}
+
+#[test]
+fn mow_concurrent_readers_writer_and_bg_compaction_are_generation_exact() {
+    use std::collections::BTreeMap;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let external = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = external.path().join("base.amax");
+    let base_docs: Vec<_> = (0..120)
+        .map(|key| document(key, 0, Some(r#"{"s":"base","n":0}"#)))
+        .collect();
+    write_mow_fixture(&path, &base_docs, 20);
+    let cache = Arc::new(BlockCache::new(8 << 20, 4));
+    let base = Arc::new(Table::open(path, Some(Arc::clone(&cache))).unwrap());
+    let options = TableOptions {
+        max_leaf_rows: 20,
+        scratch_threshold_bytes: 0,
+        ..TableOptions::default()
+    };
+    let mut store = SnapshotStore::open_with_mode(
+        root.path(),
+        base,
+        cache,
+        options,
+        20,
+        Some(2),
+        SnapshotMode::Mow,
+    )
+    .unwrap();
+    let live = store.live();
+    let start = Barrier::new(5);
+    let done = AtomicBool::new(false);
+    let mut model: BTreeMap<_, _> = base_docs
+        .into_iter()
+        .map(|doc| (doc.key, doc.value))
+        .collect();
+    let mut ledger = vec![model.clone()];
+    let mut batches = Vec::new();
+    for generation in 1..=240 {
+        let value = format!(r#"{{"s":"group{}","n":{generation}}}"#, generation % 7);
+        let offset = generation as u32 % 60;
+        let batch = vec![
+            document(offset, generation, Some(&value)),
+            document(offset + 1, generation, None),
+            document(60 + offset, generation, Some(&value)),
+            document(120 + generation as u32, generation, Some(&value)),
+            document(121 + generation as u32, generation, None),
+        ];
+        for doc in &batch {
+            model.insert(doc.key.clone(), doc.value.clone());
+        }
+        ledger.push(model.clone());
+        batches.push(batch);
+    }
+    let check = |snapshot: &ComponentSnapshot| {
+        let model = &ledger[snapshot.generation];
+        let mut groups = BTreeMap::new();
+        let mut count = 0;
+        for doc in model.values().flatten() {
+            let Some(JsonValue::Str(tag)) = doc.field("s") else {
+                unreachable!()
+            };
+            *groups.entry(Some(tag.clone())).or_insert(0u64) += 1;
+            count += 1;
+        }
+        snapshot.with_stack(|stack| {
+            assert!(stack.is_mow());
+            assert_eq!(
+                stack.live_row_count().unwrap(),
+                count,
+                "generation {}",
+                snapshot.generation
+            );
+            assert_eq!(
+                stack
+                    .aggregate_str_counts(&[field("s")], true, ReconcileMode::LazyBatched)
+                    .unwrap()
+                    .0,
+                groups,
+                "generation {}",
+                snapshot.generation
+            );
+            let generation = snapshot.generation as u32;
+            for key in [
+                generation % 60,
+                generation % 60 + 1,
+                120 + generation,
+                125 + generation,
+            ] {
+                let key = key.to_be_bytes();
+                let expected = model.get(key.as_slice()).and_then(Option::as_ref);
+                let actual = stack.get_document(&key).unwrap();
+                assert!(
+                    match (actual.as_ref(), expected) {
+                        (Some(actual), Some(expected)) => actual.semantic_eq(expected),
+                        (None, None) => true,
+                        _ => false,
+                    },
+                    "generation {generation}, key {key:?}"
+                );
+            }
+        });
+    };
+    let stats = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let pinned = live.snapshot();
+                start.wait();
+                let mut previous = 0;
+                let mut observations = 0;
+                loop {
+                    let snapshot = live.snapshot();
+                    assert!(snapshot.generation >= previous);
+                    check(&snapshot);
+                    previous = snapshot.generation;
+                    observations += 1;
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                assert!(observations > 1);
+                check(&pinned);
+                check(&live.snapshot());
+            });
+        }
+        start.wait();
+        let result = (|| -> crate::Result<_> {
+            for (index, batch) in batches.into_iter().enumerate() {
+                assert_eq!(store.commit(batch)?, index + 1);
+                std::thread::yield_now();
+            }
+            store.finish()
+        })();
+        done.store(true, Ordering::Release);
+        result.unwrap()
+    });
+    assert_eq!(stats.flushes, 60);
+    assert!(stats.compactions > 0);
+    assert_eq!(stats.confiscated_after_bytes, 0);
+    assert_eq!(live.snapshot().generation, 240);
+}
+
+#[test]
+fn mow_reopen_matches_with_and_without_bmap_checkpoint() {
+    use std::fs;
+
+    let external = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = external.path().join("base.amax");
+    let a = r#"{"s":"base","v":"str"}"#;
+    let b = r#"{"s":"edited","v":{}}"#;
+    let docs: Vec<_> = (0..64).map(|key| document(key, 1, Some(a))).collect();
+    write_mow_fixture(&path, &docs, 16);
+    let original = fs::read(&path).unwrap();
+    let open = |compact| {
+        let cache = Arc::new(BlockCache::new(1 << 20, 4));
+        let base = Arc::new(Table::open(&path, Some(Arc::clone(&cache))).unwrap());
+        SnapshotStore::open_with_mode(
+            root.path(),
+            base,
+            cache,
+            TableOptions::default(),
+            3,
+            compact,
+            SnapshotMode::Mow,
+        )
+        .unwrap()
+    };
+    let mut store = open(Some(2));
+    for batch in [
+        vec![
+            document(1, 2, None),
+            document(50, 2, Some(b)),
+            document(70, 2, Some(b)),
+        ],
+        vec![
+            document(1, 3, Some(b)),
+            document(70, 3, None),
+            document(72, 3, Some(b)),
+        ],
+        vec![
+            document(50, 4, None),
+            document(73, 4, Some(b)),
+            document(9, 4, Some(b)),
+        ],
+        vec![document(72, 5, None), document(1, 5, Some(a))],
+    ] {
+        store.commit(batch).unwrap();
+    }
+    let live = store.live();
+    assert!(store.finish().unwrap().compactions > 0);
+    let expected = live.snapshot();
+    let check = |snapshot: &ComponentSnapshot| {
+        assert_eq!(snapshot.generation, expected.generation);
+        assert_eq!(snapshot.mow_bitmaps, expected.mow_bitmaps);
+        let observe = |snapshot: &ComponentSnapshot| {
+            snapshot.with_stack(|stack| {
+                (
+                    stack.live_row_count().unwrap(),
+                    stack
+                        .aggregate_str_counts(&[field("s")], true, ReconcileMode::LazyBatched)
+                        .unwrap()
+                        .0,
+                    stack
+                        .count_union_variants(
+                            &[field("v")],
+                            &VariantTag::ALL,
+                            ReconcileMode::LazyBatched,
+                        )
+                        .unwrap()
+                        .0,
+                    stack
+                        .assemble_all()
+                        .unwrap()
+                        .into_iter()
+                        .map(|doc| {
+                            (
+                                doc.key,
+                                doc.seq,
+                                doc.value.map(|value| value.to_json().unwrap()),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        assert_eq!(observe(snapshot), observe(&expected));
+    };
+    let checkpoint = root.path().join("mow-3.bmap");
+    let bytes = fs::read(&checkpoint).unwrap();
+    assert_eq!(&bytes[..8], b"ASTRMW01");
+    let loaded = open(None).live().snapshot();
+    assert_eq!(loaded.tables[0].leaves()[3].key_seq_bytes_read(), 0);
+    check(&loaded);
+
+    let mut corrupted = bytes;
+    corrupted[8] ^= 0x80;
+    fs::write(&checkpoint, corrupted).unwrap();
+    check(&open(None).live().snapshot());
+    fs::remove_file(checkpoint).unwrap();
+    let rebuilt = open(None).live().snapshot();
+    assert!(rebuilt.tables[0].leaves()[3].key_seq_bytes_read() > 0);
+    check(&rebuilt);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_dir(external.path()).unwrap().count(), 1);
 }

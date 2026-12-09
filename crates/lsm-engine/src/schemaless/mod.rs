@@ -13,6 +13,7 @@ pub mod index;
 mod json;
 pub(crate) mod key_seq;
 mod merge;
+mod mow;
 mod overflow;
 mod parallel;
 mod projection;
@@ -24,6 +25,7 @@ mod snapshot;
 mod typed;
 mod wire;
 
+pub use mow::{LeafMask, TableBitmap};
 pub use projection::{PageZeroTypeSummary, TypedPath, TypedProjection};
 pub use typed::{CellRef, DictBytes, FlatBytes, TypedColumn, TypedValues};
 
@@ -46,7 +48,9 @@ pub use schema::{
 };
 pub use shared::SHARED_BUCKETS;
 pub use shred::{Cell, Column, Document};
-pub use snapshot::{ComponentSnapshot, LiveComponentStack, SnapshotStore, SnapshotStoreStats};
+pub use snapshot::{
+    ComponentSnapshot, LiveComponentStack, SnapshotMode, SnapshotStore, SnapshotStoreStats,
+};
 
 #[cfg(test)]
 mod tests;

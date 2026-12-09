@@ -122,6 +122,16 @@ fn top_posters(source: &Path) -> Result<Answer> {
         .collect())
 }
 
+pub(super) fn settled_bluesky_table(source: &Path, work: &Path, run: &Path) -> Result<PathBuf> {
+    let name = Path::new("ASTRSC05-15K-8t");
+    if let Some(snapshot) = settled(work, "stage612", name)? {
+        return Ok(snapshot.join(name));
+    }
+    let table = run.join("bluesky.amax");
+    stage612::build_sql_input(source, &table)?;
+    Ok(table)
+}
+
 pub(super) fn corpora(source: &Path, work: &Path, run: &Path) -> Result<Vec<Corpus>> {
     let bluesky_table = Path::new("ASTRSC05-15K-8t");
     let previous = settled(work, "stage612", bluesky_table)?;
@@ -183,7 +193,7 @@ pub(super) fn corpora(source: &Path, work: &Path, run: &Path) -> Result<Vec<Corp
     Ok(corpus)
 }
 
-fn bluesky_sql() -> Queries {
+pub(super) fn bluesky_sql() -> Queries {
     let get = |path| format!("json_get_str(_doc,'$.{path}')");
     let recent = format!("json_get_i64(_doc,'$.time_us') >= {THRESHOLD}");
     let collection = get("commit.collection");

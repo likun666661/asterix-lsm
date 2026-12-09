@@ -5,7 +5,10 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{
+        AtomicBool, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
 use super::codec::{self, DecodePage, Encoding, LevelEncoding};
@@ -321,6 +324,7 @@ impl PageZero {
 pub struct MutableBitmap {
     inner: DeleteBitmap,
     len: usize,
+    has_deletes: AtomicBool,
 }
 
 impl MutableBitmap {
@@ -328,6 +332,7 @@ impl MutableBitmap {
         if pos >= self.len {
             return Err(Error::InvalidConfig("AMAX bitmap position outside table"));
         }
+        self.has_deletes.store(true, Release);
         Ok(self.inner.mark(pos as u32))
     }
 
@@ -405,6 +410,9 @@ impl Leaf {
     }
 
     pub(super) fn live_row_count(&self) -> usize {
+        if !self.bitmap.has_deletes.load(Acquire) {
+            return self.zero.live_rows;
+        }
         let first = self.zero.first_pos as usize;
         let last = first + self.zero.row_count;
         if first == last {
@@ -524,10 +532,32 @@ impl Leaf {
 
     /// Find live keys in ascending input order, including repeated probes.
     pub fn lookup_sorted_keys(&self, sorted_keys: &[&[u8]]) -> Result<Vec<(usize, LookupHit)>> {
+        if self.zero.live_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let mut matches = self.lookup_sorted_keys_physical(sorted_keys)?;
+        matches.retain(|(_, hit)| self.is_live(hit.ordinal));
+        Ok(matches)
+    }
+
+    /// Find sorted probes in the immutable Page Zero live mask.
+    pub fn lookup_sorted_keys_physical(
+        &self,
+        sorted_keys: &[&[u8]],
+    ) -> Result<Vec<(usize, LookupHit)>> {
+        if self.zero.live_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let mut matches = self.lookup_sorted_versions(sorted_keys)?;
+        matches.retain(|(_, hit)| hit.live);
+        Ok(matches)
+    }
+
+    fn lookup_sorted_versions(&self, sorted_keys: &[&[u8]]) -> Result<Vec<(usize, LookupHit)>> {
         let start = sorted_keys.partition_point(|key| *key < self.zero.min_key());
         let keys = &sorted_keys[start..];
         let keys = &keys[..keys.partition_point(|key| *key <= self.zero.max_key())];
-        if keys.is_empty() || self.zero.live_rows == 0 {
+        if keys.is_empty() {
             return Ok(Vec::new());
         }
         let matches = match &self.zero.keys {
@@ -553,14 +583,13 @@ impl Leaf {
         };
         Ok(matches
             .into_iter()
-            .filter(|&(_, ordinal, _)| self.is_live(ordinal))
             .map(|(input, ordinal, seq)| {
                 (
                     start + input,
                     LookupHit {
                         ordinal,
                         seq,
-                        live: true,
+                        live: self.zero.is_live(ordinal),
                     },
                 )
             })
@@ -863,6 +892,7 @@ impl Table {
         let bitmap = Arc::new(MutableBitmap {
             inner: DeleteBitmap::new(first_pos)?,
             len: first_pos as usize,
+            has_deletes: AtomicBool::new(false),
         });
         let leaves = headers
             .into_iter()
@@ -914,28 +944,67 @@ impl Table {
         Ok(output)
     }
 
+    /// Find physically live entries, ignoring the transient table bitmap.
+    pub fn lookup_sorted_keys_physical(
+        &self,
+        sorted_keys: &[&[u8]],
+    ) -> Result<Vec<(usize, usize, LookupHit)>> {
+        self.lookup_sorted_physical(sorted_keys, Leaf::lookup_sorted_keys_physical)
+    }
+
+    /// Include physical tombstones for sequence and equal-sequence precedence.
+    pub(super) fn lookup_sorted_versions(
+        &self,
+        sorted_keys: &[&[u8]],
+    ) -> Result<Vec<(usize, usize, LookupHit)>> {
+        self.lookup_sorted_physical(sorted_keys, Leaf::lookup_sorted_versions)
+    }
+
+    fn lookup_sorted_physical(
+        &self,
+        sorted_keys: &[&[u8]],
+        lookup: impl Fn(&Leaf, &[&[u8]]) -> Result<Vec<(usize, LookupHit)>>,
+    ) -> Result<Vec<(usize, usize, LookupHit)>> {
+        let mut output = Vec::new();
+        self.visit_key_ranges(sorted_keys, |index, range| {
+            let hits = lookup(&self.leaves[index], &sorted_keys[range.clone()])?;
+            output.extend(
+                hits.into_iter()
+                    .map(|(input, hit)| (range.start + input, index, hit)),
+            );
+            Ok(())
+        })?;
+        Ok(output)
+    }
+
     pub(crate) fn visit_sorted_keys(
         &self,
-        mut sorted_keys: &[&[u8]],
+        sorted_keys: &[&[u8]],
         mut visit: impl FnMut(usize, Vec<(usize, LookupHit)>) -> Result<()>,
     ) -> Result<()> {
+        self.visit_key_ranges(sorted_keys, |index, range| {
+            let hits = self.leaves[index].lookup_sorted_keys(&sorted_keys[range])?;
+            if !hits.is_empty() {
+                visit(index, hits)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn visit_key_ranges(
+        &self,
+        sorted_keys: &[&[u8]],
+        mut visit: impl FnMut(usize, std::ops::Range<usize>) -> Result<()>,
+    ) -> Result<()> {
+        let mut end = 0;
         for (index, leaf) in self.leaves.iter().enumerate() {
-            let mut end = 0;
-            while end < sorted_keys.len() && sorted_keys[end] < leaf.zero.min_key() {
-                end += 1;
-            }
+            end += sorted_keys[end..].partition_point(|key| *key < leaf.zero.min_key());
             let start = end;
-            while end < sorted_keys.len() && sorted_keys[end] <= leaf.zero.max_key() {
-                end += 1;
-            }
+            end += sorted_keys[end..].partition_point(|key| *key <= leaf.zero.max_key());
             if start != end {
-                let hits = leaf.lookup_sorted_keys(&sorted_keys[start..end])?;
-                if !hits.is_empty() {
-                    visit(index, hits)?;
-                }
+                visit(index, start..end)?;
             }
-            sorted_keys = &sorted_keys[end..];
-            if sorted_keys.is_empty() {
+            if end == sorted_keys.len() {
                 break;
             }
         }

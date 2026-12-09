@@ -478,3 +478,165 @@ async fn live_sql_reconciles_commits_flushes_and_compaction() {
         expected[0][0]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_sql_mow_uses_mow_and_dictionary_pushdown_across_compaction() {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::physical_plan::{
+        ExecutionPlan, collect as execute, execution_plan::reset_plan_states,
+    };
+    use lsm_engine::{
+        BlockCache,
+        schemaless::{SnapshotMode, SnapshotStore},
+    };
+    use lsm_table::LiveSchemalessTableProvider;
+
+    let first = Some(r#"{"s":"repeated alpha","v":"subject","n":8}"#);
+    let second = Some(r#"{"s":"repeated beta","v":{"uri":"ref"},"n":3}"#);
+    let missing = Some(r#"{"s":"repeated beta","n":2}"#);
+    let float = Some(r#"{"s":"repeated alpha","v":1.5,"n":6}"#);
+    let exact = Some(r#"{"s":"repeated beta","v":1.234567890123456789012345,"n":9}"#);
+    let docs: Vec<_> = (0..512)
+        .map(|row| match row % 8 {
+            0 | 1 | 4 => first,
+            2 | 5 => second,
+            3 => float,
+            6 => exact,
+            _ => missing,
+        })
+        .collect();
+    let base = table(&docs, 128, 512);
+    assert!(
+        base.leaves()
+            .iter()
+            .all(|leaf| leaf.zero.has_string_dictionary(&[PathStep::field("s")]))
+    );
+    let mow_dir = tempfile::tempdir().unwrap();
+    let mor_dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(BlockCache::new(8 << 20, 4));
+    let options = TableOptions {
+        max_leaf_rows: 128,
+        // Force the deltas through SharedData when there is no typed column.
+        max_dynamic_paths: 0,
+        ..TableOptions::default()
+    };
+    let open = |dir: &std::path::Path, compact, mode| {
+        SnapshotStore::open_with_mode(
+            dir,
+            Arc::clone(&base),
+            Arc::clone(&cache),
+            options.clone(),
+            3,
+            compact,
+            mode,
+        )
+        .unwrap()
+    };
+    let mut mow = open(mow_dir.path(), Some(2), SnapshotMode::Mow);
+    let mut mor = open(mor_dir.path(), None, SnapshotMode::Mor);
+    let register = |store: &SnapshotStore, pushdown| {
+        let ctx = create_schemaless_session(4, pushdown);
+        ctx.register_table(
+            "events",
+            Arc::new(LiveSchemalessTableProvider::new(store.live())),
+        )
+        .unwrap();
+        ctx
+    };
+    let ctx = register(&mow, true);
+    let reference = register(&mor, false);
+    let queries = [
+        "SELECT json_get_str(_doc,'$.s') AS tag, count(*) FROM events GROUP BY 1 ORDER BY 1 NULLS FIRST",
+        "SELECT json_type(_doc,'$.v') AS tag, count(*) FROM events GROUP BY 1 ORDER BY 1 NULLS FIRST",
+        "SELECT count(*) FROM events WHERE json_get_i64(_doc,'$.n') >= 7 AND json_get_str(_doc,'$.s') <> ''",
+        "SELECT json_type(_doc,'$.v') AS tag, count(*) FROM events WHERE json_get_i64(_doc,'$.n') > 2 GROUP BY 1 ORDER BY 1 NULLS FIRST",
+    ];
+    for (index, sql) in queries[..2].iter().enumerate() {
+        let plan = explain(&ctx, sql).await;
+        assert!(
+            plan.contains("live (MOW)")
+                && plan.contains("materialize_doc=false")
+                && plan.contains("Dictionary(UInt32, Utf8)"),
+            "{plan}"
+        );
+        if index == 1 {
+            assert!(plan.contains("page_zero_type_summary=true"), "{plan}");
+        }
+    }
+    let mut prepared: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+    for query in queries {
+        prepared.push(
+            ctx.sql(query)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap(),
+        );
+    }
+    let check = async |ctx: &SessionContext, plans: &[Arc<dyn ExecutionPlan>]| {
+        for ((index, sql), plan) in queries.iter().enumerate().zip(plans) {
+            let expected = results(&reference, sql).await;
+            assert_eq!(results(ctx, sql).await, expected, "{sql}");
+            let batches = execute(reset_plan_states(Arc::clone(plan)).unwrap(), ctx.task_ctx())
+                .await
+                .unwrap();
+            if index != 2 {
+                assert_eq!(batches[0].schema().field(0).data_type(), &DataType::Utf8);
+            }
+            let actual: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|column| ScalarValue::try_from_array(column, row).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            assert_eq!(actual, expected, "prepared {sql}");
+        }
+    };
+    let doc = |key: u32, seq, raw: Option<&str>| Document {
+        key: [vec![0xff], key.to_be_bytes().to_vec()].concat(),
+        seq,
+        value: raw.map(|text| JsonValue::parse(text).unwrap()),
+    };
+    check(&ctx, &prepared).await;
+    for mutations in [
+        vec![
+            doc(0, 2, None),
+            doc(1, 2, Some(r#"{"s":"new delta","v":true,"n":10}"#)),
+        ],
+        vec![doc(512, 3, Some(r#"{"v":null,"n":8}"#))],
+        vec![doc(0, 4, second), doc(512, 4, None), doc(513, 4, first)],
+        vec![doc(1, 3, None), doc(514, 5, second)],
+    ] {
+        mow.commit(mutations.clone()).unwrap();
+        mor.commit(mutations).unwrap();
+        check(&ctx, &prepared).await;
+    }
+    let stats = mow.finish().unwrap();
+    assert_eq!(
+        (stats.flushes, stats.compactions, stats.final_disk_runs),
+        (2, 1, 2)
+    );
+    check(&ctx, &prepared).await;
+    let reopened = open(mow_dir.path(), None, SnapshotMode::Mow);
+    let reopened_ctx = register(&reopened, true);
+    let mut reopened_plans = Vec::new();
+    for sql in queries {
+        reopened_plans.push(
+            reopened_ctx
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap(),
+        );
+    }
+    check(&reopened_ctx, &reopened_plans).await;
+}
