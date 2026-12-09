@@ -2206,12 +2206,15 @@ name = "lsm-schemaless-bench"
 version = "0.1.0"
 dependencies = [
  "csv",
+ "datafusion",
  "lsm-engine",
  "lsm-jsonbench",
  "lsm-logbench",
+ "lsm-table",
  "serde",
  "serde_json",
  "tantivy",
+ "tokio",
 ]
 
 [[package]]

@@ -10,8 +10,8 @@ use tantivy::{DocSet, Searcher, SegmentReader, TERMINATED, Term};
 use crate::stage612::tantivy_json::{JsonIndex, distinct};
 use crate::{Result, query::Answer};
 
-pub(super) const HTTP_WINDOW: i64 = 894_221_995;
-pub(super) const BGL_WINDOW: i64 = 1_135_785_605;
+pub(crate) const HTTP_WINDOW: i64 = 894_221_995;
+pub(crate) const BGL_WINDOW: i64 = 1_135_785_605;
 type Metric = (usize, i128);
 
 #[derive(Clone, Copy)]

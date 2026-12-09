@@ -386,11 +386,40 @@ pub struct Leaf {
 }
 
 impl Leaf {
-    pub(crate) fn is_live(&self, ordinal: usize) -> bool {
+    /// Tests the immutable live mask and the table’s mutable deletion bitmap.
+    pub fn is_live(&self, ordinal: usize) -> bool {
         self.zero.is_live(ordinal)
             && !self
                 .bitmap
                 .is_deleted(self.zero.first_pos as usize + ordinal)
+    }
+
+    pub(super) fn live_row_count(&self) -> usize {
+        let first = self.zero.first_pos as usize;
+        let last = first + self.zero.row_count;
+        if first == last {
+            return 0;
+        }
+        // Match the leaf-relative live mask against the same physical bitmap
+        // words used by is_live. The leaf can start at an unaligned position.
+        let mut deleted = 0;
+        for offset in (0..self.zero.row_count).step_by(64) {
+            let position = first + offset;
+            let shift = position % 64;
+            let mut bits = self.bitmap.inner.word(position / 64) >> shift;
+            if shift != 0 && last - position > 64 - shift {
+                bits |= self.bitmap.inner.word(position / 64 + 1) << (64 - shift);
+            }
+            let valid_bits = (last - position).min(64);
+            let mask = u64::MAX >> (64 - valid_bits);
+            let live = if self.zero.all_live() {
+                u64::MAX
+            } else {
+                self.zero.live_bits[offset / 64]
+            };
+            deleted += (bits & mask & live).count_ones() as usize;
+        }
+        self.zero.live_rows - deleted
     }
 
     pub fn physical_page_size(&self) -> usize {

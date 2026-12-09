@@ -5,6 +5,7 @@ mod dataset;
 mod query;
 mod record;
 mod repair;
+pub mod schemaless_sql;
 
 pub use datafusion_provider::{
     AsterixFullScanExec, AsterixRangeFilterScanExec, AsterixSecondaryIndexExec,
@@ -14,3 +15,8 @@ pub use dataset::{Dataset, DatasetConfig, DatasetMetrics, MaintenanceStrategy, R
 pub use query::{Bounds, Navigation, QueryStats, ValidationMode};
 pub use record::Tweet;
 pub use repair::RepairStats;
+
+pub use schemaless_sql::{
+    JsonPathPushdownRule, SchemalessScanExec, SchemalessTableProvider, create_schemaless_session,
+    register_schemaless_udfs,
+};

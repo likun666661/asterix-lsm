@@ -1,0 +1,694 @@
+use std::fmt::{self, Formatter};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+
+use datafusion::arrow::array::{
+    ArrayRef, BinaryBuilder, BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
+    StringBuilder, new_null_array,
+};
+use datafusion::arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::execution::TaskContext;
+use datafusion::logical_expr::{Expr, Operator};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    SendableRecordBatchStream,
+};
+use futures::stream;
+use lsm_engine::schemaless::{
+    CellRef, FlatBytes, Leaf, PathStep, Table, TypedColumn, TypedPath, TypedProjection,
+    TypedValues, VariantTag,
+};
+use parking_lot::Mutex;
+
+use super::{JsonArrayBuilder, JsonExtractKind, JsonPath, SchemalessProjection, external};
+
+#[derive(Debug, Clone)]
+pub(super) enum PushedPredicate {
+    Int64Range {
+        path: Vec<PathStep>,
+        low: i64,
+        high: i64,
+    },
+    StrEq {
+        path: Vec<PathStep>,
+        value: String,
+    },
+    StrNonEmpty {
+        path: Vec<PathStep>,
+    },
+    StrContains {
+        path: Vec<PathStep>,
+        value: String,
+    },
+}
+
+impl PushedPredicate {
+    pub fn from_expr<'a>(
+        expr: &Expr,
+        lookup: impl Fn(&str) -> Option<&'a JsonPath>,
+    ) -> Option<Self> {
+        let virtual_path = |expr: &Expr| match expr {
+            Expr::Column(column) => lookup(&column.name),
+            _ => None,
+        };
+        let contains = |json: &JsonPath| {
+            Some(Self::StrContains {
+                path: json.path.clone(),
+                value: json.needle.clone()?,
+            })
+        };
+        match expr {
+            Expr::Column(_) => contains(virtual_path(expr)?),
+            Expr::IsTrue(expr) => contains(virtual_path(expr)?),
+            Expr::Between(expr) if !expr.negated => {
+                let json = virtual_path(&expr.expr)?;
+                (json.kind == JsonExtractKind::Int && !json.path.contains(&PathStep::Each))
+                    .then_some(())?;
+                Some(Self::Int64Range {
+                    path: json.path.clone(),
+                    low: integer(&expr.low)?,
+                    high: integer(&expr.high)?,
+                })
+            }
+            Expr::BinaryExpr(expr) => {
+                let (json, value, op) = if let Some(json) = virtual_path(&expr.left) {
+                    (json, expr.right.as_ref(), expr.op)
+                } else {
+                    (
+                        virtual_path(&expr.right)?,
+                        expr.left.as_ref(),
+                        expr.op.swap()?,
+                    )
+                };
+                let path = || json.path.clone();
+                if json.kind.scalar() && json.path.contains(&PathStep::Each) {
+                    return None;
+                }
+                match (json.kind, op, value) {
+                    (
+                        JsonExtractKind::Contains,
+                        Operator::Eq,
+                        Expr::Literal(ScalarValue::Boolean(Some(true)), _),
+                    ) => contains(json),
+                    (JsonExtractKind::Str, Operator::Eq, value) => Some(Self::StrEq {
+                        path: path(),
+                        value: string_literal(value)?.into(),
+                    }),
+                    (JsonExtractKind::Str, Operator::NotEq, value)
+                        if string_literal(value)?.is_empty() =>
+                    {
+                        Some(Self::StrNonEmpty { path: path() })
+                    }
+                    (JsonExtractKind::Int, op, value) => {
+                        let value = integer(value)?;
+                        let (low, high) = match op {
+                            Operator::Eq => (value, value),
+                            Operator::GtEq => (value, i64::MAX),
+                            Operator::LtEq => (i64::MIN, value),
+                            Operator::Gt => {
+                                value.checked_add(1).map_or((1, 0), |lo| (lo, i64::MAX))
+                            }
+                            Operator::Lt => {
+                                value.checked_sub(1).map_or((1, 0), |hi| (i64::MIN, hi))
+                            }
+                            _ => return None,
+                        };
+                        Some(Self::Int64Range {
+                            path: path(),
+                            low,
+                            high,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn may_match(&self, leaf: &Leaf) -> bool {
+        match self {
+            Self::Int64Range { path, low, high } => {
+                leaf.zero.may_contain_int(path, Some(*low), Some(*high))
+            }
+            Self::StrEq { path, value } | Self::StrContains { path, value } => {
+                leaf.zero.may_contain_str(path, value)
+            }
+            Self::StrNonEmpty { .. } => true,
+        }
+    }
+
+    fn select(&self, leaf: &Leaf, selected: Option<&[u16]>) -> lsm_engine::Result<Vec<u16>> {
+        match self {
+            Self::Int64Range { path, low, high } => {
+                leaf.filter_int64_selected(path, Some(*low), Some(*high), selected)
+            }
+            Self::StrEq { path, value } | Self::StrContains { path, value } => {
+                leaf.filter_str_eq_selected(path, value, selected)
+            }
+            Self::StrNonEmpty { path } => leaf.filter_str_nonempty_selected(path, selected),
+        }
+    }
+}
+
+fn integer(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(ScalarValue::Int64(value), _) => *value,
+        Expr::Literal(ScalarValue::Int32(value), _) => value.map(i64::from),
+        Expr::Literal(ScalarValue::Int16(value), _) => value.map(i64::from),
+        Expr::Literal(ScalarValue::Int8(value), _) => value.map(i64::from),
+        _ => None,
+    }
+}
+
+pub(super) fn string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Literal(
+            ScalarValue::Utf8(value) | ScalarValue::LargeUtf8(value) | ScalarValue::Utf8View(value),
+            _,
+        ) => value.as_deref(),
+        _ => None,
+    }
+}
+
+pub struct SchemalessScanExec {
+    source: Arc<ScanSource>,
+    properties: Arc<PlanProperties>,
+    runs: Mutex<Vec<ScanRun>>,
+}
+
+struct ScanRun {
+    context: Weak<TaskContext>,
+    started: Vec<bool>,
+    cursor: Arc<AtomicUsize>,
+}
+
+struct ScanSource {
+    table: Arc<Table>,
+    projection: Vec<SchemalessProjection>,
+    filters: Vec<PushedPredicate>,
+    schema: SchemaRef,
+    type_summary: bool,
+}
+
+impl SchemalessScanExec {
+    pub(super) fn new(
+        table: Arc<Table>,
+        projection: Vec<SchemalessProjection>,
+        mut filters: Vec<PushedPredicate>,
+        target_partitions: usize,
+        type_summary: bool,
+    ) -> Self {
+        let partitions = target_partitions.clamp(1, table.leaves().len().max(1));
+        let schema = Arc::new(Schema::new(
+            projection
+                .iter()
+                .map(SchemalessProjection::field)
+                .collect::<Vec<_>>(),
+        ));
+        // Evaluate fixed-width comparisons before touching text payloads.
+        filters.sort_by_key(|filter| !matches!(filter, PushedPredicate::Int64Range { .. }));
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(partitions),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Self {
+            source: Arc::new(ScanSource {
+                table,
+                projection,
+                filters,
+                schema,
+                type_summary,
+            }),
+            properties,
+            runs: Mutex::default(),
+        }
+    }
+
+    fn cursor(&self, context: &Arc<TaskContext>, partition: usize) -> Arc<AtomicUsize> {
+        let context = Arc::downgrade(context);
+        let mut runs = self.runs.lock();
+        runs.retain(|run| run.context.strong_count() != 0);
+        if let Some(run) = runs.iter_mut().find(|run| run.context.ptr_eq(&context)) {
+            // DataFusion starts each partition once per execution. If a caller
+            // collects the same physical plan again, start a fresh cursor.
+            if run.started[partition] {
+                run.started.fill(false);
+                run.cursor = Arc::default();
+            }
+            run.started[partition] = true;
+            return Arc::clone(&run.cursor);
+        }
+        let mut started = vec![false; self.properties.partitioning.partition_count()];
+        started[partition] = true;
+        let cursor = Arc::default();
+        runs.push(ScanRun {
+            context,
+            started,
+            cursor: Arc::clone(&cursor),
+        });
+        cursor
+    }
+}
+
+impl fmt::Debug for SchemalessScanExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.fmt_as(DisplayFormatType::Default, f)
+    }
+}
+
+impl DisplayAs for SchemalessScanExec {
+    fn fmt_as(&self, _format: DisplayFormatType, f: &mut Formatter<'_>) -> fmt::Result {
+        let paths: Vec<_> = self
+            .source
+            .projection
+            .iter()
+            .filter_map(|projection| match projection {
+                SchemalessProjection::VirtualJsonPath { json, .. } => {
+                    Some((json.kind.name(), &json.path))
+                }
+                _ => None,
+            })
+            .collect();
+        let materialize_doc = self
+            .source
+            .projection
+            .iter()
+            .any(|column| matches!(column, SchemalessProjection::RawDoc));
+        write!(
+            f,
+            "SchemalessScanExec: leaves={}, partitions={}, projected_paths={paths:?}, pushed_filters={:?}, materialize_doc={materialize_doc}, page_zero_type_summary={}",
+            self.source.table.leaves().len(),
+            self.properties.partitioning.partition_count(),
+            self.source.filters,
+            self.source.type_summary
+        )
+    }
+}
+
+impl ExecutionPlan for SchemalessScanExec {
+    fn name(&self) -> &str {
+        "SchemalessScanExec"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+    fn apply_expressions(
+        &self,
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !children.is_empty() {
+            return Err(DataFusionError::Internal(
+                "SchemalessScanExec is a leaf".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self {
+            source: Arc::clone(&self.source),
+            properties: Arc::clone(&self.properties),
+            runs: Mutex::default(),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        if partition >= self.properties.partitioning.partition_count() {
+            return Err(DataFusionError::Internal(format!(
+                "Invalid schemaless scan partition {partition}"
+            )));
+        }
+        let cursor = self.cursor(&context, partition);
+        let state = (Arc::clone(&self.source), cursor, context);
+        let batches = stream::try_unfold(state, |(source, cursor, context)| async move {
+            let worker = Arc::clone(&source);
+            let next = Arc::clone(&cursor);
+            let batch = tokio::task::spawn_blocking(move || {
+                while let Some(leaf) = worker
+                    .table
+                    .leaves()
+                    .get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    if let Some(batch) = worker.read(leaf)? {
+                        return Ok(Some(batch));
+                    }
+                }
+                Ok::<_, DataFusionError>(None)
+            })
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))??;
+            Ok(batch.map(|batch| (batch, (source, cursor, context))))
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.source.schema),
+            batches,
+        )))
+    }
+}
+
+impl ScanSource {
+    fn read(&self, leaf: &Leaf) -> Result<Option<RecordBatch>> {
+        if self.filters.iter().any(|filter| !filter.may_match(leaf)) {
+            return Ok(None);
+        }
+        if self.type_summary
+            && self.filters.is_empty()
+            && let [SchemalessProjection::VirtualJsonPath { json, .. }] = self.projection.as_slice()
+            && json.kind == JsonExtractKind::Type
+            && let Some(summary) = leaf.page_zero_type_summary(&json.path)
+        {
+            let present: usize = summary.counts.iter().map(|&(_, count)| count).sum();
+            let types = summary
+                .counts
+                .into_iter()
+                .flat_map(|(name, count)| std::iter::repeat_n(Some(name), count))
+                .chain(std::iter::repeat_n(None, summary.live_rows - present));
+            return self
+                .batch(
+                    vec![Arc::new(StringArray::from_iter(types))],
+                    summary.live_rows,
+                )
+                .map(Some);
+        }
+
+        let mut selected = None;
+        for filter in &self.filters {
+            let rows = filter.select(leaf, selected.as_deref()).map_err(external)?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            selected = Some(rows);
+        }
+        let rows = leaf.live_selection(selected.as_deref()).map_err(external)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        let paths: Vec<_> = self
+            .projection
+            .iter()
+            .filter_map(|column| match column {
+                SchemalessProjection::VirtualJsonPath { json, .. } => Some(json.path.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let mut typed = leaf
+            .typed_projection(leaf.column_ids_for_paths(&paths))
+            .map_err(external)?;
+        let mut columns = Vec::with_capacity(self.projection.len());
+        for column in &self.projection {
+            let array = match column {
+                SchemalessProjection::RawPk => {
+                    let keys = leaf.rows().map_err(external)?;
+                    let mut builder = BinaryBuilder::new();
+                    for &row in &rows {
+                        builder.append_value(&keys[usize::from(row)].key);
+                    }
+                    Arc::new(builder.finish()) as ArrayRef
+                }
+                SchemalessProjection::RawDoc => {
+                    let ordinals: Vec<_> = rows.iter().copied().map(usize::from).collect();
+                    let docs = leaf.assemble(&ordinals).map_err(external)?;
+                    let mut builder = StringBuilder::new();
+                    for doc in docs {
+                        let doc = doc.ok_or_else(|| {
+                            DataFusionError::Internal("Missing live schemaless document".into())
+                        })?;
+                        builder.append_value(doc.to_json().map_err(external)?);
+                    }
+                    Arc::new(builder.finish())
+                }
+                SchemalessProjection::VirtualJsonPath { json, .. } => {
+                    extract(&mut typed, json, &rows)?
+                }
+            };
+            columns.push(array);
+        }
+        self.batch(columns, rows.len()).map(Some)
+    }
+
+    fn batch(&self, arrays: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch> {
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(&self.schema),
+            arrays,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+}
+
+fn extract(typed: &mut TypedProjection<'_>, json: &JsonPath, rows: &[u16]) -> Result<ArrayRef> {
+    if json.kind.scalar() && json.path.contains(&PathStep::Each) {
+        return Ok(new_null_array(&json.kind.data_type(), rows.len()));
+    }
+    let variant =
+        |typed: &mut TypedProjection<'_>, tag| typed.variant(&json.path, tag).map_err(external);
+    let mut output = JsonArrayBuilder::new(json.kind, rows.len());
+    match (&mut output, json.kind) {
+        (JsonArrayBuilder::Str(builder), JsonExtractKind::Type) => {
+            let variants = VariantTag::ALL
+                .into_iter()
+                .map(|tag| Ok((tag.json_type(), variant(typed, tag)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let variants: Vec<_> = variants
+                .iter()
+                .filter(|(_, path)| !path.is_empty())
+                .collect();
+            let mut coords = Vec::new();
+            for &row in rows {
+                let mut name = None;
+                for (tag, path) in &variants {
+                    path.visit_row(row.into(), |at, _| {
+                        if name.is_none() || at < coords.as_slice() {
+                            coords.clear();
+                            coords.extend_from_slice(at);
+                            name = Some(*tag);
+                        }
+                    })
+                    .map_err(external)?;
+                }
+                builder.append_option(name);
+            }
+        }
+        (JsonArrayBuilder::Str(builder), JsonExtractKind::Str) => {
+            let path = variant(typed, VariantTag::Str)?;
+            if let Some(column) = path.column()
+                && let Some(start) = dense_start(column, rows)
+                && let TypedValues::FlatStrings(bytes) = column.values()
+            {
+                return Ok(Arc::new(flat_strings(column, bytes, start, rows.len())?));
+            }
+            for &row in rows {
+                let mut seen = false;
+                path.visit_row(row.into(), |_, cell| {
+                    if let CellRef::Str(value) = cell {
+                        builder.append_value(value);
+                        seen = true;
+                    }
+                })
+                .map_err(external)?;
+                if !seen {
+                    builder.append_null();
+                }
+            }
+        }
+        (JsonArrayBuilder::Int(values), _) => {
+            let path = variant(typed, VariantTag::Int64)?;
+            if let Some(column) = path.column()
+                && let Some(start) = dense_start(column, rows)
+                && let TypedValues::Int64(values) = column.values()
+            {
+                let buffer = share(column, values);
+                return Ok(Arc::new(Int64Array::new(
+                    ScalarBuffer::new(buffer, start, rows.len()),
+                    None,
+                )));
+            }
+            scalars(&path, rows, values, |cell| match cell {
+                CellRef::Int64(value) => Some(value),
+                _ => None,
+            })?;
+        }
+        (JsonArrayBuilder::Float(values), _) => {
+            let floats = variant(typed, VariantTag::Float64)?;
+            let ints = variant(typed, VariantTag::Int64)?;
+            if let Some(column) = floats.column()
+                && let Some(start) = dense_start(column, rows)
+                && let TypedValues::Float64(values) = column.values()
+            {
+                let buffer = share(column, values);
+                return Ok(Arc::new(Float64Array::new(
+                    ScalarBuffer::new(buffer, start, rows.len()),
+                    None,
+                )));
+            }
+            scalars(&floats, rows, values, |cell| match cell {
+                CellRef::Float64(value) => Some(value),
+                _ => None,
+            })?;
+            if !ints.is_empty() {
+                for (&row, value) in rows.iter().zip(values) {
+                    if value.is_none() {
+                        ints.visit_row(row.into(), |_, cell| {
+                            if let CellRef::Int64(int) = cell {
+                                *value = Some(int as f64);
+                            }
+                        })
+                        .map_err(external)?;
+                    }
+                }
+            }
+        }
+        (JsonArrayBuilder::Bool(values), JsonExtractKind::Bool) => {
+            let path = variant(typed, VariantTag::Bool)?;
+            if let Some(column) = path.column()
+                && let Some(start) = dense_start(column, rows)
+                && let TypedValues::Bool(bits) = column.values()
+            {
+                return Ok(Arc::new(BooleanArray::new(
+                    BooleanBuffer::new(share(column, bits), start, rows.len()),
+                    None,
+                )));
+            }
+            scalars(&path, rows, values, |cell| match cell {
+                CellRef::Bool(value) => Some(value),
+                _ => None,
+            })?;
+        }
+        (JsonArrayBuilder::Bool(values), JsonExtractKind::Contains) => {
+            let path = variant(typed, VariantTag::Str)?;
+            let needle = json.needle.as_deref().expect("contains requires a needle");
+            let dict = path.column().and_then(|column| match column.values() {
+                TypedValues::DictStrings(dict) => {
+                    Some((column, dict, dict.find(needle.as_bytes())))
+                }
+                _ => None,
+            });
+            for &row in rows {
+                let row = usize::from(row);
+                let mut found = false;
+                if let Some((column, dict, code)) = dict {
+                    found =
+                        code.is_some_and(|code| dict.codes()[column.range(row)].contains(&code));
+                } else {
+                    path.visit_row(row, |_, cell| {
+                        found |= matches!(cell, CellRef::Str(value) if value == needle);
+                    })
+                    .map_err(external)?;
+                }
+                values.push(Some(found));
+            }
+        }
+        (JsonArrayBuilder::List(builder), _) => {
+            let path = variant(typed, VariantTag::Str)?;
+            if let Some(column) = path.column()
+                && let Some(start) = contiguous_start(rows)
+                && !column.row_offsets().is_empty()
+                && let TypedValues::FlatStrings(bytes) = column.values()
+            {
+                let offsets = share(column, column.row_offsets());
+                let offsets = OffsetBuffer::new(ScalarBuffer::new(offsets, start, rows.len() + 1));
+                let values = flat_strings(column, bytes, 0, bytes.offsets().len() - 1)?;
+                return Ok(Arc::new(ListArray::try_new(
+                    Arc::new(Field::new_list_field(DataType::Utf8, true)),
+                    offsets,
+                    Arc::new(values),
+                    None,
+                )?));
+            }
+            for &row in rows {
+                path.visit_row(row.into(), |_, cell| {
+                    if let CellRef::Str(value) = cell {
+                        builder.values().append_value(value);
+                    }
+                })
+                .map_err(external)?;
+                builder.append(true);
+            }
+        }
+        _ => unreachable!("builder corresponds to extraction kind"),
+    }
+    Ok(output.finish())
+}
+
+fn scalars<T: Copy>(
+    path: &TypedPath<'_>,
+    rows: &[u16],
+    output: &mut Vec<Option<T>>,
+    value: impl Fn(CellRef<'_>) -> Option<T>,
+) -> Result<()> {
+    for &row in rows {
+        let mut item = None;
+        path.visit_row(row.into(), |_, cell| item = value(cell))
+            .map_err(external)?;
+        output.push(item);
+    }
+    Ok(())
+}
+
+fn contiguous_start(rows: &[u16]) -> Option<usize> {
+    let start = usize::from(*rows.first()?);
+    (usize::from(*rows.last()?) + 1 == start + rows.len()).then_some(start)
+}
+
+fn dense_start(column: &TypedColumn, rows: &[u16]) -> Option<usize> {
+    if column.row_offsets().is_empty() {
+        contiguous_start(rows)
+    } else {
+        None
+    }
+}
+
+fn flat_strings(
+    owner: &Arc<TypedColumn>,
+    bytes: &FlatBytes,
+    start: usize,
+    len: usize,
+) -> Result<StringArray> {
+    let offsets = share(owner, bytes.offsets());
+    // Page decoding bounds offsets to the page size, which is below i32::MAX.
+    let offsets = OffsetBuffer::new(ScalarBuffer::new(offsets, start, len + 1));
+    Ok(StringArray::try_new(
+        offsets,
+        share(owner, bytes.data()),
+        None,
+    )?)
+}
+
+fn share<T>(owner: &Arc<TypedColumn>, values: &[T]) -> Buffer {
+    if values.is_empty() {
+        return Buffer::from(Vec::<u8>::new());
+    }
+    // SAFETY: Callers only pass a slice of the immutable page held by owner.
+    // The Arrow buffer retains that allocation even after cache eviction.
+    unsafe {
+        Buffer::from_custom_allocation(
+            NonNull::from(&values[0]).cast(),
+            std::mem::size_of_val(values),
+            Arc::clone(owner) as _,
+        )
+    }
+}

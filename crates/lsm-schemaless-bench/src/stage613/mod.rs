@@ -13,7 +13,8 @@ use lsm_logbench::corpus::Dataset;
 use serde::Serialize;
 
 use self::corpus::Corpus;
-use self::query::{BGL_WINDOW, HTTP_WINDOW, Query};
+use self::query::Query;
+pub(super) use self::query::{BGL_WINDOW, HTTP_WINDOW};
 use crate::stage612::{
     check_doc, disk_bytes, percentiles, random_index, tantivy_json::JsonIndex, workers,
 };
@@ -417,4 +418,17 @@ fn measure_serving(
         );
     }
     Ok(())
+}
+
+pub(super) fn build_sql_input(
+    dataset: Dataset,
+    source: &Path,
+    run: &Path,
+    table: &Path,
+) -> Result<BTreeMap<&'static str, Answer>> {
+    let corpus = Corpus::load(dataset, source, run)?;
+    if !table.is_file() {
+        Engine::Amax.build(table, &corpus)?;
+    }
+    Ok(corpus.oracle.answers)
 }

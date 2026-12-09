@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version = "1.95"
 
 [dependencies]
+lsm-table = { path = "../lsm-table" }
+datafusion.workspace = true
+tokio.workspace = true
 csv = "1"
 lsm-engine = { path = "../lsm-engine" }
 lsm-jsonbench = { path = "../lsm-jsonbench" }

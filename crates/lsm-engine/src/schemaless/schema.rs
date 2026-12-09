@@ -66,7 +66,21 @@ pub enum VariantTag {
 }
 
 impl VariantTag {
-    pub(crate) const ALL: [Self; 8] = [
+    /// Type name used by JSONPath consumers. Exact decimal numbers share the
+    /// JSON floating-point type label, even when they cannot fit in an f64.
+    pub fn json_type(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Bool => "bool",
+            Self::Int64 => "int64",
+            Self::Float64 | Self::Number => "float64",
+            Self::Str => "str",
+            Self::Object => "object",
+            Self::Array => "array",
+        }
+    }
+
+    pub const ALL: [Self; 8] = [
         Self::Null,
         Self::Bool,
         Self::Int64,
@@ -84,7 +98,7 @@ impl VariantTag {
             .ok_or_else(|| corrupt("AMAX variant"))
     }
 
-    pub(crate) fn of(value: &JsonValue) -> Self {
+    pub fn of(value: &JsonValue) -> Self {
         match value {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(_) => Self::Bool,

@@ -284,8 +284,8 @@ impl Leaf {
 pub(crate) struct VariantColumns<'a> {
     pub column: Option<Arc<TypedColumn>>,
     pub legacy: Option<Arc<TypedColumn>>,
-    path: &'a [PathStep],
-    kind: VariantTag,
+    pub(super) path: &'a [PathStep],
+    pub(super) kind: VariantTag,
 }
 
 impl VariantColumns<'_> {

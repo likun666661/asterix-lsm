@@ -456,3 +456,11 @@ pub(super) fn workers<T: Send>(
 fn open_base(path: &Path, cache: Arc<lsm_engine::BlockCache>) -> Result<Arc<Table>> {
     Ok(Arc::new(Table::open(path, Some(cache))?))
 }
+
+pub(super) fn build_sql_input(source: &Path, table: &Path) -> Result<[Answer; 7]> {
+    let corpus = Corpus::load(source)?;
+    if !table.is_file() {
+        amax::build(table, &corpus.live, 8, 15_000)?;
+    }
+    Ok(corpus.answers)
+}

@@ -341,6 +341,33 @@ impl Leaf {
         Ok(matches_rows)
     }
 
+    /// Filter selected live rows to those with a nonempty string at the path.
+    pub fn filter_str_nonempty_selected(
+        &self,
+        path: &[PathStep],
+        selected: Option<&[u16]>,
+    ) -> Result<Vec<u16>> {
+        let selected = self.checked_selection(selected)?;
+        if selected.as_deref().is_some_and(<[u16]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let columns = self.variant_columns(path, VariantTag::Str)?;
+        let mut output = Vec::new();
+        for row in self
+            .live_ordinals(selected.as_deref())
+            .filter(|&row| self.is_live(row))
+        {
+            let mut found = false;
+            columns.visit_row(row, |_, cell| {
+                found |= matches!(cell, CellRef::Str(text) if !text.is_empty());
+            })?;
+            if found {
+                output.push(row as u16);
+            }
+        }
+        Ok(output)
+    }
+
     /// Count selected live rows containing at least one nonempty string.
     /// Empty selections perform no reads. Repeated ordinals select a row once.
     pub fn count_nonempty_str_selected(
@@ -611,7 +638,10 @@ impl Leaf {
                     == self.zero.live_rows)
     }
 
-    fn checked_selection<'a>(&self, selected: Option<&'a [u16]>) -> Result<Option<Cow<'a, [u16]>>> {
+    pub(super) fn checked_selection<'a>(
+        &self,
+        selected: Option<&'a [u16]>,
+    ) -> Result<Option<Cow<'a, [u16]>>> {
         let Some(selected) = selected else {
             return Ok(None);
         };

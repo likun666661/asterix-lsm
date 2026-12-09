@@ -7,16 +7,25 @@ use super::{Cell, Column, JsonValue, VariantTag};
 use crate::{Error, Result, error::corrupt};
 
 #[derive(Debug)]
-pub(crate) struct TypedColumn {
-    pub offsets: Vec<u32>,
+pub struct TypedColumn {
+    pub(crate) offsets: Vec<u32>,
     coordinates: Vec<u32>,
     depth: usize,
     rows: usize,
-    pub values: TypedValues,
+    pub(crate) values: TypedValues,
 }
 
 impl TypedColumn {
-    pub fn empty(rows: usize, depth: u8, kind: Option<VariantTag>) -> Self {
+    /// Decoded row boundaries. An empty slice denotes one value per row.
+    pub fn row_offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+
+    pub fn values(&self) -> &TypedValues {
+        &self.values
+    }
+
+    pub(crate) fn empty(rows: usize, depth: u8, kind: Option<VariantTag>) -> Self {
         Self {
             offsets: vec![0; rows + 1],
             coordinates: Vec::new(),
@@ -148,7 +157,7 @@ impl Layout {
 }
 
 #[derive(Debug)]
-pub(crate) enum TypedValues {
+pub enum TypedValues {
     LevelsOnly(VariantTag),
     Bool(Vec<u8>),
     Int64(Vec<i64>),
@@ -200,13 +209,21 @@ fn allocated<T>(values: &Vec<T>) -> usize {
 }
 
 #[derive(Debug)]
-pub(crate) struct FlatBytes {
+pub struct FlatBytes {
     data: Vec<u8>,
     offsets: Vec<u32>,
 }
 
 impl FlatBytes {
-    pub fn new(count: usize, bytes: usize) -> Self {
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+
+    pub(crate) fn new(count: usize, bytes: usize) -> Self {
         let mut offsets = Vec::with_capacity(count + 1);
         offsets.push(0);
         Self {
@@ -215,7 +232,7 @@ impl FlatBytes {
         }
     }
 
-    pub fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         // Both page formats limit the input stream to at most 256 MiB.
         self.offsets.push(self.data.len() as u32);
@@ -239,15 +256,23 @@ impl FlatBytes {
 }
 
 #[derive(Debug)]
-pub(crate) struct DictBytes {
+pub struct DictBytes {
     // Same contiguous data/offsets layout as a flat page, indexed by code.
     bytes: FlatBytes,
-    pub codes: Vec<u32>,
+    pub(crate) codes: Vec<u32>,
     lookup: Vec<u16>,
 }
 
 impl DictBytes {
-    pub fn new(bytes: FlatBytes, mut codes: Vec<u32>) -> Self {
+    pub fn dictionary(&self) -> &FlatBytes {
+        &self.bytes
+    }
+
+    pub fn codes(&self) -> &[u32] {
+        &self.codes
+    }
+
+    pub(crate) fn new(bytes: FlatBytes, mut codes: Vec<u32>) -> Self {
         let len = bytes.offsets.len() - 1;
         let mut dict = Self {
             bytes,
@@ -288,6 +313,10 @@ impl DictBytes {
         self.bytes.offsets.len() - 1
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn nonempty(&self, code: u32) -> bool {
         self.bytes.nonempty(code as usize)
     }
@@ -298,7 +327,7 @@ impl DictBytes {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum CellRef<'a> {
+pub enum CellRef<'a> {
     Null,
     Bool(bool),
     Int64(i64),

@@ -15,6 +15,7 @@ pub(crate) mod key_seq;
 mod merge;
 mod overflow;
 mod parallel;
+mod projection;
 mod reconcile;
 mod schema;
 pub(crate) mod shared;
@@ -23,7 +24,8 @@ mod snapshot;
 mod typed;
 mod wire;
 
-pub(crate) use typed::TypedColumn;
+pub use projection::{PageZeroTypeSummary, TypedPath, TypedProjection};
+pub use typed::{CellRef, DictBytes, FlatBytes, TypedColumn, TypedValues};
 
 pub use assemble::{Projection, ScalarProjection};
 pub use codec::{Encoding, LevelEncoding};
