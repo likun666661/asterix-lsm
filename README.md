@@ -335,12 +335,20 @@ Extending the multi-core schemaless showdown to **8.40 million real-world docume
 ![Stage 6.13 (Part 1): 7.46M Multi-Corpus Footprint, 8T Ingest & 8T Intra-Query Showdown](docs/figures/fig44_stage6_13_multicorpus_footprint_and_intra.png)
 ![Stage 6.13 (Part 2): 8-Client Concurrent Serving QPS Across 7.46M Docs](docs/figures/fig45_stage6_13_multicorpus_concurrent_qps.png)
 
+#### Stage 6.14 — Schemaless `ASTRSC05` × Apache DataFusion 56.0 SQL Engine (`JsonPathPushdownRule` + Zero-Copy Arrow Bridge)
+Wiring `ASTRSC05` into **Apache DataFusion 56.0** inside `crates/lsm-table/src/schemaless_sql.rs` (keeping **`crates/lsm-engine` 100% Arrow/DataFusion-free** with zero new dependencies!) via a logical `(_pk, _doc)` `SchemalessTableProvider`, 7 full-fallback JSONPath UDFs (`json_get_str/i64/f64/bool`, `json_contains_str`, `json_get_str_list` + `UNNEST`, `json_type`), a custom DataFusion `OptimizerRule` (**`JsonPathPushdownRule`** setting `materialize_doc = false` + pushing PageZero Zone Maps, `SelectionVector` filters, and `page_zero_type_summary`), and multi-core work-stealing `SchemalessScanExec` across all **8,400,396 live docs** (`16/16` SQL queries exact-matched both independent oracles and raw-doc fallback!):
+- **Pushdown Ablation (`8T` Warm Bluesky 1M)**: `JsonPathPushdownRule` accelerates pure SQL **`106× to 396×`** over naive `_doc` JSON parsing (`SQ1`: `698.2 -> 6.59 ms`, `SQ3`: `686.2 -> 1.73 ms` = **`396.4×`**, `SQ6`: `627.0 -> 3.08 ms`, `SQ7`: `807.1 -> 3.59 ms` with **`0` preads & `0 B` even cold!**).
+- **`COUNT(DISTINCT)` 8-Core Redemption**: Feeding our zero-copy Arrow buffers into DataFusion's 8-partition hash aggregator speeds up **`BQ2` (4.75M `DISTINCT node`) `4.96×` over our native Rust (`73.39 -> 14.81 ms`), BEATING static `DuckDB 2.0.1 Struct` (`17.30 ms`) by `1.17×` in pure schemaless SQL!** Also speeds up `SQ2` (`11.34 -> 7.21 ms`), `HQ2` (`12.50 -> 7.59 ms`), and `HQ1` (`7.45 -> 4.37 ms`) over native Rust.
+- **Pure Schemaless SQL vs. DuckDB 2.0.1 (`8T` Warm)**: Beats **`DuckDB-JSON` on all `15/15` baseline queries by `6.5×–266×`** and beats **static pre-shredded `DuckDB-Struct` on `SQ3` (`1.85×`), `SQ4` (`1.90×`), `SQ6` (`2.17×`), `SQ7` (`10.0×`), and `BQ2` (`1.17×`)**, plus executes full relational `SQ8` (`WHERE + GROUP BY + ORDER BY LIMIT 10`) in **`1.74 ms` warm**!
+
+![Stage 6.14: Schemaless ASTRSC05 x Apache DataFusion 56.0 SQL Engine](docs/figures/fig46_stage6_14_datafusion_schemaless_sql.png)
+
 ---
 
 ## Quick Start
 
 ```bash
-# Run full workspace tests (98 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.13 Schemaless AMAX ASTRSC01-05)
+# Run full workspace tests (102 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.14 Schemaless AMAX ASTRSC01-05 + DataFusion SQL)
 cargo test --workspace
 
 # Strict lint check
@@ -401,9 +409,10 @@ target/release/lsm-schemaless-bench stage612 bench-data/jsonbench-run bench-data
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_12_e2e.py --source bench-data/jsonbench-run --work bench-data/stage6-work
 target/release/lsm-schemaless-bench stage613 bench-data/logbench bench-data/stage6-work
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_13_e2e.py
+target/release/lsm-schemaless-bench stage614 bench-data/jsonbench-run bench-data/stage6-work
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work bench-data/stage6-duck --rust-work bench-data/stage6-work --phase export
 
-# Regenerate all 45 publication figures (300 DPI)
+# Regenerate all 46 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -423,6 +432,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_10_megapage_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_11_pki_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_12_e2e_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_13_multicorpus_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_14_datafusion_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -441,7 +451,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 4 (Hybrid FST + Inline/FOR-Delta/Roaring Inverted Index)**: [SPEC-STAGE4-INVERTED.md](SPEC-STAGE4-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage4-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN ANALYZE](docs/stage4-inverted-raw-report.md)
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
 - **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
-- **Stage 6–6.13 (Complete Alkowaileet & Carey PVLDB 2022 Schemaless AMAX `ASTRSC01–05`, 64-Bucket `SharedData`, All 6 Paper Optimizations & 8.40M-Doc 3-Corpus Multi-Core E2E Showdown vs DuckDB 2.0.1 & Tantivy 0.27.0)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.12 Bluesky E2E Raw](docs/stage6.12-multicore-e2e-raw-report.md) · [Stage 6.13 7.46M Multi-Corpus Raw](docs/stage6.13-multicorpus-raw-report.md)
+- **Stage 6–6.14 (Complete Schemaless AMAX `ASTRSC01–05`, All 6 PVLDB 2022 Optimizations, 8.40M-Doc Multi-Core E2E Showdown & Apache DataFusion 56.0 SQL Engine)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md](SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.14 DataFusion SQL Raw & EXPLAIN](docs/stage6.14-datafusion-sql-raw-report.md)
 
 ## Roadmap
 
@@ -453,5 +463,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 4**: **Hybrid 3-Tier Inverted Index** — `DirectFst`/`BlockFst` + 2-bit tagged 62-bit inline (`df<=2`) + 128-doc FOR-Delta bitpacking + Roaring Bitmap `.inv` sidecars with live `MutableBitmap` filtering and DataFusion SQL pushdown
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
 - [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
-- [x] **Stage 6–6.13**: **Full Schemaless Columnar AMAX Suite (`ASTRSC01–05`, all 6 Alkowaileet & Carey PVLDB 2022 optimizations + ClickHouse-Style `SharedData` + 8.40M-Doc 3-Corpus Multi-Core E2E Showdown)** — Pareto #1 footprints (`176.95 MB` Bluesky, `46.69 MB` `http_logs` 2.71M, **`49.62 MB` `BGL` 4.75M = `10.5 B/doc`, `4.8×–11.0×` smaller!**) & 8T ingest (`682k` / `2.38M` / `2.00M docs/s`), `4.1×–5.6×` 8T intra-query scaling (#1 overall on `SQ3`, `HQ3`, `HQ4`, `BQ3`), **`56.55M` verified 8-client serving requests** (#1 overall on `SQ3`/`SQ7`/`HQ3`/`HQ4`/`BQ3`, `9.68×` faster `HTTP-PointLookup` & `2.09×` `BGL-PointLookup` than DuckDB-Struct!), and `44.9k mutations/s` durable mixed HTAP (`16.6×` Tantivy, `0 B` cache leaked)!
-- [ ] **Stage 7**: Background L0->L1 compaction for live schemaless `ComponentStack`, per-leaf `PageZero` embedded Blocked Bloom Filters, and cloud-native S3 + NVMe selective local caching for `ASTRSC05` megapages (Al Hubail et al., PVLDB 2026)
+- [x] **Stage 6–6.14**: **Full Schemaless Columnar AMAX (`ASTRSC01–05`) + Apache DataFusion 56.0 SQL Engine** — Pareto #1 footprints (`176.95 MB` Bluesky, `46.69 MB` `http_logs` 2.71M, **`49.62 MB` `BGL` 4.75M = `10.5 B/doc`**) & 8T ingest (`682k` / `2.38M` / `2.00M docs/s`), `56.55M` verified 8-client serving requests, `44.9k mutations/s` mixed HTAP, AND **`JsonPathPushdownRule` DataFusion SQL (`106×–396×` faster than `_doc` fallback, `0` preads on cold `SQ7`, beating `DuckDB-JSON` `6.5×–266×` on 15/15 queries and static `DuckDB-Struct` on `SQ3/SQ4/SQ6/SQ7/BQ2` including 4.75M `BQ2` `14.81 vs 17.30 ms`!)**
+- [ ] **Stage 7**: Cloud-native S3 disaggregated storage + 4-Tier NVMe selective column caching (Al Hubail et al., PVLDB 2026), background L0->L1 schemaless compaction, and per-leaf `PageZero` embedded Blocked Bloom Filters

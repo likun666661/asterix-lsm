@@ -474,14 +474,54 @@ Stage 6 完整落地了 Apache AsterixDB / Couchbase Capella Columnar 的核心�
 
 ---
 
-## 15. 复现命令
+## 15. Stage 6.14 实证：`ASTRSC05` × Apache DataFusion 56.0 无模式 SQL 引擎深度融合（Fig. 46）
+
+> **设计规格与原始数据**：[SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md](../SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md) · [Stage 6.14 Raw Report & EXPLAIN Plans](stage6.14-datafusion-sql-raw-report.md) · [Pushdown Ablation CSV](stage6.14-sql-pushdown-ablation.csv) · [Multi-Core SQL Showdown CSV](stage6.14-sql-multicore-showdown.csv)
+
+在保持 **`crates/lsm-engine` 100% 零 Arrow / 零 DataFusion 依赖**与 **`ASTRSC01–05` 零磁盘格式变更**的前提下，我们在 **`crates/lsm-table/src/schemaless_sql.rs`** 中把无模式列存 `ASTRSC05` 完整接入了 **Apache DataFusion 56.0**：
+- **表级动态契约 + 7 个标准 JSONPath UDF**：`SchemalessTableProvider` 向 SQL 暴露固定逻辑壳 `(_pk: Binary, _doc: Utf8)`，并注册 `json_get_str / i64 / f64 / bool`、`json_contains_str`、`json_get_str_list`（配合标准 `UNNEST`）、`json_type`（全部附带完整 `_doc` 解析兜底实现，保证下推关掉也能 100% 等价运行）；
+- **核心改写器 `JsonPathPushdownRule`（自定义 `OptimizerRule`）**：自动遍历 SQL AST，将 `json_get_* / json_contains_str / json_get_str_list / json_type` 改写成裁剪后的虚拟物理列（**`materialize_doc = false`**），把范围/等值/非空/数组包含谓词全部下推到 Leaf（PageZero Zone Map 裁剪 + 延迟物化 `SelectionVector`），并对纯 `json_type` 聚合开启 `page_zero_type_summary = true`（`SQ7` 冷读 **`0` 次 `pread`、`0 B` 列读**！）；
+- **多核工作窃取 `SchemalessScanExec` + 零拷贝 Arrow 桥接**：跨 `target_partitions` 共享 `AtomicUsize` Leaf 游标，密集扁平列与 Arrow 共享底层 buffer，全 3 库（`8,400,396` 篇活文档）16 道真实 SQL 查询（含新增 `SQ8` Top-10 活跃发帖用户）在 `1 / 2 / 4 / 8` 线程下 **100% 精确对拍真值与 Fallback 兜底**！
+
+![Stage 6.14: Schemaless ASTRSC05 x Apache DataFusion 56.0 SQL Engine](figures/fig46_stage6_14_datafusion_schemaless_sql.png)
+
+### 15.1 Exp A：`JsonPathPushdownRule` 消融（8 线程热读，Bluesky 1M）
+
+| 查询 | 关下推 Fallback（`_doc` 逐行解析） | **开 `JsonPathPushdownRule`（`materialize_doc=false`）** | 加速倍数 |
+| :--- | ---: | ---: | ---: |
+| **`SQ1`** `GROUP BY collection` | `698.18 ms` | **`6.59 ms`** | **`106.0×`！** |
+| **`SQ3`** `time_us + text <> ''` | `686.19 ms` | **`1.73 ms`** | **`396.4×`！** |
+| **`SQ6`** `UNNEST(facets[][])` | `626.97 ms` | **`3.08 ms`** | **`203.9×`！** |
+| **`SQ7`** `Union json_type` | `807.08 ms` | **`3.59 ms`**（冷读 **`0` preads / `0 B`！**） | **`225.0×`！** |
+
+### 15.2 Exp B：全 3 库（840 万文档）`8T` 纯 SQL 对决 & `COUNT(DISTINCT)` 8 核逆袭！
+
+| 查询（8 线程热读中位数 `ms`） | **`ASTRSC05 + DataFusion 56 SQL`** | Native Rust `ASTRSC05-15K` | `DuckDB 2.0.1 Struct` | `DuckDB 2.0.1 JSON` | 核心点评 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`SQ2`** 1M `COUNT(DISTINCT did)` | **`7.21 ms`** | `11.34` | `2.57` | `60.92` | **比 Native Rust 快 `1.57×`，胜 Duck-JSON `8.45×`！** |
+| **`SQ3`** 1M `time_us + text <> ''` | **`1.05 ms`** | `0.26` | `1.95` | `68.38` | **纯无模式 SQL 胜静态 DuckDB-Struct `1.85×` / Duck-JSON `65×`！** |
+| **`SQ4`** 1M `langs[]='en'` | **`0.96 ms`** | `0.42` | `1.82` | `55.53` | **纯 SQL 胜静态 DuckDB-Struct `1.90×` / Duck-JSON `58×`！** |
+| **`SQ6`** 1M `UNNEST(facets[][])` | **`2.40 ms`** | `0.27` | `5.20` | `58.31` | **纯 SQL 胜静态 DuckDB-Struct `2.17×` / Duck-JSON `24×`！** |
+| **`SQ7`** 1M `Union subject` | **`2.71 ms`** | `0.10` | `27.11` | `101.95` | **纯 SQL 胜静态 DuckDB-Struct `10.0×` / Duck-JSON `38×`！** |
+| **`SQ8`** 1M `WHERE + GROUP + Top-10` | **`1.74 ms`**（冷 `6.03 ms`） | — | — | — | **完整关系 SQL（过滤+聚合+排序+TopK）亚 2 ms！** |
+| **`HQ1`** 2.71M `GROUP status + SUM(size)` | **`4.37 ms`** | `7.45` | `1.88` | `96.03` | **比 Native Rust 快 `1.71×`！胜 Duck-JSON `22.0×`！** |
+| **`HQ2`** 2.71M `COUNT(DISTINCT ip)` | **`7.59 ms`** (`4.23×`) | `12.50` | `1.82` | `49.50` | **比 Native Rust 快 `1.65×`，胜 Duck-JSON `6.53×`！** |
+| **`HQ3`** 2.71M `last-1h SUM(size)` | **`0.28 ms` (2T) / `0.33` (8T)** | `0.12` | `0.31` | `53.90` | 冷读仅 `6` 次 `pread` (`96 KB`)，与 Duck-Struct 持平、胜 Duck-JSON `163×`！ |
+| **`BQ2`** 4.75M `COUNT(DISTINCT node)` | **`14.81 ms` — 逆袭反杀！** | `73.39` | `17.30` | `101.27` | **比 Native Rust 暴涨 `4.96×`，并直接反杀静态 DuckDB-Struct `1.17×`！** |
+| **`BQ3`** 4.75M `last-7d GROUP level` | **`0.42 ms` (1T) / `0.54` (8T)** | `0.09` | `0.37` | `96.51` | 冷读仅 `2` 次 `pread` (`4.68 KB`)，胜 Duck-JSON `179×`！ |
+
+- **诚实观测（Arrow 字符串表示消融）**：在 3 库各 240k 行实测中，因为 JSONPath UDF 声明返回 `Utf8`，强行让扫描输出 `Dictionary(UInt32, Utf8)` 或 `Utf8View` 再在输入端强转 `Utf8` 反而引入拷贝开销，直接输出零拷贝共享 buffer 的 `Utf8` 在 6/6 保类型对比中全部最快；但代价是 `SQ1`（`4.95 vs 0.37 ms`）与 `BQ1`（`15.54 vs 1.44 ms`）等超低基数 `GROUP BY` 需将字典页展开为 `Utf8`，不如 Native Rust 直接在 `dict_id` 上计数——这精准指明了下一步把 UDF 返回类型升级为原生 `Dictionary(UInt32, Utf8)` 的演进方向！
+
+---
+
+## 16. 复现命令
 
 ```bash
-# 1. 运行全部 98 个测试与严格 Clippy 检查
+# 1. 运行全部 102 个测试与严格 Clippy 检查
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. 复现 Bluesky 1M + http_logs 2.71M + BGL 4.75M 全套 Stage 6–6.13 压测与多核 E2E 大决战
+# 2. 复现 Bluesky 1M + http_logs 2.71M + BGL 4.75M 全套 Stage 6–6.14 压测、多核 E2E 与 DataFusion SQL 实测
 cargo build --release -p lsm-schemaless-bench
 source_data=bench-data/jsonbench-run
 log_data=bench-data/logbench
@@ -504,9 +544,10 @@ target/release/lsm-schemaless-bench stage612 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_12_e2e.py --source "$source_data" --work "$rust_work"
 target/release/lsm-schemaless-bench stage613 "$log_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_13_e2e.py
+target/release/lsm-schemaless-bench stage614 "$source_data" "$rust_work"
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work "$duck_work" --rust-work "$rust_work" --phase export
 
-# 3. 重新生成 Stage 6–6.13 十四张 300 DPI 高清论文配图 (fig32-fig45)
+# 3. 重新生成 Stage 6–6.14 十五张 300 DPI 高清论文配图 (fig32-fig46)
 uv run --with matplotlib --with numpy scripts/plot_stage6_schemaless_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_5_shared_data_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_6_typed_vectors_figures.py
@@ -517,4 +558,5 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_10_megapage_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_11_pki_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_12_e2e_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_13_multicorpus_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage6_14_datafusion_figures.py
 ```
