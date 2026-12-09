@@ -1,24 +1,30 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, Result};
 use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::functions_aggregate::count::Count;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{Expr, LogicalPlan, Projection, TableScan, TableScanBuilder};
+use datafusion::logical_expr::{
+    Aggregate, Cast, Expr, LogicalPlan, Projection, TableScan, TableScanBuilder,
+};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
 use super::scan::string_literal;
 use super::{
-    DOC, JsonExtractKind, JsonPath, JsonUdf, SchemalessProjection, SchemalessTableProvider,
-    parse_path,
+    DOC, JsonExtractKind, JsonPath, JsonUdf, LiveSchemalessTableProvider, ScanInput,
+    SchemalessProjection, SchemalessTableProvider, parse_path,
 };
 
 /// Substitute constant JSONPath calls on schemaless documents with ordinary
 /// columns. Standard DataFusion rules handle relational predicate movement.
 #[derive(Debug)]
 pub struct JsonPathPushdownRule;
+
+#[derive(Debug)]
+pub(super) struct Utf8JsonPathPushdownRule;
 
 impl OptimizerRule for JsonPathPushdownRule {
     fn name(&self) -> &str {
@@ -30,55 +36,86 @@ impl OptimizerRule for JsonPathPushdownRule {
         plan: LogicalPlan,
         _: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let mut requests = Vec::new();
-        let mut names = HashSet::new();
-        plan.apply(|node| {
-            names.extend(
-                node.schema()
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().clone()),
-            );
-            node.apply_expressions(|expr| {
-                expr.apply(|expr| {
-                    if let Some((_, json)) = extraction(expr)
-                        && !requests.contains(&json)
-                    {
-                        requests.push(json);
-                    }
-                    Ok(TreeNodeRecursion::Continue)
-                })
-            })?;
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        if requests.is_empty() {
-            return Ok(Transformed::no(plan));
-        }
+        rewrite_paths(plan, true)
+    }
+}
 
-        let mut suffix = 0;
-        let columns = requests
-            .into_iter()
-            .map(|json| {
-                let name = loop {
-                    let name = format!("__lsm_json_path_{suffix}");
-                    suffix += 1;
-                    if names.insert(name.clone()) {
-                        break name;
-                    }
-                };
-                (json, name)
-            })
-            .collect();
-        let mut rewrite = Rewrite {
-            columns,
-            replaced: false,
-        };
-        let result = rewrite.node(plan.clone())?;
-        if rewrite.replaced {
-            Ok(Transformed::yes(restore_schema(result, plan.schema())?))
-        } else {
-            Ok(Transformed::no(plan))
+impl OptimizerRule for Utf8JsonPathPushdownRule {
+    fn name(&self) -> &str {
+        "json_path_pushdown"
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        _: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        rewrite_paths(plan, false)
+    }
+}
+
+fn rewrite_paths(plan: LogicalPlan, dictionary: bool) -> Result<Transformed<LogicalPlan>> {
+    let mut requests = Vec::new();
+    let mut names = HashSet::new();
+    let mut grouped = HashSet::new();
+    plan.apply(|node| {
+        if dictionary && let LogicalPlan::Aggregate(agg) = node {
+            for expr in &agg.group_expr {
+                if let Some((_, json)) = extraction(&expr.clone().unalias_nested().data)
+                    && json.kind == JsonExtractKind::Str
+                    && !json.path.contains(&lsm_engine::schemaless::PathStep::Each)
+                {
+                    grouped.insert(json);
+                }
+            }
         }
+        names.extend(
+            node.schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone()),
+        );
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                if let Some((_, json)) = extraction(expr)
+                    && !requests.contains(&json)
+                {
+                    requests.push(json);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if requests.is_empty() {
+        return Ok(Transformed::no(plan));
+    }
+
+    let mut suffix = 0;
+    let mut name = || loop {
+        let name = format!("__lsm_json_path_{suffix}");
+        suffix += 1;
+        if names.insert(name.clone()) {
+            break name;
+        }
+    };
+    let columns = requests
+        .into_iter()
+        .map(|json| PathColumn {
+            utf8: name(),
+            dictionary: grouped.contains(&json).then(&mut name),
+            json,
+        })
+        .collect();
+    let mut rewrite = Rewrite {
+        columns,
+        replaced: false,
+    };
+    let result = rewrite.node(plan.clone())?;
+    if rewrite.replaced {
+        Ok(Transformed::yes(restore_schema(result, plan.schema())?))
+    } else {
+        Ok(Transformed::no(plan))
     }
 }
 
@@ -109,8 +146,14 @@ fn extraction(expr: &Expr) -> Option<(&Column, JsonPath)> {
     ))
 }
 
+struct PathColumn {
+    json: JsonPath,
+    utf8: String,
+    dictionary: Option<String>,
+}
+
 struct Rewrite {
-    columns: Vec<(JsonPath, String)>,
+    columns: Vec<PathColumn>,
     replaced: bool,
 }
 
@@ -123,21 +166,34 @@ impl Rewrite {
                 && scan.filters.is_empty()
             {
                 let mut projection = provider.projection.clone();
-                projection.extend(self.columns.iter().map(|(json, name)| {
-                    SchemalessProjection::VirtualJsonPath {
-                        name: name.clone(),
-                        json: json.clone(),
+                for column in &self.columns {
+                    projection.push(SchemalessProjection::VirtualJsonPath {
+                        name: column.utf8.clone(),
+                        json: column.json.clone(),
+                        dictionary: false,
+                    });
+                    if let Some(name) = &column.dictionary
+                        && let ScanInput::Settled(table) = &provider.input
+                        && !table.leaves().is_empty()
+                        && table
+                            .leaves()
+                            .iter()
+                            .all(|leaf| leaf.zero.has_string_dictionary(&column.json.path))
+                    {
+                        projection.push(SchemalessProjection::VirtualJsonPath {
+                            name: name.clone(),
+                            json: column.json.clone(),
+                            dictionary: true,
+                        });
                     }
-                }));
+                }
                 let indices = scan
                     .projection
                     .as_ref()
                     .map(|indices| indices.iter().copied().chain(2..projection.len()).collect());
-                let source =
-                    provider_as_source(Arc::new(SchemalessTableProvider::with_projection(
-                        Arc::clone(&provider.table),
-                        projection,
-                    )));
+                let source = provider_as_source(Arc::new(
+                    SchemalessTableProvider::with_projection(provider.input.clone(), projection),
+                ));
                 return Ok(LogicalPlan::TableScan(
                     TableScanBuilder::new(scan.table_name.clone(), source)
                         .with_fetch(scan.fetch)
@@ -205,8 +261,8 @@ impl Rewrite {
                 let name = preserver.save(&expr);
                 let rewrite = expr.transform_up(|expr| {
                     if let Some((doc, json)) = extraction(&expr)
-                        && let Some((_, name)) = self.columns.iter().find(|(key, _)| key == &json)
-                        && let Some(column) = virtual_column(&input_schemas, doc, name)
+                        && let Some(path) = self.columns.iter().find(|path| path.json == json)
+                        && let Some(column) = virtual_column(&input_schemas, doc, &path.utf8)
                     {
                         self.replaced = true;
                         return Ok(Transformed::yes(Expr::Column(column)));
@@ -228,19 +284,111 @@ impl Rewrite {
                 if let Expr::Column(doc) = expr
                     && doc.name == DOC
                 {
-                    hidden.extend(self.columns.iter().filter_map(|(_, name)| {
-                        virtual_column(&input_schemas, doc, name).map(Expr::Column)
-                    }));
+                    hidden.extend(
+                        self.columns
+                            .iter()
+                            .flat_map(|path| {
+                                std::iter::once(&path.utf8).chain(path.dictionary.iter())
+                            })
+                            .filter_map(|name| {
+                                virtual_column(&input_schemas, doc, name).map(Expr::Column)
+                            }),
+                    );
                 }
             }
             projection.expr.extend(hidden);
         }
         let node = node.recompute_schema()?;
-        Ok(if summary {
-            enable_type_summary(node)
+        if summary {
+            Ok(enable_type_summary(node))
+        } else if let LogicalPlan::Aggregate(aggregate) = node {
+            self.dictionary_aggregate(aggregate)
         } else {
-            node
-        })
+            Ok(node)
+        }
+    }
+
+    fn dictionary_aggregate(&self, aggregate: Aggregate) -> Result<LogicalPlan> {
+        let mut groups = aggregate.group_expr.clone();
+        let mut converted = HashSet::new();
+        for (index, group) in groups.iter_mut().enumerate() {
+            let Expr::Column(column) = group.clone().unalias_nested().data else {
+                continue;
+            };
+            let Some(name) = self
+                .columns
+                .iter()
+                .find(|path| path.utf8 == column.name)
+                .and_then(|path| path.dictionary.as_ref())
+            else {
+                continue;
+            };
+            let dictionary = Column::new(column.relation.clone(), name);
+            if aggregate
+                .input
+                .schema()
+                .qualified_field_from_column(&dictionary)
+                .is_err()
+            {
+                continue;
+            }
+            // Keep the Utf8 path when any expression consumes its value
+            // before aggregation, including filters and aggregate arguments.
+            let uses = |expr: &Expr| expr.column_refs().contains(&column);
+            if aggregate.aggr_expr.iter().any(uses)
+                || aggregate
+                    .group_expr
+                    .iter()
+                    .enumerate()
+                    .any(|(other, expr)| other != index && uses(expr))
+            {
+                continue;
+            }
+            let mut used = false;
+            aggregate.input.apply(|node| {
+                node.apply_expressions(|expr| {
+                    // A projection may carry the hidden column through.
+                    used |= !matches!(expr, Expr::Column(_)) && uses(expr);
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+                Ok(if used {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })?;
+            if used {
+                continue;
+            }
+            *group = Expr::Column(dictionary);
+            converted.insert(index);
+        }
+        if converted.is_empty() {
+            return Ok(LogicalPlan::Aggregate(aggregate));
+        }
+        let original = aggregate.schema;
+        let grouped = Aggregate::try_new(aggregate.input, groups, aggregate.aggr_expr)?;
+        let exprs = grouped
+            .schema
+            .iter()
+            .zip(original.iter())
+            .enumerate()
+            .map(
+                |(index, ((qualifier, field), (original_qualifier, original_field)))| {
+                    let col = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+                    if converted.contains(&index) {
+                        Expr::Cast(Cast::new(Box::new(col), DataType::Utf8))
+                            .alias_qualified(original_qualifier.cloned(), original_field.name())
+                    } else {
+                        col
+                    }
+                },
+            )
+            .collect();
+        Ok(LogicalPlan::Projection(Projection::try_new(
+            exprs,
+            Arc::new(LogicalPlan::Aggregate(grouped)),
+        )?))
     }
 }
 
@@ -273,10 +421,15 @@ fn restore_schema(plan: LogicalPlan, original: &DFSchema) -> Result<LogicalPlan>
 }
 
 fn schemaless(scan: &TableScan) -> Option<SchemalessTableProvider> {
-    source_as_provider(&scan.source)
-        .ok()?
+    let provider = source_as_provider(&scan.source).ok()?;
+    provider
         .downcast_ref::<SchemalessTableProvider>()
         .cloned()
+        .or_else(|| {
+            provider
+                .downcast_ref::<LiveSchemalessTableProvider>()
+                .map(|live| live.0.clone())
+        })
 }
 
 fn is_count_rows(expr: &Expr) -> bool {
@@ -296,6 +449,7 @@ fn enable_type_summary(node: LogicalPlan) -> LogicalPlan {
     };
     if let LogicalPlan::TableScan(scan) = aggregate.input.as_ref()
         && let Some(mut provider) = schemaless(scan)
+        && matches!(provider.input, ScanInput::Settled(_))
         && scan.filters.is_empty()
         && scan.fetch.is_none()
     {

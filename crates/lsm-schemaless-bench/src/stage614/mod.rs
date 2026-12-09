@@ -11,7 +11,7 @@ use datafusion::common::ScalarValue;
 use datafusion::prelude::SessionContext;
 use lsm_engine::schemaless::Table;
 use lsm_logbench::corpus::Dataset;
-use lsm_table::{SchemalessTableProvider, create_schemaless_session};
+use lsm_table::{SchemalessTableProvider, create_schemaless_session_with_dictionary};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
@@ -32,13 +32,13 @@ const REPORT_FILE: &str = "stage6.14-datafusion-sql-raw-report.md";
 
 type Queries = Vec<(&'static str, String)>;
 
-struct Corpus {
-    name: &'static str,
-    table: PathBuf,
+pub(super) struct Corpus {
+    pub(super) name: &'static str,
+    pub(super) table: PathBuf,
     documents: usize,
     reused: bool,
-    queries: Queries,
-    answers: BTreeMap<String, Answer>,
+    pub(super) queries: Queries,
+    pub(super) answers: BTreeMap<String, Answer>,
 }
 
 fn latest(work: &Path, stage: &str) -> Result<Option<PathBuf>> {
@@ -122,7 +122,7 @@ fn top_posters(source: &Path) -> Result<Answer> {
         .collect())
 }
 
-fn corpora(source: &Path, work: &Path, run: &Path) -> Result<Vec<Corpus>> {
+pub(super) fn corpora(source: &Path, work: &Path, run: &Path) -> Result<Vec<Corpus>> {
     let bluesky_table = Path::new("ASTRSC05-15K-8t");
     let previous = settled(work, "stage612", bluesky_table)?;
     let reused = previous.is_some();
@@ -263,7 +263,7 @@ fn log_sql(dataset: Dataset) -> Queries {
     }
 }
 
-fn runtime(threads: usize) -> Result<Runtime> {
+pub(super) fn runtime(threads: usize) -> Result<Runtime> {
     Ok(Builder::new_multi_thread()
         .worker_threads(threads)
         .max_blocking_threads(threads)
@@ -271,12 +271,13 @@ fn runtime(threads: usize) -> Result<Runtime> {
         .build()?)
 }
 
-fn context(
+pub(super) fn context(
     corpus: &Corpus,
     threads: usize,
     pushdown: bool,
+    dictionary: bool,
 ) -> Result<(SessionContext, Arc<Table>)> {
-    let context = create_schemaless_session(threads, pushdown);
+    let context = create_schemaless_session_with_dictionary(threads, pushdown, dictionary);
     let table = Arc::new(Table::open(&corpus.table, Some(cache()))?);
     let total = table
         .leaves()
@@ -297,8 +298,13 @@ fn context(
     Ok((context, table))
 }
 
-async fn answer(context: &SessionContext, sql: &str) -> Result<Answer> {
-    let batches = context.sql(sql).await?.collect().await?;
+pub(super) async fn answer(context: &SessionContext, sql: &str) -> Result<Answer> {
+    answer_batches(&context.sql(sql).await?.collect().await?)
+}
+
+pub(super) fn answer_batches(
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+) -> Result<Answer> {
     batches
         .iter()
         .flat_map(|batch| {
@@ -325,7 +331,7 @@ async fn answer(context: &SessionContext, sql: &str) -> Result<Answer> {
         .collect()
 }
 
-async fn explain(context: &SessionContext, sql: &str) -> Result<String> {
+pub(super) async fn explain(context: &SessionContext, sql: &str) -> Result<String> {
     let batches = context
         .sql(&format!("EXPLAIN {sql}"))
         .await?
@@ -373,7 +379,7 @@ fn measure(
     ablation: &mut csv::Writer<File>,
 ) -> Result<()> {
     let rt = runtime(8)?;
-    let (baseline, raw_table) = context(corpus, 8, false)?;
+    let (baseline, raw_table) = context(corpus, 8, false, false)?;
     for (id, sql) in &corpus.queries {
         let result = rt.block_on(answer(&baseline, sql))?;
         assert_eq!(result, corpus.answers[*id], "{} {id} fallback", corpus.name);
@@ -381,7 +387,7 @@ fn measure(
     println!("{}: all fallback SQL answers verified", corpus.name);
 
     if corpus.name == "bluesky" {
-        let (optimized, typed_table) = context(corpus, 8, true)?;
+        let (optimized, typed_table) = context(corpus, 8, true, false)?;
         for (id, sql) in corpus
             .queries
             .iter()
@@ -429,7 +435,7 @@ fn measure(
 
     for threads in THREADS {
         let rt = runtime(threads)?;
-        let (context, table) = context(corpus, threads, true)?;
+        let (context, table) = context(corpus, threads, true, false)?;
         for (id, sql) in &corpus.queries {
             let exact_result_json = serde_json::to_string(&corpus.answers[*id])?;
             if threads == 8 && EXPLAIN.contains(id) {

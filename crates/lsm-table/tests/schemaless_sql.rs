@@ -268,6 +268,7 @@ async fn legacy_overflow_and_previous_wire_versions_match_fallback() {
             "SELECT _pk, json_get_i64(_doc,'$.spill.x'), json_get_str(_doc,'$.tail.str'), json_get_i64(_doc,'$.tail.n'), json_type(_doc,'$.spill'), json_type(_doc,'$.items[][]'), json_get_str_list(_doc,'$.items[][]'), json_contains_str(_doc,'$.spill.list[]','x') FROM events ORDER BY _pk",
             "SELECT _pk, json_get_str_list(_doc,'$.spill.list[]') FROM events WHERE json_get_i64(_doc,'$.spill.x') > -99 ORDER BY _pk",
             "SELECT json_type(_doc,'$.spill'), count(*) FROM events GROUP BY 1 ORDER BY 1",
+            "SELECT json_get_str(_doc,'$.tail.str'), count(*) FROM events GROUP BY 1 ORDER BY 1",
         ] {
             assert_eq!(
                 results(&pushed, sql).await,
@@ -300,4 +301,180 @@ async fn physical_plan_can_be_collected_twice() {
             docs.len()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dictionary_group_by_projects_utf8_above_aggregate() {
+    let docs: Vec<_> = (0..256)
+        .map(|row| match (row / 128, row % 4) {
+            (_, 0) => Some(r#"{"n":1}"#),
+            (_, 1) => Some(r#"{"s":"a moderately long shared category","n":2}"#),
+            (0, _) => Some(r#"{"s":"a longer category used by the first leaf","n":2}"#),
+            _ => Some(r#"{"s":"a different category carried on the second leaf","n":2}"#),
+        })
+        .collect();
+    let settled = table(&docs, 128, 512);
+    let pushed = session(4, true, &settled);
+    let fallback = session(1, false, &settled);
+    let sql = "SELECT json_get_str(_doc,'$.s') AS key, count(*) FROM events WHERE json_get_i64(_doc,'$.n') > 0 GROUP BY 1 ORDER BY 1 NULLS FIRST";
+    settled.reset_pread_count();
+    let plan = explain(&pushed, sql).await;
+    assert_eq!(settled.pread_bytes(), 0);
+    assert!(plan.contains("Dictionary(UInt32, Utf8)"), "{plan}");
+    assert!(plan.contains("materialize_doc=false"), "{plan}");
+    let physical = plan.split("ProjectionExec:").nth(1).unwrap();
+    assert!(
+        physical.contains("CAST(") && physical.contains("AggregateExec"),
+        "{plan}"
+    );
+    let batches = collect(&pushed, sql).await;
+    assert_eq!(
+        batches[0].schema().field(0).data_type(),
+        &datafusion::arrow::datatypes::DataType::Utf8
+    );
+    assert_eq!(results(&pushed, sql).await, results(&fallback, sql).await);
+
+    let sql = "SELECT json_get_str(_doc,'$.s') AS key, min(length(json_get_str(_doc,'$.s'))) FROM events GROUP BY 1 ORDER BY 1 NULLS FIRST";
+    assert!(
+        !explain(&pushed, sql)
+            .await
+            .contains("Dictionary(UInt32, Utf8)")
+    );
+    assert_eq!(results(&pushed, sql).await, results(&fallback, sql).await);
+
+    let sql = "SELECT json_get_str(_doc,'$.s') AS key, count(*) FROM events WHERE json_get_str(_doc,'$.s') <> '' GROUP BY 1 ORDER BY 1";
+    assert!(
+        !explain(&pushed, sql)
+            .await
+            .contains("Dictionary(UInt32, Utf8)")
+    );
+    assert_eq!(results(&pushed, sql).await, results(&fallback, sql).await);
+
+    let shared = table(&docs, 128, 0);
+    let pushed = session(4, true, &shared);
+    let fallback = session(1, false, &shared);
+    let sql = "SELECT json_get_str(_doc,'$.s') AS key, count(*) FROM events GROUP BY 1 ORDER BY 1 NULLS FIRST";
+    assert!(
+        !explain(&pushed, sql)
+            .await
+            .contains("Dictionary(UInt32, Utf8)")
+    );
+    assert_eq!(results(&pushed, sql).await, results(&fallback, sql).await);
+
+    let unique: Vec<_> = (0..128)
+        .map(|index| format!(r#"{{"s":"category-{index}"}}"#))
+        .collect();
+    let mixed: Vec<_> = docs[..128]
+        .iter()
+        .copied()
+        .chain(unique.iter().map(|doc| Some(doc.as_str())))
+        .collect();
+    let mixed = table(&mixed, 128, 512);
+    let pushed = session(4, true, &mixed);
+    let fallback = session(1, false, &mixed);
+    assert!(
+        !explain(&pushed, sql)
+            .await
+            .contains("Dictionary(UInt32, Utf8)")
+    );
+    assert_eq!(results(&pushed, sql).await, results(&fallback, sql).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_sql_reconciles_commits_flushes_and_compaction() {
+    use lsm_engine::{BlockCache, schemaless::SnapshotStore};
+    use lsm_table::LiveSchemalessTableProvider;
+
+    let base = table(
+        &[
+            Some(r#"{"s":"old","n":8}"#),
+            Some(r#"{"s":"deleted","n":8}"#),
+        ],
+        32,
+        512,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(BlockCache::new(8 << 20, 4));
+    let mut store =
+        SnapshotStore::open(dir.path(), base, cache, TableOptions::default(), 3, Some(2)).unwrap();
+    let live = store.live();
+    let pushed = create_schemaless_session(4, true);
+    let fallback = create_schemaless_session(1, false);
+    for ctx in [&pushed, &fallback] {
+        ctx.register_table(
+            "events",
+            Arc::new(LiveSchemalessTableProvider::new(Arc::clone(&live))),
+        )
+        .unwrap();
+    }
+    let sql = "SELECT json_get_str(_doc,'$.s') AS s, count(*) FROM events WHERE json_get_i64(_doc,'$.n') > 3 AND json_get_str(_doc,'$.s') <> '' GROUP BY 1 ORDER BY 1";
+    let plan = explain(&pushed, sql).await;
+    assert!(
+        plan.contains("LazyBatched")
+            && plan.contains("Int64Range")
+            && plan.contains("StrNonEmpty")
+            && plan.contains("materialize_doc=false"),
+        "{plan}"
+    );
+    let prepared = pushed
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+
+    let doc = |key: u32, seq, raw: Option<&str>| Document {
+        key: [vec![0xff], key.to_be_bytes().to_vec()].concat(),
+        seq,
+        value: raw.map(|text| JsonValue::parse(text).unwrap()),
+    };
+    store
+        .commit(vec![
+            doc(0, 2, Some(r#"{"s":"updated","n":9}"#)),
+            doc(1, 2, None),
+        ])
+        .unwrap();
+    assert_eq!(results(&pushed, sql).await, results(&fallback, sql).await);
+    assert_eq!(
+        results(&pushed, sql).await,
+        vec![vec![
+            ScalarValue::Utf8(Some("updated".into())),
+            ScalarValue::Int64(Some(1))
+        ]]
+    );
+    store
+        .commit(vec![doc(2, 3, Some(r#"{"s":"inserted","n":10}"#))])
+        .unwrap();
+    assert_eq!(results(&pushed, sql).await, results(&fallback, sql).await);
+    store
+        .commit(vec![
+            doc(0, 4, Some(r#"{"s":"filtered","n":1}"#)),
+            doc(2, 4, None),
+            doc(3, 4, Some(r#"{"s":"latest","n":10}"#)),
+        ])
+        .unwrap();
+    let stats = store.finish().unwrap();
+    assert_eq!(
+        (
+            stats.flushes,
+            stats.compactions,
+            stats.final_disk_runs,
+            stats.confiscated_after_bytes
+        ),
+        (2, 1, 2, 0)
+    );
+    let expected = vec![vec![
+        ScalarValue::Utf8(Some("latest".into())),
+        ScalarValue::Int64(Some(1)),
+    ]];
+    assert_eq!(results(&pushed, sql).await, expected);
+    assert_eq!(results(&fallback, sql).await, expected);
+    let batches = datafusion::physical_plan::collect(prepared, pushed.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+        expected[0][0]
+    );
 }

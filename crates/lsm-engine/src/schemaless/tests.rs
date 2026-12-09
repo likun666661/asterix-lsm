@@ -3172,3 +3172,129 @@ fn concurrent_readers_and_live_writer_preserve_exact_semantics_with_zero_cache_l
     assert_eq!(confiscated, 0);
     assert!(cache.peak_confiscated_bytes() > 0);
 }
+
+#[test]
+fn snapshot_store_compacts_during_writes_without_losing_versions_or_cache_leases() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("base.amax");
+    let base_docs: Vec<_> = (0..256)
+        .map(|key| document(key, 0, Some(r#"{"v":0}"#)))
+        .collect();
+    write(&path, &base_docs, 64);
+    let cache = Arc::new(BlockCache::new(16 << 20, 4));
+    let base = Arc::new(Table::open(path, Some(Arc::clone(&cache))).unwrap());
+    let options = TableOptions {
+        max_leaf_rows: 64,
+        scratch_threshold_bytes: 0,
+        ..TableOptions::default()
+    };
+    let mut store = SnapshotStore::open(
+        root.path(),
+        Arc::clone(&base),
+        Arc::clone(&cache),
+        options.clone(),
+        16,
+        Some(2),
+    )
+    .unwrap();
+    let live = store.live();
+    let barrier = Barrier::new(4);
+    let done = AtomicBool::new(false);
+    let batch = |generation: usize| {
+        let value = format!(
+            r#"{{"v":{generation},"payload":"repeating document text for write-page confiscation"}}"#
+        );
+        (0..8)
+            .map(|i| document(i, generation as u64, Some(&value)))
+            .chain((0..3).map(|i| document(16 + i, generation as u64, None)))
+            .chain((0..5).map(|i| {
+                document(
+                    256 + generation as u32 * 5 + i,
+                    generation as u64,
+                    Some(&value),
+                )
+            }))
+            .collect::<Vec<_>>()
+    };
+    let check = |snapshot: &ComponentSnapshot| {
+        snapshot.with_stack(|stack| {
+            let generation = snapshot.generation;
+            let expected = if generation == 0 {
+                256
+            } else {
+                253 + 5 * generation
+            };
+            assert_eq!(stack.live_row_count().unwrap(), expected);
+            let current = stack.get_document(&0u32.to_be_bytes()).unwrap().unwrap();
+            assert_eq!(
+                current.field("v"),
+                Some(&JsonValue::Int64(generation as i64))
+            );
+            assert_eq!(
+                stack.get_document(&16u32.to_be_bytes()).unwrap().is_some(),
+                generation == 0
+            );
+        });
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                barrier.wait();
+                let mut previous = 0;
+                loop {
+                    let snapshot = live.snapshot();
+                    assert!(snapshot.generation >= previous);
+                    previous = snapshot.generation;
+                    check(&snapshot);
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            });
+        }
+        barrier.wait();
+        for generation in 1..=41 {
+            assert_eq!(store.commit(batch(generation)).unwrap(), generation);
+        }
+        done.store(true, Ordering::Release);
+    });
+    let stats = store.finish().unwrap();
+    assert_eq!(stats.flushes, 41);
+    assert!(stats.compactions > 0 && stats.final_disk_runs < stats.peak_disk_runs);
+    assert!(stats.peak_confiscated_bytes > 0);
+    assert_eq!(stats.confiscated_after_bytes, 0);
+    let reopened = SnapshotStore::open(root.path(), base, cache, options, 16, None).unwrap();
+    let snapshot = reopened.live().snapshot();
+    let mut expected: std::collections::BTreeMap<_, _> = base_docs
+        .into_iter()
+        .map(|doc| (doc.key, (doc.seq, doc.value)))
+        .collect();
+    for generation in 1..=41 {
+        for doc in batch(generation) {
+            expected.insert(doc.key, (doc.seq, doc.value));
+        }
+    }
+    let actual: std::collections::BTreeMap<_, _> = snapshot
+        .with_stack(|stack| stack.assemble_all())
+        .unwrap()
+        .into_iter()
+        .map(|doc| (doc.key, (doc.seq, doc.value)))
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    for (key, (seq, value)) in expected {
+        let (actual_seq, actual_value) = actual.get(&key).expect("missing committed key");
+        assert_eq!(*actual_seq, seq, "key {key:?}");
+        assert!(
+            match (actual_value, &value) {
+                (Some(actual), Some(expected)) => actual.semantic_eq(expected),
+                (None, None) => true,
+                _ => false,
+            },
+            "key {key:?}: expected {value:?}, got {actual_value:?}"
+        );
+    }
+    assert_eq!(snapshot.generation, 41);
+}

@@ -32,7 +32,7 @@ pub(super) fn representations(corpora: &[Corpus]) -> Result<Vec<Representation>>
     rt.block_on(async {
         let mut results = Vec::new();
         for (corpus, path) in corpora.iter().zip(["did", "clientip", "level"]) {
-            let (source, _) = context(corpus, 1, true)?;
+            let (source, _) = context(corpus, 1, true, false)?;
             let batches = source.sql(&format!(
                 "SELECT json_get_str(_doc,'$.{path}') FROM events LIMIT 240000"
             )).await?.collect().await?;

@@ -1,14 +1,14 @@
 use std::fmt::{self, Formatter};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use datafusion::arrow::array::{
-    ArrayRef, BinaryBuilder, BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
-    StringBuilder, new_null_array,
+    ArrayRef, BinaryBuilder, BooleanArray, DictionaryArray, Float64Array, Int64Array, ListArray,
+    StringArray, StringBuilder, UInt32Array, new_null_array,
 };
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
@@ -23,12 +23,15 @@ use datafusion::physical_plan::{
 };
 use futures::stream;
 use lsm_engine::schemaless::{
-    CellRef, FlatBytes, Leaf, PathStep, Table, TypedColumn, TypedPath, TypedProjection,
-    TypedValues, VariantTag,
+    CellRef, ComponentSnapshot, FlatBytes, JsonValue, Leaf, LiveLeafRows, LiveSelections,
+    MemComponent, PathStep, TypedColumn, TypedPath, TypedProjection, TypedValues, VariantTag,
 };
 use parking_lot::Mutex;
 
-use super::{JsonArrayBuilder, JsonExtractKind, JsonPath, SchemalessProjection, external};
+use super::{
+    JsonArrayBuilder, JsonExtractKind, JsonPath, ScanInput, SchemalessProjection, dictionary_type,
+    external, visit_json,
+};
 
 #[derive(Debug, Clone)]
 pub(super) enum PushedPredicate {
@@ -134,6 +137,30 @@ impl PushedPredicate {
         }
     }
 
+    fn matches_mem(&self, doc: &JsonValue) -> bool {
+        let path = match self {
+            Self::Int64Range { path, .. }
+            | Self::StrEq { path, .. }
+            | Self::StrNonEmpty { path }
+            | Self::StrContains { path, .. } => path,
+        };
+        let mut matches = false;
+        visit_json(doc, path, &mut |item| {
+            matches |= match (self, item) {
+                (Self::Int64Range { low, high, .. }, JsonValue::Int64(value)) => {
+                    low <= value && value <= high
+                }
+                (
+                    Self::StrEq { value, .. } | Self::StrContains { value, .. },
+                    JsonValue::Str(item),
+                ) => item == value,
+                (Self::StrNonEmpty { .. }, JsonValue::Str(item)) => !item.is_empty(),
+                _ => false,
+            };
+        });
+        matches
+    }
+
     fn may_match(&self, leaf: &Leaf) -> bool {
         match self {
             Self::Int64Range { path, low, high } => {
@@ -188,11 +215,46 @@ pub struct SchemalessScanExec {
 struct ScanRun {
     context: Weak<TaskContext>,
     started: Vec<bool>,
-    cursor: Arc<AtomicUsize>,
+    execution: Arc<ScanExecution>,
+}
+
+#[derive(Default)]
+struct ScanExecution {
+    cursor: AtomicUsize,
+    live: OnceLock<std::result::Result<LiveWork, Arc<DataFusionError>>>,
+}
+
+struct LiveWork {
+    snapshot: Arc<ComponentSnapshot>,
+    selections: LiveSelections,
+    leaves: Vec<(usize, usize)>,
+}
+
+impl LiveWork {
+    fn new(snapshot: Arc<ComponentSnapshot>) -> Result<Self> {
+        let selections = snapshot
+            .with_stack(|stack| stack.lazy_selections())
+            .map_err(external)?;
+        let leaves = selections
+            .disk
+            .iter()
+            .enumerate()
+            .flat_map(|(run, leaves)| {
+                leaves.iter().enumerate().filter_map(move |(leaf, rows)| {
+                    (!matches!(rows, LiveLeafRows::Shadowed)).then_some((run, leaf))
+                })
+            })
+            .collect();
+        Ok(Self {
+            snapshot,
+            selections,
+            leaves,
+        })
+    }
 }
 
 struct ScanSource {
-    table: Arc<Table>,
+    input: ScanInput,
     projection: Vec<SchemalessProjection>,
     filters: Vec<PushedPredicate>,
     schema: SchemaRef,
@@ -201,13 +263,16 @@ struct ScanSource {
 
 impl SchemalessScanExec {
     pub(super) fn new(
-        table: Arc<Table>,
+        input: ScanInput,
         projection: Vec<SchemalessProjection>,
         mut filters: Vec<PushedPredicate>,
         target_partitions: usize,
         type_summary: bool,
     ) -> Self {
-        let partitions = target_partitions.clamp(1, table.leaves().len().max(1));
+        let partitions = match &input {
+            ScanInput::Settled(table) => target_partitions.clamp(1, table.leaves().len().max(1)),
+            ScanInput::Live(_) => target_partitions.max(1),
+        };
         let schema = Arc::new(Schema::new(
             projection
                 .iter()
@@ -224,7 +289,7 @@ impl SchemalessScanExec {
         ));
         Self {
             source: Arc::new(ScanSource {
-                table,
+                input,
                 projection,
                 filters,
                 schema,
@@ -235,7 +300,22 @@ impl SchemalessScanExec {
         }
     }
 
-    fn cursor(&self, context: &Arc<TaskContext>, partition: usize) -> Arc<AtomicUsize> {
+    /// Generation used by a completed live scan for this execution context.
+    pub fn snapshot_generation(&self, context: &Arc<TaskContext>) -> Option<usize> {
+        let context = Arc::downgrade(context);
+        self.runs
+            .lock()
+            .iter()
+            .find(|run| run.context.ptr_eq(&context))?
+            .execution
+            .live
+            .get()?
+            .as_ref()
+            .ok()
+            .map(|work| work.snapshot.generation)
+    }
+
+    fn execution(&self, context: &Arc<TaskContext>, partition: usize) -> Arc<ScanExecution> {
         let context = Arc::downgrade(context);
         let mut runs = self.runs.lock();
         runs.retain(|run| run.context.strong_count() != 0);
@@ -244,20 +324,20 @@ impl SchemalessScanExec {
             // collects the same physical plan again, start a fresh cursor.
             if run.started[partition] {
                 run.started.fill(false);
-                run.cursor = Arc::default();
+                run.execution = Arc::default();
             }
             run.started[partition] = true;
-            return Arc::clone(&run.cursor);
+            return Arc::clone(&run.execution);
         }
         let mut started = vec![false; self.properties.partitioning.partition_count()];
         started[partition] = true;
-        let cursor = Arc::default();
+        let execution = Arc::default();
         runs.push(ScanRun {
             context,
             started,
-            cursor: Arc::clone(&cursor),
+            execution: Arc::clone(&execution),
         });
-        cursor
+        execution
     }
 }
 
@@ -280,15 +360,31 @@ impl DisplayAs for SchemalessScanExec {
                 _ => None,
             })
             .collect();
+        let dictionaries: Vec<_> = self
+            .source
+            .projection
+            .iter()
+            .filter_map(|column| match column {
+                SchemalessProjection::VirtualJsonPath {
+                    json,
+                    dictionary: true,
+                    ..
+                } => Some((&json.path, dictionary_type())),
+                _ => None,
+            })
+            .collect();
         let materialize_doc = self
             .source
             .projection
             .iter()
             .any(|column| matches!(column, SchemalessProjection::RawDoc));
+        let leaves = match &self.source.input {
+            ScanInput::Settled(table) => table.leaves().len().to_string(),
+            ScanInput::Live(_) => "live (LazyBatched)".into(),
+        };
         write!(
             f,
-            "SchemalessScanExec: leaves={}, partitions={}, projected_paths={paths:?}, pushed_filters={:?}, materialize_doc={materialize_doc}, page_zero_type_summary={}",
-            self.source.table.leaves().len(),
+            "SchemalessScanExec: leaves={leaves}, partitions={}, projected_paths={paths:?}, pushed_filters={:?}, materialize_doc={materialize_doc}, page_zero_type_summary={}, dictionary_paths={dictionaries:?}",
             self.properties.partitioning.partition_count(),
             self.source.filters,
             self.source.type_summary
@@ -342,26 +438,15 @@ impl ExecutionPlan for SchemalessScanExec {
                 "Invalid schemaless scan partition {partition}"
             )));
         }
-        let cursor = self.cursor(&context, partition);
-        let state = (Arc::clone(&self.source), cursor, context);
-        let batches = stream::try_unfold(state, |(source, cursor, context)| async move {
+        let execution = self.execution(&context, partition);
+        let state = (Arc::clone(&self.source), execution, context);
+        let batches = stream::try_unfold(state, |(source, execution, context)| async move {
             let worker = Arc::clone(&source);
-            let next = Arc::clone(&cursor);
-            let batch = tokio::task::spawn_blocking(move || {
-                while let Some(leaf) = worker
-                    .table
-                    .leaves()
-                    .get(next.fetch_add(1, Ordering::Relaxed))
-                {
-                    if let Some(batch) = worker.read(leaf)? {
-                        return Ok(Some(batch));
-                    }
-                }
-                Ok::<_, DataFusionError>(None)
-            })
-            .await
-            .map_err(|error| DataFusionError::External(Box::new(error)))??;
-            Ok(batch.map(|batch| (batch, (source, cursor, context))))
+            let work = Arc::clone(&execution);
+            let batch = tokio::task::spawn_blocking(move || worker.next_batch(&work))
+                .await
+                .map_err(|error| DataFusionError::External(Box::new(error)))??;
+            Ok(batch.map(|batch| (batch, (source, execution, context))))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.source.schema),
@@ -371,7 +456,100 @@ impl ExecutionPlan for SchemalessScanExec {
 }
 
 impl ScanSource {
-    fn read(&self, leaf: &Leaf) -> Result<Option<RecordBatch>> {
+    fn next_batch(&self, execution: &ScanExecution) -> Result<Option<RecordBatch>> {
+        let live = match &self.input {
+            ScanInput::Settled(_) => None,
+            ScanInput::Live(store) => Some(
+                execution
+                    .live
+                    .get_or_init(|| LiveWork::new(store.snapshot()).map_err(Arc::new))
+                    .as_ref()
+                    .map_err(|error| DataFusionError::Shared(Arc::clone(error)))?,
+            ),
+        };
+        loop {
+            let index = execution.cursor.fetch_add(1, Ordering::Relaxed);
+            let result = if let Some(live) = live {
+                if let Some(&(run, leaf)) = live.leaves.get(index) {
+                    let rows = match &live.selections.disk[run][leaf] {
+                        LiveLeafRows::Whole => None,
+                        LiveLeafRows::Selected(rows) => Some(rows.as_slice()),
+                        LiveLeafRows::Shadowed => unreachable!(),
+                    };
+                    self.read(&live.snapshot.tables[run].leaves()[leaf], rows)?
+                } else if index == live.leaves.len()
+                    && let Some(mem) = &live.snapshot.mem
+                {
+                    self.read_mem(mem, &live.selections.mem)?
+                } else {
+                    return Ok(None);
+                }
+            } else if let ScanInput::Settled(table) = &self.input {
+                let Some(leaf) = table.leaves().get(index) else {
+                    return Ok(None);
+                };
+                self.read(leaf, None)?
+            } else {
+                unreachable!();
+            };
+            if result.is_some() {
+                return Ok(result);
+            }
+        }
+    }
+
+    fn read_mem(&self, mem: &MemComponent, rows: &[usize]) -> Result<Option<RecordBatch>> {
+        let docs: Vec<_> = rows
+            .iter()
+            .map(|&index| &mem.documents()[index])
+            .filter(|doc| {
+                let value = doc.value.as_ref().unwrap();
+                self.filters.iter().all(|filter| filter.matches_mem(value))
+            })
+            .collect();
+        if docs.is_empty() {
+            return Ok(None);
+        }
+        let columns = self
+            .projection
+            .iter()
+            .map(|column| -> Result<ArrayRef> {
+                Ok(match column {
+                    SchemalessProjection::RawPk => {
+                        let mut builder = BinaryBuilder::new();
+                        for doc in &docs {
+                            builder.append_value(&doc.key);
+                        }
+                        Arc::new(builder.finish())
+                    }
+                    SchemalessProjection::RawDoc => {
+                        let mut builder = StringBuilder::new();
+                        for doc in &docs {
+                            builder.append_value(
+                                doc.value.as_ref().unwrap().to_json().map_err(external)?,
+                            );
+                        }
+                        Arc::new(builder.finish())
+                    }
+                    SchemalessProjection::VirtualJsonPath { json, .. } => {
+                        let mut builder = JsonArrayBuilder::new(json.kind, docs.len());
+                        for doc in &docs {
+                            builder.append_json(
+                                json.kind,
+                                doc.value.as_ref().unwrap(),
+                                &json.path,
+                                json.needle.as_deref(),
+                            );
+                        }
+                        builder.finish()
+                    }
+                })
+            })
+            .collect::<Result<_>>()?;
+        self.batch(columns, docs.len()).map(Some)
+    }
+
+    fn read(&self, leaf: &Leaf, survivors: Option<&[u16]>) -> Result<Option<RecordBatch>> {
         if self.filters.iter().any(|filter| !filter.may_match(leaf)) {
             return Ok(None);
         }
@@ -397,13 +575,17 @@ impl ScanSource {
 
         let mut selected = None;
         for filter in &self.filters {
-            let rows = filter.select(leaf, selected.as_deref()).map_err(external)?;
+            let rows = filter
+                .select(leaf, selected.as_deref().or(survivors))
+                .map_err(external)?;
             if rows.is_empty() {
                 return Ok(None);
             }
             selected = Some(rows);
         }
-        let rows = leaf.live_selection(selected.as_deref()).map_err(external)?;
+        let rows = leaf
+            .live_selection(selected.as_deref().or(survivors))
+            .map_err(external)?;
         if rows.is_empty() {
             return Ok(None);
         }
@@ -442,6 +624,11 @@ impl ScanSource {
                     }
                     Arc::new(builder.finish())
                 }
+                SchemalessProjection::VirtualJsonPath {
+                    json,
+                    dictionary: true,
+                    ..
+                } => extract_dictionary(&mut typed, json, &rows)?,
                 SchemalessProjection::VirtualJsonPath { json, .. } => {
                     extract(&mut typed, json, &rows)?
                 }
@@ -458,6 +645,45 @@ impl ScanSource {
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )?)
     }
+}
+
+fn extract_dictionary(
+    typed: &mut TypedProjection<'_>,
+    json: &JsonPath,
+    rows: &[u16],
+) -> Result<ArrayRef> {
+    let path = typed
+        .variant(&json.path, VariantTag::Str)
+        .map_err(external)?;
+    let Some(column) = path.column() else {
+        return Ok(new_null_array(&dictionary_type(), rows.len()));
+    };
+    let TypedValues::DictStrings(bytes) = column.values() else {
+        return Err(DataFusionError::Internal(
+            "Expected Page Zero string dictionary".into(),
+        ));
+    };
+    let dictionary = bytes.dictionary();
+    let values = Arc::new(flat_strings(
+        column,
+        dictionary,
+        0,
+        dictionary.offsets().len() - 1,
+    )?);
+    let keys = if let Some(start) = dense_start(column, rows) {
+        UInt32Array::new(
+            ScalarBuffer::new(share(column, bytes.codes()), start, rows.len()),
+            None,
+        )
+    } else {
+        UInt32Array::from_iter(rows.iter().map(|&row| {
+            let range = column.range(usize::from(row));
+            (!range.is_empty()).then(|| bytes.codes()[range.start])
+        }))
+    };
+    Ok(Arc::new(DictionaryArray::<UInt32Type>::try_new(
+        keys, values,
+    )?))
 }
 
 fn extract(typed: &mut TypedProjection<'_>, json: &JsonPath, rows: &[u16]) -> Result<ArrayRef> {

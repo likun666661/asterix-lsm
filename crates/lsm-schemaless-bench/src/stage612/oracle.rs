@@ -12,12 +12,12 @@ use crate::{
 pub(super) type Groups = BTreeMap<Option<String>, i64>;
 
 #[derive(Debug)]
-pub(super) struct Row {
+pub(crate) struct Row {
     pub pk: String,
     pub raw: String,
 }
 
-pub(super) struct Corpus {
+pub(crate) struct Corpus {
     pub live: Vec<Row>,
     pub edits: Vec<Row>,
     pub deletable: Vec<usize>,

@@ -21,7 +21,7 @@ use datafusion::logical_expr::{
 use datafusion::optimizer::Optimizer;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use lsm_engine::schemaless::{JsonValue, PathStep, Table, VariantTag};
+use lsm_engine::schemaless::{JsonValue, LiveComponentStack, PathStep, Table, VariantTag};
 
 pub use optimizer::JsonPathPushdownRule;
 use scan::PushedPredicate;
@@ -90,7 +90,11 @@ struct JsonPath {
 enum SchemalessProjection {
     RawPk,
     RawDoc,
-    VirtualJsonPath { name: String, json: JsonPath },
+    VirtualJsonPath {
+        name: String,
+        json: JsonPath,
+        dictionary: bool,
+    },
 }
 
 impl SchemalessProjection {
@@ -98,16 +102,38 @@ impl SchemalessProjection {
         match self {
             Self::RawPk => Field::new(PK, DataType::Binary, false),
             Self::RawDoc => Field::new(DOC, DataType::Utf8, false),
-            Self::VirtualJsonPath { name, json } => Field::new(name, json.kind.data_type(), true),
+            Self::VirtualJsonPath {
+                name,
+                json,
+                dictionary,
+            } => Field::new(
+                name,
+                if *dictionary {
+                    dictionary_type()
+                } else {
+                    json.kind.data_type()
+                },
+                true,
+            ),
         }
     }
+}
+
+fn dictionary_type() -> DataType {
+    DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
+}
+
+#[derive(Clone)]
+enum ScanInput {
+    Settled(Arc<Table>),
+    Live(Arc<LiveComponentStack>),
 }
 
 /// A registered table starts with two logical columns, binary keys and JSON
 /// text. The optimizer creates query-local providers with virtual columns.
 #[derive(Clone)]
 pub struct SchemalessTableProvider {
-    table: Arc<Table>,
+    input: ScanInput,
     projection: Vec<SchemalessProjection>,
     schema: SchemaRef,
     type_summary: bool,
@@ -116,7 +142,7 @@ pub struct SchemalessTableProvider {
 impl std::fmt::Debug for SchemalessTableProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SchemalessTableProvider")
-            .field("leaves", &self.table.leaves().len())
+            .field("live", &matches!(self.input, ScanInput::Live(_)))
             .field("projection", &self.projection)
             .finish()
     }
@@ -125,12 +151,12 @@ impl std::fmt::Debug for SchemalessTableProvider {
 impl SchemalessTableProvider {
     pub fn new(table: Arc<Table>) -> Self {
         Self::with_projection(
-            table,
+            ScanInput::Settled(table),
             vec![SchemalessProjection::RawPk, SchemalessProjection::RawDoc],
         )
     }
 
-    fn with_projection(table: Arc<Table>, projection: Vec<SchemalessProjection>) -> Self {
+    fn with_projection(input: ScanInput, projection: Vec<SchemalessProjection>) -> Self {
         let schema = Arc::new(Schema::new(
             projection
                 .iter()
@@ -138,7 +164,7 @@ impl SchemalessTableProvider {
                 .collect::<Vec<_>>(),
         ));
         Self {
-            table,
+            input,
             projection,
             schema,
             type_summary: false,
@@ -205,12 +231,47 @@ impl TableProvider for SchemalessTableProvider {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(SchemalessScanExec::new(
-            Arc::clone(&self.table),
+            self.input.clone(),
             projection,
             filters,
             state.config().target_partitions(),
             self.type_summary,
         )))
+    }
+}
+
+/// DataFusion access to current, committed schemaless versions. Reused
+/// physical plans acquire a fresh immutable snapshot at execution.
+#[derive(Debug)]
+pub struct LiveSchemalessTableProvider(SchemalessTableProvider);
+
+impl LiveSchemalessTableProvider {
+    pub fn new(live: Arc<LiveComponentStack>) -> Self {
+        Self(SchemalessTableProvider::with_projection(
+            ScanInput::Live(live),
+            vec![SchemalessProjection::RawPk, SchemalessProjection::RawDoc],
+        ))
+    }
+}
+
+#[async_trait]
+impl TableProvider for LiveSchemalessTableProvider {
+    fn schema(&self) -> SchemaRef {
+        self.0.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.0.table_type()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.0.scan(state, projection, filters, limit).await
     }
 }
 
@@ -232,6 +293,15 @@ pub fn create_schemaless_session(
     target_partitions: usize,
     enable_pushdown: bool,
 ) -> SessionContext {
+    create_schemaless_session_with_dictionary(target_partitions, enable_pushdown, true)
+}
+
+/// Dictionary ablation with the ordinary JSONPath optimizations intact.
+pub fn create_schemaless_session_with_dictionary(
+    target_partitions: usize,
+    enable_pushdown: bool,
+    enable_dictionary: bool,
+) -> SessionContext {
     let mut builder = SessionStateBuilder::new()
         .with_default_features()
         .with_config(SessionConfig::new().with_target_partitions(target_partitions.max(1)));
@@ -239,7 +309,13 @@ pub fn create_schemaless_session(
         // Run before the standard filter and projection rules, which can then
         // safely relocate predicates through joins and prune the raw document.
         let mut rules = Optimizer::new().rules;
-        rules.insert(0, Arc::new(JsonPathPushdownRule));
+        let rule: Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync> = if enable_dictionary
+        {
+            Arc::new(JsonPathPushdownRule)
+        } else {
+            Arc::new(optimizer::Utf8JsonPathPushdownRule)
+        };
+        rules.insert(0, rule);
         builder = builder.with_optimizer_rules(rules);
     }
     let context = SessionContext::new_with_state(builder.build());

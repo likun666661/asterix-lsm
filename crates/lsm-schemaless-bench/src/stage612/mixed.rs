@@ -22,13 +22,13 @@ use crate::{
     query::{self, Answer},
 };
 
-const QUERIES: [usize; 4] = [0, 2, 5, 6];
-const BATCH: usize = 1000;
+pub(crate) const QUERIES: [usize; 4] = [0, 2, 5, 6];
+pub(crate) const BATCH: usize = 1000;
 const UPDATE: usize = 500;
 const INSERT: usize = 375;
 const DELETE: usize = BATCH - UPDATE - INSERT;
-const GROWTH: usize = INSERT - DELETE;
-const FLUSH_AT: usize = 8000;
+pub(crate) const GROWTH: usize = INSERT - DELETE;
+pub(crate) const FLUSH_AT: usize = 8000;
 
 #[derive(Serialize, Deserialize)]
 struct Mutation {
@@ -37,21 +37,21 @@ struct Mutation {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Commit {
+pub(crate) struct Commit {
     generation: usize,
     ops: Vec<Mutation>,
 }
 
-struct Ledger<'a> {
+pub(crate) struct Ledger<'a> {
     corpus: &'a Corpus,
-    expected: Vec<[Answer; 4]>,
+    pub(crate) expected: Vec<[Answer; 4]>,
     counts: [Groups; 7],
-    changed: HashMap<String, Option<String>>,
+    pub(crate) changed: HashMap<String, Option<String>>,
     random: u64,
 }
 
 impl<'a> Ledger<'a> {
-    fn new(corpus: &'a Corpus) -> Self {
+    pub(crate) fn new(corpus: &'a Corpus) -> Self {
         let mut counts = [(); 7].map(|_| Groups::new());
         for id in [0, 5, 6] {
             accumulate_answer(&mut counts[id], corpus.answers[id].clone());
@@ -66,7 +66,7 @@ impl<'a> Ledger<'a> {
         }
     }
 
-    fn next(&mut self) -> Result<Commit> {
+    pub(crate) fn next(&mut self) -> Result<Commit> {
         let batch = self.expected.len() - 1;
         let generation = batch + 1;
         let mut ops = Vec::with_capacity(BATCH);
@@ -105,7 +105,7 @@ impl<'a> Ledger<'a> {
         Ok(Commit { generation, ops })
     }
 
-    fn record(&mut self, batch: Commit) -> Result<()> {
+    pub(crate) fn record(&mut self, batch: Commit) -> Result<()> {
         assert_eq!(batch.generation, self.expected.len());
         for Mutation { pk, raw } in batch.ops {
             let old = self
@@ -295,7 +295,7 @@ impl AmaxWriter {
     }
 }
 
-fn decode(commit: &Commit) -> Result<Vec<Document>> {
+pub(crate) fn decode(commit: &Commit) -> Result<Vec<Document>> {
     commit
         .ops
         .iter()

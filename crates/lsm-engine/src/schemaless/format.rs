@@ -288,6 +288,16 @@ impl PageZero {
                 != self.live_rows)
     }
 
+    /// Whether a scalar string path can be projected using only its
+    /// on-disk dictionary and definition levels.
+    pub fn has_string_dictionary(&self, path: &[PathStep]) -> bool {
+        !path.contains(&PathStep::Each)
+            && !self.overflow_may_affect_value(path)
+            && self
+                .typed_variant(path, VariantTag::Str)
+                .is_some_and(|id| self.columns[id].encoding == Encoding::Dictionary)
+    }
+
     pub fn may_contain_int(&self, path: &[PathStep], lo: Option<i64>, hi: Option<i64>) -> bool {
         lo.zip(hi).is_none_or(|(lo, hi)| lo <= hi)
             && (self.overflow_may_affect_value(path)

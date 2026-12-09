@@ -30,6 +30,10 @@ impl MemComponent {
         Self { docs }
     }
 
+    pub fn documents(&self) -> &[Document] {
+        &self.docs
+    }
+
     pub fn min_key(&self) -> Option<&[u8]> {
         self.docs.first().map(|doc| doc.key.as_slice())
     }
@@ -99,6 +103,21 @@ pub struct ComponentStack<'a> {
 }
 
 type SelectionVector = Vec<u16>;
+
+/// Leaf selections from LazyBatched reconciliation. A whole leaf needs no
+/// ordinal vector. Shadowed leaves never need their document columns read.
+pub enum LiveLeafRows {
+    Shadowed,
+    Whole,
+    Selected(Vec<u16>),
+}
+
+pub struct LiveSelections {
+    /// Ordinals in the pinned MemComponent's sorted document slice.
+    pub mem: Vec<usize>,
+    /// One selection per leaf, in the same run and leaf order as the stack.
+    pub disk: Vec<Vec<LiveLeafRows>>,
+}
 
 impl<'a> ComponentStack<'a> {
     pub fn new(mem: Option<&'a MemComponent>, tables: &'a [&'a Table]) -> Self {
@@ -257,63 +276,93 @@ impl<'a> ComponentStack<'a> {
         Ok(docs)
     }
 
-    fn scan(&self, mode: ReconcileMode, mut scan: Scan<'_>) -> Result<ReconcileStats> {
+    pub fn lazy_selections(&self) -> Result<LiveSelections> {
         let masks = self.snapshot_bitmaps();
+        let bypass = self.disjoint_leaves(&masks);
+        let mut disk = self.per_leaf(SelectionVector::new);
+        let mut mem = Vec::new();
+        self.merge_keys(&masks, Some(&bypass), None, |_, winner| {
+            if winner.live {
+                if let Some(run) = disk.get_mut(winner.source) {
+                    run[winner.leaf].push(winner.ordinal as u16);
+                } else {
+                    mem.push(winner.ordinal);
+                }
+            }
+        })?;
+        let disk = self
+            .tables
+            .iter()
+            .zip(disk)
+            .zip(bypass)
+            .map(|((table, run), bypass)| {
+                table
+                    .leaves()
+                    .iter()
+                    .zip(run)
+                    .zip(bypass)
+                    .map(|((leaf, rows), fast)| {
+                        if fast && leaf.zero.live_rows != 0 {
+                            LiveLeafRows::Whole
+                        } else if rows.is_empty() {
+                            LiveLeafRows::Shadowed
+                        } else {
+                            LiveLeafRows::Selected(rows)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(LiveSelections { mem, disk })
+    }
+
+    fn scan(&self, mode: ReconcileMode, mut scan: Scan<'_>) -> Result<ReconcileStats> {
         let mut stats = ReconcileStats::default();
         for leaf in self.tables.iter().flat_map(|table| table.leaves()) {
             stats.total_disk_leaves += 1;
             stats.skipped_disk_rows += leaf.zero.row_count;
         }
-        let lazy = mode == ReconcileMode::LazyBatched;
-        let bypass = lazy.then(|| self.disjoint_leaves(&masks));
-        let mut survivors = lazy.then(|| self.per_leaf(SelectionVector::new));
-        let mut mem_survivors = Vec::new();
-        self.merge_keys(
-            &masks,
-            bypass.as_deref(),
-            (!lazy).then_some(&mut scan),
-            |_, winner| {
-                if winner.live {
-                    if winner.source == self.tables.len() {
-                        stats.surviving_mem_rows += 1;
-                        if lazy {
-                            mem_survivors.push(winner.ordinal);
-                        }
-                    } else {
-                        stats.surviving_disk_rows += 1;
-                        if let Some(rows) = &mut survivors {
-                            rows[winner.source][winner.leaf].push(winner.ordinal as u16);
-                        }
-                    }
-                }
-            },
-        )?;
-        if let Some(survivors) = survivors {
+        if mode == ReconcileMode::LazyBatched {
+            let selections = self.lazy_selections()?;
+            stats.surviving_mem_rows = selections.mem.len();
             if let Some(mem) = self.mem {
-                for ordinal in mem_survivors {
+                for ordinal in selections.mem {
                     scan.mem_row(mem.docs[ordinal].value.as_ref().unwrap());
                 }
             }
-            let bypass = bypass.unwrap();
-            for (source, table) in self.tables.iter().enumerate() {
-                for (index, leaf) in table.leaves().iter().enumerate() {
-                    let rows = &survivors[source][index];
-                    let fast = bypass[source][index];
-                    let live = if fast {
-                        stats.disjoint_fast_leaves += 1;
-                        stats.surviving_disk_rows += leaf.zero.live_rows;
-                        leaf.zero.live_rows
-                    } else {
-                        rows.len()
-                    };
-                    if live == 0 {
-                        stats.fully_shadowed_leaves += 1;
-                        continue;
+            for (table, run) in self.tables.iter().zip(selections.disk) {
+                for (leaf, rows) in table.leaves().iter().zip(run) {
+                    match rows {
+                        LiveLeafRows::Shadowed => stats.fully_shadowed_leaves += 1,
+                        LiveLeafRows::Whole => {
+                            stats.disjoint_fast_leaves += 1;
+                            stats.surviving_disk_rows += leaf.zero.live_rows;
+                            scan.batch(leaf, None)?;
+                        }
+                        LiveLeafRows::Selected(rows) => {
+                            stats.surviving_disk_rows += rows.len();
+                            let selected =
+                                (rows.len() != leaf.zero.live_rows).then_some(rows.as_slice());
+                            scan.batch(leaf, selected)?;
+                        }
                     }
-                    let selected = (live != leaf.zero.live_rows).then_some(rows.as_slice());
-                    scan.batch(leaf, selected)?;
                 }
             }
+        } else {
+            self.merge_keys(
+                &self.snapshot_bitmaps(),
+                None,
+                Some(&mut scan),
+                |_, winner| {
+                    if winner.live {
+                        if winner.source == self.tables.len() {
+                            stats.surviving_mem_rows += 1;
+                        } else {
+                            stats.surviving_disk_rows += 1;
+                        }
+                    }
+                },
+            )?;
         }
         stats.skipped_disk_rows -= stats.surviving_disk_rows;
         Ok(stats)

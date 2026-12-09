@@ -1,6 +1,6 @@
 mod amax;
-mod mixed;
-mod oracle;
+pub(super) mod mixed;
+pub(super) mod oracle;
 pub(super) mod tantivy_json;
 
 use std::fs::{self, File};

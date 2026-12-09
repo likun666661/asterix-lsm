@@ -37,14 +37,16 @@ pub use format::{
 pub use json::{JsonTextOperations, JsonValue, json_text_operations};
 pub use key_seq::RESTART_INTERVAL;
 pub use merge::{compact, compact_reassemble, compact_with_options, compact_with_policy};
-pub use reconcile::{ComponentStack, MemComponent, ReconcileMode, ReconcileStats};
+pub use reconcile::{
+    ComponentStack, LiveLeafRows, LiveSelections, MemComponent, ReconcileMode, ReconcileStats,
+};
 pub use schema::{
     ColumnId, ColumnMapping, ColumnPath, DEFAULT_MAX_DYNAMIC_PATHS, NodeId, PathPolicy, PathStep,
     SchemaNode, SchemaTree, VariantTag, merge_schemas,
 };
 pub use shared::SHARED_BUCKETS;
 pub use shred::{Cell, Column, Document};
-pub use snapshot::{ComponentSnapshot, LiveComponentStack};
+pub use snapshot::{ComponentSnapshot, LiveComponentStack, SnapshotStore, SnapshotStoreStats};
 
 #[cfg(test)]
 mod tests;

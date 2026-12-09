@@ -1,0 +1,4 @@
+engine,readers,reader_mode,duration_s,read_requests,read_qps,sq1_qps,sq3_qps,sq6_qps,sq7_qps,read_p50_ms,read_p95_ms,read_p99_ms,commits,all_commits,write_docs_per_s,commit_p50_ms,commit_p95_ms,commit_p99_ms,flushes,compactions,peak_disk_runs,final_disk_runs,peak_confiscated_bytes,confiscated_after_bytes,final_docs,checked_documents,verified_reads
+ASTRSC05-15K-NoCompact,4,Native LazyBatched,10.0,326,32.6,8.2,8.2,8.1,8.1,119.059416,180.6605,193.09475,473,474,47300.0,10.379167,57.047,66.67795799999999,59,0,60,60,2605056,0,1062187,192,330
+ASTRSC05-15K-BgCompact,4,Native LazyBatched,10.0,386,38.6,9.5,9.6,9.7,9.8,97.801875,156.715375,212.649416,431,432,43100.0,11.038709,60.636416,80.91058299999999,54,13,9,4,6471680,0,1051687,192,390
+ASTRSC05-15K-BgCompact-DataFusionSQL,4,DataFusion SQL,10.0,332,33.2,8.3,8.3,8.3,8.3,119.30275,162.682875,176.852917,462,463,46200.0,10.843,56.785834,66.18312499999999,57,14,9,3,6537216,0,1059437,192,336
