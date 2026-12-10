@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use parking_lot::RwLock;
 use xxhash_rust::xxh3::xxh3_64;
 
 use self::block::{BlockBuilder, DataBlock};
 use crate::ColumnarSchema;
 use crate::bitmap::DeleteBitmap;
-use crate::bloom::Bloom;
+use crate::bloom::{Bloom, SlicedBloom};
 use crate::cache::{BlockCache, BlockKey, CacheTree, CachedBlock, ReadOrigin};
 use crate::columnar::LookupProjection;
 use crate::error::corrupt;
@@ -40,6 +41,8 @@ pub(crate) fn path(dir: &Path, id: u64) -> PathBuf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TableMeta {
     pub(crate) id: u64,
+    pub(crate) run_id: u64,
+    pub(crate) rank: u32,
     pub(crate) size: u64,
     pub(crate) min_key: Vec<u8>,
     pub(crate) max_key: Vec<u8>,
@@ -60,6 +63,25 @@ impl TableMeta {
         if version >= 3 {
             out.extend_from_slice(&self.inv_size.to_le_bytes());
         }
+        if version >= 5 {
+            out.extend_from_slice(&self.encode_run());
+        }
+    }
+
+    fn encode_run(&self) -> [u8; 12] {
+        let mut run = [0; 12];
+        run[..8].copy_from_slice(&self.run_id.to_le_bytes());
+        run[8..].copy_from_slice(&self.rank.to_le_bytes());
+        run
+    }
+
+    fn decode_run(&mut self, input: &mut Decoder<'_>) -> Result<()> {
+        self.run_id = input.u64()?;
+        self.rank = input.u32()?;
+        if self.run_id == 0 || self.run_id > self.id {
+            return Err(corrupt("invalid table run identity"));
+        }
+        Ok(())
     }
 
     fn encode_range(&self, out: &mut Vec<u8>) {
@@ -111,12 +133,17 @@ impl TableMeta {
         if version >= 3 {
             meta.inv_size = input.u64()?;
         }
+        if version >= 5 {
+            meta.decode_run(input)?;
+        }
         Ok(meta)
     }
 
     fn decode_range(id: u64, size: u64, input: &mut Decoder<'_>) -> Result<Self> {
         let meta = Self {
             id,
+            run_id: id,
+            rank: 0,
             size,
             min_key: input.bytes()?.to_vec(),
             max_key: input.bytes()?.to_vec(),
@@ -186,7 +213,7 @@ pub(crate) struct Builder<'a> {
     block_size: usize,
     index: Vec<IndexEntry>,
     hashes: Vec<u64>,
-    bits_per_key: u8,
+    bits_per_key: f64,
     pax: Option<PaxBuilder>,
     inverted: Option<(crate::InvertedIndexConfig, IndexBuilder, PathBuf)>,
     sync_bytes: usize,
@@ -201,11 +228,22 @@ struct PaxBuilder {
 }
 
 impl<'a> Builder<'a> {
+    #[cfg(test)]
     pub(crate) fn new(
         dir: &Path,
         id: u64,
         config: &EngineConfig,
         io: Option<&'a Bandwidth>,
+    ) -> Result<Self> {
+        Self::new_with_bloom_bits(dir, id, config, io, f64::from(config.bloom_bits_per_key))
+    }
+
+    pub(crate) fn new_with_bloom_bits(
+        dir: &Path,
+        id: u64,
+        config: &EngineConfig,
+        io: Option<&'a Bandwidth>,
+        bits_per_key: f64,
     ) -> Result<Self> {
         let file = OpenOptions::new()
             .write(true)
@@ -215,6 +253,8 @@ impl<'a> Builder<'a> {
             writer: BackgroundWriter::new(file, io, config.periodic_sync_bytes),
             meta: TableMeta {
                 id,
+                run_id: id,
+                rank: 0,
                 size: 0,
                 min_key: Vec::new(),
                 max_key: Vec::new(),
@@ -235,7 +275,7 @@ impl<'a> Builder<'a> {
             block_size: config.data_block_bytes,
             index: Vec::new(),
             hashes: Vec::new(),
-            bits_per_key: config.bloom_bits_per_key,
+            bits_per_key,
             pax: config.columnar_schema.clone().map(|schema| PaxBuilder {
                 schema,
                 entries: Vec::new(),
@@ -243,6 +283,11 @@ impl<'a> Builder<'a> {
                 stripes: Vec::new(),
             }),
         })
+    }
+
+    pub(crate) fn run(&mut self, run_id: &mut Option<u64>, rank: u32) {
+        self.meta.run_id = *run_id.get_or_insert(self.meta.id);
+        self.meta.rank = rank;
     }
 
     pub(crate) fn push(&mut self, entry: &Entry) -> Result<()> {
@@ -277,7 +322,9 @@ impl<'a> Builder<'a> {
         self.meta.min_seq = self.meta.min_seq.min(entry.seq);
         self.meta.max_seq = self.meta.max_seq.max(entry.seq);
         self.meta.max_key.clone_from(&entry.key);
-        self.hashes.push(xxh3_64(&entry.key));
+        if self.bits_per_key > 0.0 {
+            self.hashes.push(xxh3_64(&entry.key));
+        }
         if let Some(pax) = &mut self.pax {
             pax.bytes += entry.encoded_size();
             pax.entries.push(entry.clone());
@@ -363,12 +410,18 @@ impl<'a> Builder<'a> {
                     .flat_map(|entry| entry.first_pos.to_le_bytes())
                     .collect(),
             ),
-            (b"bloom_bits_per_key".as_slice(), vec![self.bits_per_key]),
+            (
+                b"bloom_bits_per_key".as_slice(),
+                vec![self.bits_per_key as u8],
+            ),
             (
                 b"data_block_target_bytes".as_slice(),
                 (self.block_size as u64).to_le_bytes().to_vec(),
             ),
         ]);
+        if self.meta.run_id != self.meta.id || self.meta.rank != 0 {
+            properties.insert(b"run".as_slice(), self.meta.encode_run().to_vec());
+        }
         if let Some(pax) = &self.pax {
             properties.remove(b"entry_positions".as_slice());
             properties.insert(b"pax_layout".as_slice(), pax.schema.layout());
@@ -458,6 +511,27 @@ fn read_block(file: &File, handle: Handle) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(crate) enum TableBloom {
+    Blocked(Bloom),
+    Sliced(SlicedBloom),
+}
+
+impl TableBloom {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Blocked(bloom) => bloom.memory_bytes(),
+            Self::Sliced(bloom) => bloom.active_memory_bytes(),
+        }
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        match self {
+            Self::Blocked(bloom) => bloom.contains(key),
+            Self::Sliced(bloom) => bloom.contains(key),
+        }
+    }
+}
+
 pub(crate) struct Table {
     cache_tree: Arc<CacheTree>,
     pub(crate) meta: TableMeta,
@@ -465,7 +539,7 @@ pub(crate) struct Table {
     path: PathBuf,
     retired: AtomicBool,
     index: Vec<IndexEntry>,
-    bloom: Bloom,
+    pub(crate) bloom: RwLock<TableBloom>,
     pub(crate) bitmap: OnceLock<DeleteBitmap>,
     pub(crate) inverted: OnceLock<IndexReader>,
     legacy_positions: OnceLock<Vec<u32>>,
@@ -529,6 +603,11 @@ impl Table {
         if let Some(raw) = properties.get(b"filter".as_slice()) {
             let mut input = Decoder::new(raw);
             meta.decode_filter(&mut input)?;
+            input.finish()?;
+        }
+        if let Some(raw) = properties.get(b"run".as_slice()) {
+            let mut input = Decoder::new(raw);
+            meta.decode_run(&mut input)?;
             input.finish()?;
         }
         meta.inv_size = expected.inv_size;
@@ -642,7 +721,7 @@ impl Table {
             path,
             retired: AtomicBool::new(false),
             index: entries,
-            bloom,
+            bloom: RwLock::new(TableBloom::Blocked(bloom)),
             bitmap: OnceLock::new(),
             inverted,
             legacy_positions,
@@ -742,11 +821,11 @@ impl Table {
         bytes: u64,
         observe_uncached: bool,
     ) {
+        if origin == ReadOrigin::Query {
+            self.cache_tree.reads.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(cache) = cache {
             cache.record_read(Some(key), origin, bytes);
-            if origin == ReadOrigin::Query {
-                self.cache_tree.reads.fetch_add(1, Ordering::Relaxed);
-            }
         } else if observe_uncached && let Some(cache) = &self.cache_tree.shared {
             cache.record_read(None, origin, bytes);
         }
@@ -771,6 +850,9 @@ impl Table {
                 if let Some(stats) = stats.as_deref_mut() {
                     stats.blocks_fetched += 1;
                     stats.cache_misses += 1;
+                }
+                if cache.is_none() && origin == ReadOrigin::Query {
+                    self.cache_tree.reads.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(reads) = reads {
                     reads.set(reads.get() + 1);
@@ -842,10 +924,28 @@ impl Table {
             return Ok(None);
         }
         stats.bloom_checks += 1;
-        if !self.bloom.contains(key) {
+        let counters = &self.cache_tree.bloom;
+        counters.probes.fetch_add(1, Ordering::Relaxed);
+        if !self.bloom.read().contains(key) {
+            counters.negatives.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
         stats.bloom_positives += 1;
+        let found = self.lookup_after_bloom(key, cache, stats, cursor, projection)?;
+        if found.is_none() {
+            counters.false_positives.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(found)
+    }
+
+    fn lookup_after_bloom(
+        &self,
+        key: &[u8],
+        cache: &BlockCache,
+        stats: &mut LookupStats,
+        cursor: Option<&mut lookup::Cursor>,
+        projection: Option<&LookupProjection<'_>>,
+    ) -> Result<Option<Entry>> {
         if self.pax.is_some() {
             if let Some(cursor) = cursor {
                 let slot =
@@ -900,6 +1000,14 @@ impl Table {
         }
     }
 
+    /// Read physical keys, including tombstones and bitmap-invalidated rows:
+    /// the replacement Bloom filter must never reject a stored key.
+    pub(crate) fn bloom_hashes(&self) -> Result<Vec<u64>> {
+        self.maintenance_cursor()
+            .map(|entry| entry.map(|entry| xxh3_64(&entry.key)))
+            .collect()
+    }
+
     pub(crate) fn full_cursor(&self) -> Cursor<'_> {
         Cursor {
             table: self,
@@ -914,14 +1022,20 @@ impl Table {
         }
     }
 
+    pub(crate) fn maintenance_cursor(&self) -> Cursor<'_> {
+        Cursor {
+            origin: ReadOrigin::Merge,
+            ..self.full_cursor()
+        }
+    }
+
     pub(crate) fn compaction_cursor<'a>(
         &'a self,
         cache: Option<&'a BlockCache>,
     ) -> impl Iterator<Item = Result<Entry>> + 'a {
         let mut cursor = Cursor {
             cache,
-            origin: ReadOrigin::Merge,
-            ..self.full_cursor()
+            ..self.maintenance_cursor()
         };
         std::iter::from_fn(move || {
             loop {

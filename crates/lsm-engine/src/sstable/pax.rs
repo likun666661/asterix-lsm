@@ -720,10 +720,13 @@ impl Table {
                 cache.map(|cache| (cache, ReadOrigin::Query)),
                 Some(selected),
                 |bytes| {
-                    if cache.is_none()
-                        && let Some(shared) = &self.cache_tree.shared
-                    {
-                        shared.record_read(None, ReadOrigin::Query, bytes);
+                    if cache.is_none() && bytes != 0 {
+                        self.cache_tree
+                            .reads
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(shared) = &self.cache_tree.shared {
+                            shared.record_read(None, ReadOrigin::Query, bytes);
+                        }
                     }
                     fetched |= bytes != 0;
                     stats.primary_block_reads += u64::from(bytes != 0);

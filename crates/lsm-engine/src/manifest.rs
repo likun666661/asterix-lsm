@@ -9,6 +9,7 @@ use crate::sstable::TableMeta;
 
 const NAME: &str = "MANIFEST";
 const INDEX_EDIT: u8 = 4;
+const RUN_EDIT: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Watermark {
@@ -31,11 +32,19 @@ pub(crate) struct VersionEdit {
     pub(crate) added: Vec<(usize, TableMeta)>,
     pub(crate) removed: Vec<(usize, u64)>,
     pub(crate) watermark: Watermark,
+    pub(crate) guards: Vec<(usize, Vec<u8>)>,
 }
 
 impl VersionEdit {
     fn encode(&self) -> Vec<u8> {
-        let version = if self.added.iter().any(|(_, meta)| meta.inv_size != 0) {
+        let version = if !self.guards.is_empty()
+            || self
+                .added
+                .iter()
+                .any(|(_, meta)| meta.run_id != meta.id || meta.rank != 0)
+        {
+            RUN_EDIT
+        } else if self.added.iter().any(|(_, meta)| meta.inv_size != 0) {
             3
         } else {
             2
@@ -54,13 +63,20 @@ impl VersionEdit {
             out.push(*level as u8);
             meta.encode(&mut out, version);
         }
+        if version == RUN_EDIT {
+            out.extend_from_slice(&(self.guards.len() as u32).to_le_bytes());
+            for (level, key) in &self.guards {
+                out.push(*level as u8);
+                crate::format::put_bytes(&mut out, key);
+            }
+        }
         out
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut input = Decoder::new(bytes);
         let version = input.u8()?;
-        if !matches!(version, 1..=3) {
+        if !matches!(version, 1..=3 | RUN_EDIT) {
             return Err(corrupt("unsupported manifest edit version"));
         }
         let watermark = Watermark {
@@ -79,11 +95,18 @@ impl VersionEdit {
                 TableMeta::decode(&mut input, version)?,
             ));
         }
+        let mut guards = Vec::new();
+        if version == RUN_EDIT {
+            for _ in 0..input.u32()? {
+                guards.push((input.u8()? as usize, input.bytes()?.to_vec()));
+            }
+        }
         input.finish()?;
         Ok(Self {
             added,
             removed,
             watermark,
+            guards,
         })
     }
 }
@@ -91,6 +114,7 @@ impl VersionEdit {
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub(crate) tables: BTreeMap<u64, (usize, TableMeta)>,
+    pub(crate) guard_levels: BTreeMap<Vec<u8>, usize>,
     pub(crate) watermark: Watermark,
 }
 
@@ -131,6 +155,15 @@ impl Catalog {
             {
                 return Err(corrupt("invalid or duplicate manifest table"));
             }
+        }
+        for (level, key) in edit.guards {
+            if level == 0 || level >= 64 || flush {
+                return Err(corrupt("invalid manifest guard level"));
+            }
+            self.guard_levels
+                .entry(key)
+                .and_modify(|first| *first = level.min(*first))
+                .or_insert(level);
         }
         self.watermark = new;
         Ok(())
@@ -299,6 +332,8 @@ mod tests {
     fn meta(id: u64) -> TableMeta {
         TableMeta {
             id,
+            run_id: id,
+            rank: 0,
             size: 4096,
             min_key: vec![1],
             max_key: vec![9],
@@ -309,6 +344,54 @@ mod tests {
             filter_max: None,
             inv_size: 0,
         }
+    }
+
+    #[test]
+    fn replay_preserves_multi_table_run_rank_and_guard_refinements() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manifest, _) = Manifest::open(dir.path(), false).unwrap();
+        let watermark = Watermark {
+            next_file_id: 2,
+            flushed_wal: 1,
+            flushed_seq: 2,
+        };
+        manifest
+            .append(&VersionEdit {
+                added: vec![(0, meta(1))],
+                removed: vec![],
+                watermark,
+                guards: vec![],
+            })
+            .unwrap();
+        let first = TableMeta {
+            max_key: vec![4],
+            rank: 2,
+            ..meta(2)
+        };
+        let second = TableMeta {
+            min_key: vec![5],
+            run_id: 2,
+            rank: 2,
+            ..meta(3)
+        };
+        manifest
+            .append(&VersionEdit {
+                added: vec![(2, first.clone()), (2, second.clone())],
+                removed: vec![(0, 1)],
+                watermark: Watermark {
+                    next_file_id: 4,
+                    ..watermark
+                },
+                guards: vec![(2, vec![5])],
+            })
+            .unwrap();
+        drop(manifest);
+        let (_, catalog) = Manifest::open(dir.path(), true).unwrap();
+        assert_eq!(
+            catalog.tables.into_values().collect::<Vec<_>>(),
+            [(2, first), (2, second)]
+        );
+        assert_eq!(catalog.guard_levels, BTreeMap::from([(vec![5], 2)]));
     }
 
     #[test]
@@ -325,6 +408,7 @@ mod tests {
                 added: vec![(0, meta(1))],
                 removed: vec![],
                 watermark,
+                guards: vec![],
             })
             .unwrap();
         watermark.next_file_id = 3;
@@ -333,6 +417,7 @@ mod tests {
                 added: vec![(1, meta(2))],
                 removed: vec![(0, 1)],
                 watermark,
+                guards: vec![],
             })
             .unwrap();
         let valid_len = manifest.0.stream_position().unwrap();

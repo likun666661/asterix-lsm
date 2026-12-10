@@ -46,6 +46,7 @@ fn config(strict: bool, round_robin: bool) -> EngineConfig {
             level_size_multiplier: 3,
             target_sstable_size: 512,
             max_compaction_threads: 2,
+            policy: Default::default(),
         },
         ..EngineConfig::default()
     }

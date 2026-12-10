@@ -16,6 +16,40 @@ pub enum CompactionSelection {
     MinOverlap,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CompactionPolicy {
+    /// Partitioned leveling, using the configured SSTable selection strategy.
+    #[default]
+    Leveling,
+    /// Run-based tiering. Zero uses the level size multiplier.
+    Tiering { runs_per_level: usize },
+    /// Tiered upper levels with a single disjoint bottom run.
+    LazyLeveling { runs_per_level: usize },
+    /// Tiered upper levels and a separately configurable bottom run limit.
+    FluidLsm { k_runs: usize, z_last_runs: usize },
+    /// Partitioned tiering using deterministic key-space guards.
+    PebblesGuards {
+        max_tables_per_guard: usize,
+        guard_prob: f64,
+    },
+    /// Rank-based merging of a bounded stack of disk runs.
+    Binomial { max_components: usize },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BloomPolicy {
+    #[default]
+    Uniform,
+    Monkey {
+        avg_bits_per_key: f64,
+    },
+    ElasticBf {
+        avg_bits_per_key: f64,
+        num_slices: u8,
+        max_bits_per_key: f64,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct CompactionConfig {
     /// Total number of levels, including L0. The last level has no size limit.
@@ -29,6 +63,7 @@ pub struct CompactionConfig {
     pub strict_l0_merge_count: bool,
     pub max_compaction_threads: usize,
     pub selection: CompactionSelection,
+    pub policy: CompactionPolicy,
 }
 
 impl Default for CompactionConfig {
@@ -44,6 +79,7 @@ impl Default for CompactionConfig {
             strict_l0_merge_count: false,
             max_compaction_threads: 1,
             selection: CompactionSelection::MinOverlap,
+            policy: CompactionPolicy::Leveling,
         }
     }
 }
@@ -61,6 +97,7 @@ pub struct EngineConfig {
     pub max_imm_memtables: usize,
     pub data_block_bytes: usize,
     pub bloom_bits_per_key: u8,
+    pub bloom_policy: BloomPolicy,
     /// Decoded data block capacity, measured in bytes across all shards.
     pub block_cache_bytes: usize,
     pub block_cache_shards: usize,
@@ -93,6 +130,7 @@ impl Default for EngineConfig {
             max_imm_memtables: 1,
             data_block_bytes: 8 << 10,
             bloom_bits_per_key: 10,
+            bloom_policy: BloomPolicy::Uniform,
             block_cache_bytes: 64 << 20,
             block_cache_shards: 16,
             bg_io_bandwidth_mb_per_sec: None,
@@ -131,7 +169,7 @@ impl EngineConfig {
         if self.memtable_bytes == 0
             || self.max_imm_memtables == 0
             || !(64..=16 << 20).contains(&self.data_block_bytes)
-            || !(1..=40).contains(&self.bloom_bits_per_key)
+            || self.bloom_bits_per_key > 40
             || self.block_cache_shards == 0
             || !(2..=64).contains(&c.levels)
             || c.l0_compaction_trigger == 0
@@ -148,6 +186,34 @@ impl EngineConfig {
         {
             return Err(Error::InvalidConfig(
                 "invalid size, bandwidth, level, or trigger",
+            ));
+        }
+        let valid_compaction = match c.policy {
+            CompactionPolicy::FluidLsm { z_last_runs, .. } => z_last_runs > 0,
+            CompactionPolicy::PebblesGuards {
+                max_tables_per_guard,
+                guard_prob,
+            } => max_tables_per_guard > 0 && (0.0..=1.0).contains(&guard_prob),
+            CompactionPolicy::Binomial { max_components } => max_components > 0,
+            _ => true,
+        };
+        let valid_bloom = match self.bloom_policy {
+            BloomPolicy::Uniform => true,
+            BloomPolicy::Monkey { avg_bits_per_key } => (0.0..=32.0).contains(&avg_bits_per_key),
+            BloomPolicy::ElasticBf {
+                avg_bits_per_key,
+                num_slices,
+                max_bits_per_key,
+            } => {
+                num_slices > 0
+                    && (0.0..=32.0).contains(&max_bits_per_key)
+                    && max_bits_per_key / f64::from(num_slices) > 0.0
+                    && (0.0..=max_bits_per_key).contains(&avg_bits_per_key)
+            }
+        };
+        if !valid_compaction || !valid_bloom {
+            return Err(Error::InvalidConfig(
+                "invalid compaction or Bloom policy parameters",
             ));
         }
         Ok(())

@@ -1,4 +1,6 @@
+mod bloom_control;
 mod columnar_scan;
+pub use bloom_control::{LevelBloomStat, TableBloomStat};
 pub use columnar_scan::ColumnarScan;
 
 use std::cell::Cell;
@@ -13,6 +15,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::bitmap::{Location, Mutation};
+use crate::bloom::SlicedBloom;
 use crate::cache::{BlockCache, CacheTree};
 use crate::columnar::{LookupProjection, ProjectedValue};
 use crate::compaction::{self, Merge, Plan, Version};
@@ -28,10 +31,11 @@ use crate::memtable::{
     entry_zone,
 };
 use crate::metrics::{Counters, Stalls};
-use crate::sstable::{Builder, Table};
+use crate::sstable::{Builder, Table, TableBloom};
 use crate::wal::{self, Wal};
 use crate::{
-    BitmapConcurrencyMode, BitmapStats, EngineConfig, Error, LookupStats, MetricsSnapshot, Result,
+    BitmapConcurrencyMode, BitmapStats, BloomPolicy, EngineConfig, Error, LookupStats,
+    MetricsSnapshot, Result,
 };
 use crate::{ColumnarScanStats, ProjectedLookup};
 
@@ -467,7 +471,7 @@ impl Inner {
         Ok(())
     }
 
-    fn builder(&self) -> Result<Builder<'_>> {
+    fn builder(&self, bits_per_key: f64) -> Result<Builder<'_>> {
         let mut id = self.next_file.load(Relaxed);
         loop {
             let next = id.checked_add(1).ok_or(Error::Exhausted)?;
@@ -475,7 +479,15 @@ impl Inner {
                 .next_file
                 .compare_exchange_weak(id, next, Relaxed, Relaxed)
             {
-                Ok(_) => return Builder::new(&self.dir, id, &self.config, self.bandwidth.as_ref()),
+                Ok(_) => {
+                    return Builder::new_with_bloom_bits(
+                        &self.dir,
+                        id,
+                        &self.config,
+                        self.bandwidth.as_ref(),
+                        bits_per_key,
+                    );
+                }
                 Err(current) => id = current,
             }
         }
@@ -483,7 +495,8 @@ impl Inner {
 
     fn flush_table(&self, frozen: &Frozen) -> Result<()> {
         let started = Instant::now();
-        let mut builder = self.builder()?;
+        let bits_per_key = self.bloom_bits_for_level(0);
+        let mut builder = self.builder(bits_per_key)?;
         builder.zone(frozen.table.zone);
         for entry in frozen.table.latest() {
             builder.push(entry)?;
@@ -502,12 +515,12 @@ impl Inner {
             table.enable_bitmap()?;
         }
         let mut writer = self.write_lock.lock();
-        let (mut levels, mut watermark) = {
+        let (version, mut watermark) = {
             let state = self.state.lock();
             if let Some(error) = &state.failure {
                 return Err(Error::Background(error.clone()));
             }
-            (state.version.levels.clone(), state.watermark)
+            (Arc::clone(&state.version), state.watermark)
         };
         watermark.next_file_id = self.next_file.load(Relaxed);
         watermark.flushed_wal = frozen.wal_id;
@@ -527,7 +540,10 @@ impl Inner {
             sync_dir(&self.dir)?;
         }
         let table_id = meta.id;
+        let mut levels = version.levels.clone();
+        let new_blooms = self.prepare_elastic(std::slice::from_ref(&table))?;
         levels[0].push(table);
+        let mut next_version = version.replace_levels(levels, version.guards.clone())?;
         let bytes = meta.size + meta.inv_size;
         self.commit(
             &mut writer,
@@ -535,6 +551,7 @@ impl Inner {
                 added: vec![(0, meta)],
                 removed: vec![],
                 watermark,
+                guards: vec![],
             },
         )?;
         // Recovery uses the durable watermark if unlink fails.
@@ -549,7 +566,9 @@ impl Inner {
                 }),
             );
         }
-        state.version = Arc::new(state.version.replace_levels(levels));
+        self.install_elastic(&next_version, std::iter::empty(), new_blooms);
+        next_version.inherit_targets(&state.version);
+        state.version = Arc::new(next_version);
         state.watermark = watermark;
         state.immutable.pop_front();
         self.counters.flushed_bytes.fetch_add(bytes, Relaxed);
@@ -576,6 +595,13 @@ impl Inner {
 
     fn compact(&self, plan: &Arc<Plan>) -> Result<()> {
         let started = Instant::now();
+        let current_version = Arc::clone(&self.state.lock().version);
+        let target = plan.destination;
+        let guards = &current_version.guards[target];
+        let bits_per_key = self.bloom_bits_for_level(target);
+        let mut new_guards = Vec::new();
+        let mut previous_guard = 0;
+        let mut run_id = plan.run_id;
         let bitmap = self.config.bitmap_concurrency.is_some();
         let cache = self.config.shared_cache.as_deref();
         let mut sources: Vec<Box<dyn Iterator<Item = Result<Entry>>>> = plan
@@ -640,8 +666,18 @@ impl Inner {
             }
             for entry in batch {
                 let estimate = entry.encoded_size() + 8;
+                let guard = guards.partition_point(|guard| guard <= &entry.key);
+                let install_guard = (guard == 0 || guards[guard - 1] != entry.key)
+                    && current_version.can_install_guard(
+                        &self.config.compaction,
+                        target,
+                        &entry.key,
+                    );
                 if size > 0
-                    && size.saturating_add(estimate) > self.config.compaction.target_sstable_size
+                    && (install_guard
+                        || guard != previous_guard
+                        || size.saturating_add(estimate)
+                            > self.config.compaction.target_sstable_size)
                 {
                     let mut full = builder.take().unwrap();
                     full.zone(if bitmap { zone } else { input_zone });
@@ -650,8 +686,14 @@ impl Inner {
                     pos = 0;
                     zone = Zone::Empty;
                 }
+                if install_guard {
+                    new_guards.push((target, entry.key.clone()));
+                }
+                previous_guard = guard;
                 if builder.is_none() {
-                    builder = Some(self.builder()?);
+                    let mut next = self.builder(bits_per_key)?;
+                    next.run(&mut run_id, plan.rank);
+                    builder = Some(next);
                 }
                 if bitmap && entry.value.is_some() {
                     output_entries.push((entry.key.clone(), entry.seq, outputs.len(), pos));
@@ -690,12 +732,12 @@ impl Inner {
             }
         }
         let mut writer = self.write_lock.lock();
-        let (mut levels, watermark) = {
+        let (version, watermark) = {
             let state = self.state.lock();
             if let Some(error) = &state.failure {
                 return Err(Error::Background(error.clone()));
             }
-            (state.version.levels.clone(), state.watermark)
+            (Arc::clone(&state.version), state.watermark)
         };
         let removed = plan
             .inputs()
@@ -736,11 +778,20 @@ impl Inner {
             }
             sync_dir(&self.dir)?;
         }
-        let target = plan.destination;
+        let new_blooms = self.prepare_elastic(&tables)?;
+        let mut levels = version.levels.clone();
         levels[plan.level].retain(|table| !ids.contains(&table.meta.id));
         levels[target].retain(|table| !ids.contains(&table.meta.id));
         levels[target].extend(tables);
-        sort_level(&mut levels[target])?;
+        let mut guards = version.guards.clone();
+        if !new_guards.is_empty() {
+            for boundaries in &mut guards[target..] {
+                boundaries.extend(new_guards.iter().map(|(_, key)| key.clone()));
+                boundaries.sort_unstable();
+                boundaries.dedup();
+            }
+        }
+        let mut next_version = version.replace_levels(levels, guards)?;
 
         let watermark = Watermark {
             next_file_id: self.next_file.load(Relaxed),
@@ -758,6 +809,7 @@ impl Inner {
                 added,
                 removed,
                 watermark,
+                guards: new_guards,
             },
         )?;
         let mut state = self.state.lock();
@@ -768,7 +820,13 @@ impl Inner {
         for (_, table) in plan.inputs() {
             table.retire();
         }
-        state.version = Arc::new(state.version.replace_levels(levels));
+        self.install_elastic(
+            &next_version,
+            plan.inputs().map(|(_, table)| table),
+            new_blooms,
+        );
+        next_version.inherit_targets(&state.version);
+        state.version = Arc::new(next_version);
         state.watermark = watermark;
         state
             .compactions
@@ -929,12 +987,16 @@ impl DB {
             let tables = levels.get_mut(*level).ok_or(Error::InvalidConfig(
                 "existing table lies beyond configured levels",
             ))?;
-            tables.push(Arc::new(Table::open_with_schema(
+            let table = Table::open_with_schema(
                 &dir,
                 meta,
                 config.columnar_schema.as_ref(),
                 Arc::clone(&cache_tree),
-            )?));
+            )?;
+            if matches!(config.bloom_policy, BloomPolicy::ElasticBf { .. }) {
+                *table.bloom.write() = TableBloom::Sliced(SlicedBloom::default());
+            }
+            tables.push(Arc::new(table));
         }
         // File IDs are reserved concurrently, but L0 itself is always ordered
         // by flushed sequence. This remains true when the manifest is replayed.
@@ -945,10 +1007,18 @@ impl DB {
         {
             return Err(corrupt("overlapping L0 sequence ranges"));
         }
-        for level in &mut levels[1..] {
-            sort_level(level)?;
+        let mut guards = vec![Vec::new(); levels.len()];
+        for (key, &level) in &catalog.guard_levels {
+            if level >= levels.len() {
+                return Err(Error::InvalidConfig(
+                    "existing guard lies beyond configured levels",
+                ));
+            }
+            for boundaries in &mut guards[level..] {
+                boundaries.push(key.clone());
+            }
         }
-        let version = Arc::new(Version::new(levels));
+        let version = Arc::new(Version::new(levels, config.compaction.policy, guards)?);
         let mut wals = files
             .wals
             .iter()
@@ -1042,6 +1112,11 @@ impl DB {
                 state.last_seq,
             )?;
             db.pool_attached = true;
+        }
+        match db.inner.config.bloom_policy {
+            BloomPolicy::Uniform => {}
+            BloomPolicy::Monkey { .. } => db.rebalance_blooms()?,
+            BloomPolicy::ElasticBf { .. } => db.rebalance_elastic_blooms()?,
         }
         let inner = Arc::clone(&db.inner);
         db.workers.push(
@@ -1505,6 +1580,27 @@ impl DB {
                         }
                     }
                 } else {
+                    if !version.is_disjoint(level) {
+                        for &pos in &unresolved {
+                            for table in version.level_point_tables(level, keys[pos]) {
+                                lookup_candidate(
+                                    table,
+                                    keys[pos],
+                                    &inner.cache,
+                                    &mut stats,
+                                    None,
+                                    &mut best[pos],
+                                    projection,
+                                )?;
+                            }
+                        }
+                        unresolved.retain(|&pos| {
+                            best[pos]
+                                .as_ref()
+                                .is_none_or(|entry| entry.seq < lower_max[level])
+                        });
+                        continue;
+                    }
                     let mut slot = 0;
                     let mut cursor = crate::lookup::Cursor::new();
                     for &pos in &unresolved {
@@ -1881,7 +1977,19 @@ impl DB {
             &state.stalls,
         );
         metrics.block_reads = inner.cache_tree.reads.load(Relaxed);
+        metrics.bloom_probes = inner.cache_tree.bloom.probes.load(Relaxed);
+        metrics.bloom_negatives = inner.cache_tree.bloom.negatives.load(Relaxed);
+        metrics.bloom_false_positives = inner.cache_tree.bloom.false_positives.load(Relaxed);
         metrics
+    }
+
+    /// Reset query counters at a measurement boundary. In-flight queries can
+    /// contribute to the next window.
+    pub fn reset_read_metrics(&self) {
+        self.inner.counters.point_lookups.store(0, Relaxed);
+        self.inner.counters.range_scans.store(0, Relaxed);
+        self.inner.cache_tree.reads.store(0, Relaxed);
+        self.inner.cache_tree.bloom.reset();
     }
 
     /// Flush the current writes and join the background workers.
@@ -2018,7 +2126,7 @@ fn recover_bitmaps(
         if table.pax.is_some() {
             table.visit_pax_versions(visit)?;
         } else {
-            let mut cursor = table.full_cursor();
+            let mut cursor = table.maintenance_cursor();
             while let Some(entry) = cursor.next() {
                 let entry = entry?;
                 visit(&entry.key, entry.seq, entry.value.is_some(), cursor.ordinal);
@@ -2081,17 +2189,6 @@ fn create_directory(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(absolute.canonicalize()?)
-}
-
-fn sort_level(tables: &mut [Arc<Table>]) -> Result<()> {
-    tables.sort_unstable_by(|a, b| a.meta.min_key.cmp(&b.meta.min_key));
-    if tables
-        .windows(2)
-        .any(|pair| pair[0].meta.max_key >= pair[1].meta.min_key)
-    {
-        return Err(corrupt("overlapping tables in a partitioned level"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

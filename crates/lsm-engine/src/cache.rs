@@ -16,6 +16,7 @@ pub(crate) type BlockKey = (u64, u64, u64);
 pub(crate) struct CacheTree {
     pub id: u64,
     pub reads: AtomicU64,
+    pub bloom: crate::metrics::BloomCounters,
     pub shared: Option<Arc<BlockCache>>,
 }
 
@@ -30,6 +31,7 @@ impl CacheTree {
         Ok(Self {
             id,
             reads: AtomicU64::new(0),
+            bloom: crate::metrics::BloomCounters::default(),
             shared,
         })
     }

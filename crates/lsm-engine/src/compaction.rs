@@ -1,3 +1,5 @@
+mod policy;
+
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -8,33 +10,86 @@ use crate::bitmap::Mutation;
 
 use crate::memtable::Entry;
 use crate::sstable::Table;
-use crate::{CompactionConfig, CompactionSelection, Result};
+use crate::{CompactionConfig, CompactionPolicy, CompactionSelection, Result};
+use policy::{Routing, guard_index};
 
 #[derive(Clone)]
 pub(crate) struct Version {
     pub(crate) levels: Vec<Vec<Arc<Table>>>,
     bytes: Vec<u64>,
     targets: Option<LevelTargets>,
+    policy: CompactionPolicy,
+    routing: Vec<Routing>,
+    pub(crate) guards: Vec<Vec<Vec<u8>>>,
 }
 
 impl Version {
-    pub(crate) fn new(levels: Vec<Vec<Arc<Table>>>) -> Self {
-        let bytes = levels
+    pub(crate) fn new(
+        mut levels: Vec<Vec<Arc<Table>>>,
+        policy: CompactionPolicy,
+        guards: Vec<Vec<Vec<u8>>>,
+    ) -> Result<Self> {
+        let bytes: Vec<u64> = levels
             .iter()
             .map(|tables| tables.iter().map(|table| table.meta.size).sum())
             .collect();
-        Self {
+        let deepest = bytes
+            .iter()
+            .rposition(|&bytes| bytes > 0)
+            .unwrap_or(1)
+            .max(1);
+        let mut routing = vec![Routing::DisjointSorted];
+        for (level, tables) in levels.iter_mut().enumerate().skip(1) {
+            routing.push(Routing::build(
+                tables,
+                &guards[level],
+                policy,
+                level == deepest,
+            )?);
+        }
+        Ok(Self {
             levels,
             bytes,
             targets: None,
+            policy,
+            routing,
+            guards,
+        })
+    }
+
+    pub(crate) fn replace_levels(
+        &self,
+        levels: Vec<Vec<Arc<Table>>>,
+        guards: Vec<Vec<Vec<u8>>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            targets: self.targets,
+            ..Self::new(levels, self.policy, guards)?
+        })
+    }
+
+    pub(crate) fn inherit_targets(&mut self, current: &Self) {
+        self.targets = current.targets;
+    }
+
+    pub(crate) fn deepest(&self) -> usize {
+        self.bytes
+            .iter()
+            .rposition(|&bytes| bytes > 0)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    pub(crate) fn run_count(&self, level: usize) -> usize {
+        if level == 0 {
+            self.levels[0].len()
+        } else {
+            self.routing[level].run_count(&self.levels[level])
         }
     }
 
-    pub(crate) fn replace_levels(&self, levels: Vec<Vec<Arc<Table>>>) -> Self {
-        Self {
-            targets: self.targets,
-            ..Self::new(levels)
-        }
+    pub(crate) fn is_disjoint(&self, level: usize) -> bool {
+        matches!(self.routing[level], Routing::DisjointSorted)
     }
 
     pub(crate) fn last_level_bytes(&self) -> u64 {
@@ -46,6 +101,9 @@ impl Version {
     }
 
     pub(crate) fn adjust_targets(&mut self, effective_bytes: usize, config: &CompactionConfig) {
+        if self.policy != CompactionPolicy::Leveling {
+            return;
+        }
         let mut first = self.first_level();
         let l1 = (effective_bytes as u64).saturating_mul(u64::from(config.level_size_multiplier));
         while first > 1 && self.bytes[first] > l1 {
@@ -106,7 +164,11 @@ impl Version {
     }
 
     pub(crate) fn needs_compaction(&self, config: &CompactionConfig) -> bool {
-        self.scores(config).next().is_some()
+        if self.policy == CompactionPolicy::Leveling {
+            self.scores(config).next().is_some()
+        } else {
+            policy::pick(self, config).is_some()
+        }
     }
 
     pub(crate) fn pending_bytes(&self, config: &CompactionConfig) -> u64 {
@@ -119,40 +181,109 @@ impl Version {
     }
 
     pub(crate) fn higher_debt(&self, config: &CompactionConfig) -> u64 {
+        if self.policy != CompactionPolicy::Leveling {
+            return policy::pick(self, config)
+                .filter(|plan| plan.level > 0)
+                .map_or(0, |plan| {
+                    plan.source.iter().map(|table| table.meta.size).sum()
+                });
+        }
         (1..self.levels.len() - 1)
             .map(|level| self.bytes[level].saturating_sub(self.level_limit(level, config)))
             .fold(0, u64::saturating_add)
     }
 
     pub(crate) fn point_tables(&self, key: &[u8]) -> impl Iterator<Item = &Arc<Table>> {
-        self.levels[0]
-            .iter()
-            .rev()
-            .chain(self.levels[1..].iter().filter_map(move |level| {
-                let index = level.partition_point(|table| table.meta.max_key.as_slice() < key);
-                level
-                    .get(index)
-                    .filter(|table| table.meta.min_key.as_slice() <= key)
-            }))
+        self.levels[0].iter().rev().chain(
+            (1..self.levels.len()).flat_map(move |level| self.level_point_tables(level, key)),
+        )
     }
 
-    pub(crate) fn range_tables(
+    pub(crate) fn level_point_tables(
         &self,
-        start: &[u8],
-        end: &[u8],
+        level: usize,
+        key: &[u8],
     ) -> impl Iterator<Item = &Arc<Table>> {
+        let (runs, bucket, disjoint) = match &self.routing[level] {
+            Routing::DisjointSorted => (&[][..], &[][..], &self.levels[level][..]),
+            Routing::OverlappingRuns(runs) => (&runs[..], &[][..], &[][..]),
+            Routing::GuardedPartitions(buckets) => (
+                &[][..],
+                &buckets[guard_index(&self.guards[level], key)][..],
+                &[][..],
+            ),
+        };
+        find_in_run(disjoint, key)
+            .into_iter()
+            .chain(runs.iter().filter_map(move |run| find_in_run(run, key)))
+            .chain(
+                bucket
+                    .iter()
+                    .filter(move |table| table.meta.overlaps(key, key)),
+            )
+    }
+
+    pub(crate) fn range_tables<'a>(
+        &'a self,
+        start: &'a [u8],
+        end: &'a [u8],
+    ) -> impl Iterator<Item = &'a Arc<Table>> {
+        let overlaps = move |table: &&Arc<Table>| {
+            table.meta.min_key.as_slice() < end && table.meta.max_key.as_slice() >= start
+        };
         self.levels[0]
             .iter()
-            .filter(move |table| {
-                table.meta.min_key.as_slice() < end && table.meta.max_key.as_slice() >= start
-            })
-            .chain(self.levels[1..].iter().flat_map(move |level| {
-                let first = level.partition_point(|table| table.meta.max_key.as_slice() < start);
-                level[first..]
-                    .iter()
-                    .take_while(move |table| table.meta.min_key.as_slice() < end)
+            .filter(overlaps)
+            .chain((1..self.levels.len()).flat_map(move |level| {
+                let (runs, buckets, disjoint) = match &self.routing[level] {
+                    Routing::DisjointSorted => (&[][..], &[][..], &self.levels[level][..]),
+                    Routing::OverlappingRuns(runs) => (&runs[..], &[][..], &[][..]),
+                    Routing::GuardedPartitions(buckets) => {
+                        let guards = &self.guards[level];
+                        let first = guard_index(guards, start);
+                        let last = guards.partition_point(|guard| guard.as_slice() < end);
+                        (&[][..], &buckets[first..first.max(last + 1)], &[][..])
+                    }
+                };
+                range_in_run(disjoint, start, end)
+                    .chain(
+                        runs.iter()
+                            .flat_map(move |run| range_in_run(run, start, end)),
+                    )
+                    .chain(buckets.iter().flatten().filter(overlaps))
             }))
     }
+}
+
+fn find_in_run<'a>(tables: &'a [Arc<Table>], key: &[u8]) -> Option<&'a Arc<Table>> {
+    let index = tables.partition_point(|table| table.meta.max_key.as_slice() < key);
+    tables
+        .get(index)
+        .filter(|table| table.meta.min_key.as_slice() <= key)
+}
+
+fn range_in_run<'a>(
+    tables: &'a [Arc<Table>],
+    start: &[u8],
+    end: &'a [u8],
+) -> impl Iterator<Item = &'a Arc<Table>> {
+    let first = tables.partition_point(|table| table.meta.max_key.as_slice() < start);
+    tables[first..]
+        .iter()
+        .take_while(move |table| table.meta.min_key.as_slice() < end)
+}
+
+fn validate_disjoint(tables: &mut [Arc<Table>]) -> Result<()> {
+    tables.sort_unstable_by(|a, b| a.meta.min_key.cmp(&b.meta.min_key));
+    if tables
+        .windows(2)
+        .any(|pair| pair[0].meta.max_key >= pair[1].meta.min_key)
+    {
+        return Err(crate::error::corrupt(
+            "overlapping tables in a disjoint run",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -166,6 +297,8 @@ pub(crate) struct Plan {
     pub(crate) destination: usize,
     pub(crate) source: Vec<Arc<Table>>,
     pub(crate) target: Vec<Arc<Table>>,
+    pub(crate) run_id: Option<u64>,
+    pub(crate) rank: u32,
     start: Vec<u8>,
     end: Vec<u8>,
     pub(crate) side: Mutex<Vec<Mutation>>,
@@ -173,6 +306,24 @@ pub(crate) struct Plan {
 
 impl Plan {
     fn new(version: &Version, level: usize, source: Vec<Arc<Table>>) -> Self {
+        Self::for_destination(
+            version,
+            level,
+            (level + 1).max(version.first_level()),
+            source,
+            true,
+            0,
+        )
+    }
+
+    fn for_destination(
+        version: &Version,
+        level: usize,
+        destination: usize,
+        source: Vec<Arc<Table>>,
+        overlap: bool,
+        rank: u32,
+    ) -> Self {
         let start = &source
             .iter()
             .min_by_key(|table| &table.meta.min_key)
@@ -185,14 +336,22 @@ impl Plan {
             .unwrap()
             .meta
             .max_key;
-        let destination = (level + 1).max(version.first_level());
         let target_level = &version.levels[destination];
-        let first = target_level.partition_point(|table| &table.meta.max_key < start);
-        let target = target_level[first..]
-            .iter()
-            .take_while(|table| &table.meta.min_key <= end)
-            .cloned()
-            .collect::<Vec<_>>();
+        let target = if overlap {
+            let first = target_level.partition_point(|table| &table.meta.max_key < start);
+            target_level[first..]
+                .iter()
+                .take_while(|table| &table.meta.min_key <= end)
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let run_id = if overlap && version.policy != CompactionPolicy::Leveling {
+            target_level.first().map(|table| table.meta.run_id)
+        } else {
+            None
+        };
         let start = target
             .first()
             .map_or(start, |first| start.min(&first.meta.min_key))
@@ -206,6 +365,8 @@ impl Plan {
             destination,
             source,
             target,
+            run_id,
+            rank,
             start,
             end,
             side: Mutex::default(),
@@ -245,6 +406,13 @@ pub(crate) fn pick(
     in_progress: &[Arc<Plan>],
     round_robin: &mut [Option<Vec<u8>>],
 ) -> Option<Plan> {
+    if config.policy != CompactionPolicy::Leveling {
+        return if in_progress.is_empty() {
+            policy::pick(version, config)
+        } else {
+            None
+        };
+    }
     let mut scores: Vec<_> = version.scores(config).collect();
     scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -374,12 +542,17 @@ mod tests {
             }
             Arc::new(Table::open(dir.path(), &builder.finish().unwrap()).unwrap())
         };
-        let version = Version::new(vec![
-            vec![],
-            vec![table(1, [1, 2]), table(2, [9, 10])],
-            vec![table(3, [1, 4]), table(4, [8, 10])],
-            vec![],
-        ]);
+        let version = Version::new(
+            vec![
+                vec![],
+                vec![table(1, [1, 2]), table(2, [9, 10])],
+                vec![table(3, [1, 4]), table(4, [8, 10])],
+                vec![],
+            ],
+            config.compaction.policy,
+            vec![Vec::new(); 4],
+        )
+        .unwrap();
         let mut cursors = vec![None; 4];
         let first = Arc::new(pick(&version, &config.compaction, &[], &mut cursors).unwrap());
         assert_eq!(first.level, 1);

@@ -30,13 +30,18 @@ pub use memory_pool::{FlushPolicy, TreeMemoryStats, WriteMemoryPool};
 pub use tuner::{Derivatives, MemoryTuner, TreeCost, TunerConfig, TuningDecision, TuningReason};
 
 pub use bitmap::{BitmapConcurrencyMode, BitmapStats};
+pub use bloom::monkey_bits_per_level;
 pub use columnar::{
     ColumnChunk, ColumnType, ColumnarBatch, ColumnarScanOptions, ColumnarScanStats, ColumnarSchema,
     PRIMARY_KEY_COLUMN, ProjectedLookup, ProjectedValue, SEQUENCE_COLUMN,
 };
-pub use config::{CompactionConfig, CompactionSelection, EngineConfig, FlowControlPolicy};
+pub use config::{
+    BloomPolicy, CompactionConfig, CompactionPolicy, CompactionSelection, EngineConfig,
+    FlowControlPolicy,
+};
 pub use db::{
-    BatchWrite, ColumnarScan, CompactionFilter, DB, KeyValue, LookupResult, VersionedRow,
+    BatchWrite, ColumnarScan, CompactionFilter, DB, KeyValue, LevelBloomStat, LookupResult,
+    TableBloomStat, VersionedRow,
 };
 pub use error::{Error, Result};
 pub use filter::{FilterScanMode, ScanStats};

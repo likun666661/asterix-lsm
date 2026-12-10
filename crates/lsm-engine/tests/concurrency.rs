@@ -58,6 +58,7 @@ fn run(policy: FlowControlPolicy, selection: CompactionSelection, strict: bool) 
             strict_l0_merge_count: strict,
             max_compaction_threads: 4,
             selection,
+            policy: Default::default(),
         },
         ..EngineConfig::default()
     };

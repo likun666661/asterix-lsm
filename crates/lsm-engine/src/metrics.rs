@@ -15,7 +15,14 @@ pub struct MetricsSnapshot {
     pub flushes: u64,
     pub compactions: u64,
     pub compaction_time: Duration,
+    /// Query data blocks read from the file, including cache misses and bypasses.
     pub block_reads: u64,
+    pub sstable_bytes: u64,
+    pub live_entries_in_sstables: u64,
+    pub bloom_memory_bytes: u64,
+    pub bloom_probes: u64,
+    pub bloom_negatives: u64,
+    pub bloom_false_positives: u64,
     pub l0_compactions: u64,
     pub l0_compaction_input_files: u64,
     pub l0_files: usize,
@@ -34,6 +41,16 @@ pub struct MetricsSnapshot {
 }
 
 impl MetricsSnapshot {
+    /// Fraction of negative table lookups accepted by the filter.
+    pub fn bloom_fpr(&self) -> f64 {
+        let absent = self.bloom_negatives + self.bloom_false_positives;
+        if absent == 0 {
+            0.0
+        } else {
+            self.bloom_false_positives as f64 / absent as f64
+        }
+    }
+
     /// SSTable output bytes (flush plus compaction) per logical byte written.
     pub fn write_amplification(&self) -> f64 {
         if self.logical_write_bytes == 0 {
@@ -41,6 +58,21 @@ impl MetricsSnapshot {
         }
         self.flushed_bytes.saturating_add(self.compacted_bytes) as f64
             / self.logical_write_bytes as f64
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BloomCounters {
+    pub(crate) probes: AtomicU64,
+    pub(crate) negatives: AtomicU64,
+    pub(crate) false_positives: AtomicU64,
+}
+
+impl BloomCounters {
+    pub(crate) fn reset(&self) {
+        self.probes.store(0, Relaxed);
+        self.negatives.store(0, Relaxed);
+        self.false_positives.store(0, Relaxed);
     }
 }
 
@@ -143,6 +175,27 @@ impl Counters {
             compactions: self.compactions.load(Relaxed),
             compaction_time: Duration::from_nanos(self.compaction_nanos.load(Relaxed)),
             block_reads: 0,
+            sstable_bytes: version
+                .levels
+                .iter()
+                .flatten()
+                .map(|table| table.meta.size)
+                .sum(),
+            live_entries_in_sstables: version
+                .levels
+                .iter()
+                .flatten()
+                .map(|table| table.meta.entries)
+                .sum(),
+            bloom_memory_bytes: version
+                .levels
+                .iter()
+                .flatten()
+                .map(|table| table.bloom.read().memory_bytes() as u64)
+                .sum(),
+            bloom_probes: 0,
+            bloom_negatives: 0,
+            bloom_false_positives: 0,
             l0_compactions: self.l0_compactions.load(Relaxed),
             l0_compaction_input_files: self.l0_compaction_input_files.load(Relaxed),
             l0_files: version.levels[0].len(),
