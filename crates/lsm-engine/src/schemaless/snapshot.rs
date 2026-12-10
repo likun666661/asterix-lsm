@@ -247,6 +247,7 @@ impl StoreShared {
             let path = Run::path(&self.root, level, generation);
             fs::remove_file(&path)?;
             super::inverted::remove_sidecar(&path)?;
+            super::leaf_filters::remove_sidecar(&path)?;
         }
         Ok(true)
     }
@@ -536,12 +537,17 @@ impl SnapshotStore {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with(".amax-") && name.ends_with(".tmp.inv") {
+            if name.starts_with(".amax-")
+                && [".tmp", ".tmp.inv", ".tmp.flt"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+            {
                 fs::remove_file(entry.path())?;
                 continue;
             }
             let (name, sidecar) = name
                 .strip_suffix(".inv")
+                .or_else(|| name.strip_suffix(".flt"))
                 .map_or((name, false), |name| (name, true));
             let parsed = name.strip_suffix(".amax").and_then(|name| {
                 let (level, generation) = name.split_once('-')?;
@@ -573,13 +579,12 @@ impl SnapshotStore {
                 fs::remove_file(path)?;
             }
         }
-        let mut runs = files
-            .into_iter()
-            .skip(l1.unwrap_or(0))
+        let mut runs = retained
+            .iter()
             .map(|(generation, level, path)| {
                 Ok(Run {
-                    generation,
-                    level,
+                    generation: *generation,
+                    level: *level,
                     table: Arc::new(Table::open(path, Some(Arc::clone(&cache)))?),
                     bitmap: None,
                 })
@@ -599,6 +604,9 @@ impl SnapshotStore {
             return Err(corrupt(
                 "schemaless checkpoint exceeds durable WAL generation",
             ));
+        }
+        for (_, _, path) in &files[..l1.unwrap_or(0)] {
+            fs::remove_file(path)?;
         }
         let pending_count = pending.len();
         let mut mem = (!pending.is_empty()).then(|| MemComponent::from(pending.as_slice()));

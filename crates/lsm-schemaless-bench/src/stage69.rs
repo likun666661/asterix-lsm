@@ -32,6 +32,7 @@ const OPTIONS: TableOptions = TableOptions {
     inverted_layout: lsm_engine::inverted::DictLayout::BlockFst,
     inverted_policy: lsm_engine::inverted::PostingPolicy::Hybrid3Tier,
     inverted_roaring_threshold: 2048,
+    leaf_filters: Vec::new(),
 };
 const SWEEP_ROWS: usize = 50_000;
 const SWEEP_LEAVES: usize = SWEEP_ROWS.div_ceil(LEAF_ROWS);

@@ -9,8 +9,10 @@ use datafusion::physical_plan::{ExecutionPlan, collect, execution_plan::reset_pl
 use datafusion::prelude::SessionContext;
 use lsm_engine::BlockCache;
 use lsm_engine::schemaless::{
-    Document, JsonValue, PathStep, SnapshotMode, SnapshotStore, Table, TableOptions, TableWriter,
+    Document, JsonValue, LeafFilterSpec, PathStep, PersistentFilterKind, SnapshotMode,
+    SnapshotStore, Table, TableOptions, TableWriter, VariantTag, filter_sidecar_path,
 };
+use lsm_table::schemaless_sql::SchemalessScanStats;
 use lsm_table::{
     LiveSchemalessTableProvider, SchemalessScanExec, SchemalessTableProvider,
     create_schemaless_session, create_unoptimized_schemaless_session,
@@ -32,6 +34,33 @@ fn options() -> TableOptions {
         ],
         max_leaf_rows: 2,
         ..TableOptions::default()
+    }
+}
+
+fn filter_options() -> TableOptions {
+    TableOptions {
+        leaf_filters: vec![
+            LeafFilterSpec {
+                path: vec![PathStep::field("value")],
+                value_type: VariantTag::Int64,
+                kind: PersistentFilterKind::Snarf,
+                bits_per_key: 14.0,
+            },
+            LeafFilterSpec {
+                path: vec![PathStep::field("kind")],
+                value_type: VariantTag::Str,
+                kind: PersistentFilterKind::BlockedBloom,
+                bits_per_key: 12.0,
+            },
+            LeafFilterSpec {
+                path: vec![PathStep::field("tags"), PathStep::Each],
+                value_type: VariantTag::Str,
+                kind: PersistentFilterKind::BlockedBloom,
+                bits_per_key: 12.0,
+            },
+        ],
+        max_leaf_rows: 3,
+        ..options()
     }
 }
 
@@ -86,12 +115,21 @@ async fn execute(
     context: &SessionContext,
     plan: &Arc<dyn ExecutionPlan>,
 ) -> (Vec<Vec<ScalarValue>>, Option<usize>) {
+    let (values, generation, _) = execute_stats(context, plan).await;
+    (values, generation)
+}
+
+async fn execute_stats(
+    context: &SessionContext,
+    plan: &Arc<dyn ExecutionPlan>,
+) -> (Vec<Vec<ScalarValue>>, Option<usize>, SchemalessScanStats) {
     let plan = reset_plan_states(Arc::clone(plan)).unwrap();
     let context = context.task_ctx();
     let batches = collect(Arc::clone(&plan), Arc::clone(&context))
         .await
         .unwrap();
-    let generation = scan(plan.as_ref()).unwrap().snapshot_generation(&context);
+    let scan = scan(plan.as_ref()).unwrap();
+    let generation = scan.snapshot_generation(&context);
     let values = batches
         .iter()
         .flat_map(|batch| {
@@ -104,7 +142,7 @@ async fn execute(
             })
         })
         .collect();
-    (values, generation)
+    (values, generation, scan.scan_stats(&context).unwrap())
 }
 
 async fn explain(context: &SessionContext, sql: &str) -> String {
@@ -254,19 +292,27 @@ async fn mow_full_text_is_exact_for_each_generation_during_background_compaction
         .iter()
         .map(|(&key, value)| document(key, 0, Some(value)))
         .collect();
-    build(&base_path, &base);
+    let options = filter_options();
+    let mut file = TableWriter::create_with_options(&base_path, options.clone()).unwrap();
+    file.append_parallel(&base, 4).unwrap();
+    file.finish().unwrap();
+    let orphan = root.path().join("l0-999.amax.flt");
+    let staging = root.path().join(".amax-dead-writer.tmp.flt");
+    std::fs::write(&orphan, b"orphan").unwrap();
+    std::fs::write(&staging, b"interrupted writer").unwrap();
     let base = Arc::new(Table::open(&base_path, None).unwrap());
     let cache = Arc::new(BlockCache::new(4 << 20, 8));
     let mut store = SnapshotStore::open_with_mode(
         root.path(),
-        base,
-        cache,
-        options(),
+        base.clone(),
+        cache.clone(),
+        options.clone(),
         8,
         Some(2),
         SnapshotMode::Mow,
     )
     .unwrap();
+    assert!(!orphan.exists() && !staging.exists());
 
     let expected = |model: &BTreeMap<u64, String>| {
         let mut count = 0i64;
@@ -402,6 +448,7 @@ async fn mow_full_text_is_exact_for_each_generation_during_background_compaction
     let snapshot = latest.snapshot();
     for table in &snapshot.tables {
         assert!(table.inverted().is_some());
+        assert!(table.has_leaf_filters());
         table.reset_file_reads();
     }
     assert_eq!(execute(&context, &count).await.0, generations[last].0);
@@ -413,11 +460,99 @@ async fn mow_full_text_is_exact_for_each_generation_during_background_compaction
     );
     for entry in std::fs::read_dir(root.path()).unwrap() {
         let path = entry.unwrap().path();
-        if let Some(name) = path
-            .to_str()
-            .and_then(|path| path.strip_suffix(".amax.inv"))
-        {
+        if let Some(name) = path.to_str().and_then(|path| {
+            path.strip_suffix(".amax.inv")
+                .or_else(|| path.strip_suffix(".amax.flt"))
+        }) {
             assert!(Path::new(&format!("{name}.amax")).exists());
         }
+    }
+    // Recovery must also collect retired files left by an interrupted GC.
+    let retired = root.path().join("l0-3.amax");
+    assert!(!retired.exists() && !filter_sidecar_path(&retired).exists());
+    std::fs::copy(&base_path, &retired).unwrap();
+    std::fs::copy(
+        filter_sidecar_path(&base_path),
+        filter_sidecar_path(&retired),
+    )
+    .unwrap();
+    let reopened = SnapshotStore::open_with_mode(
+        root.path(),
+        base,
+        cache,
+        options,
+        8,
+        Some(2),
+        SnapshotMode::Mow,
+    )
+    .unwrap();
+    assert_eq!(reopened.live().snapshot().generation, last);
+    assert!(!retired.exists() && !filter_sidecar_path(&retired).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_filters_prune_structured_and_hybrid_sql_before_data_or_postings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filtered.amax");
+    let mut docs = Vec::new();
+    for leaf in 0..20 {
+        for slot in 0..3 {
+            let (value, kind) = match slot {
+                0 => (-20_000 + leaf, "a"),
+                1 => (20_000 + leaf, "z"),
+                _ if leaf < 2 => (leaf, "match"),
+                _ => (-20_000 + leaf, "a"),
+            };
+            let raw = format!(
+                r#"{{"value":{value},"kind":"{kind}","tags":["a","{kind}","z"],"message":"disk error"}}"#
+            );
+            docs.push(document(docs.len() as u64, 0, Some(&raw)));
+        }
+    }
+    let mut writer = TableWriter::create_with_options(&path, filter_options()).unwrap();
+    writer.append_parallel(&docs, 8).unwrap();
+    writer.finish().unwrap();
+    let full = Arc::new(Table::open(&path, None).unwrap());
+    let zone = Arc::new(Table::open_without_filters(&path, None).unwrap());
+    let filtered = session(&full, true);
+    let ablation = session(&zone, true);
+    let raw = session(&zone, false);
+    let between = "json_get_i64(_doc, '$.value') BETWEEN -1 AND 2";
+    let equality = "json_get_str(_doc, '$.kind') = 'match'";
+    let contains = "json_contains_str(_doc, '$.tags[]', 'match')";
+    let empty = "json_get_i64(_doc, '$.value') BETWEEN -8000 AND -7000";
+    for (predicate, count, hybrid) in [
+        (between.to_owned(), 2, false),
+        (equality.to_owned(), 2, false),
+        (contains.to_owned(), 2, false),
+        (format!("{FILTER} AND {between}"), 2, true),
+        (format!("{FILTER} AND {equality}"), 2, true),
+        (format!("{FILTER} AND {empty}"), 0, true),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM logs WHERE {predicate}");
+        full.reset_file_reads();
+        let (answer, _, stats) = execute_stats(&filtered, &plan(&filtered, &sql).await).await;
+        assert_eq!(answer, vec![vec![ScalarValue::Int64(Some(count))]], "{sql}");
+        assert_eq!(answer, execute(&raw, &plan(&raw, &sql).await).await.0);
+        let (without, _, zone_stats) = execute_stats(&ablation, &plan(&ablation, &sql).await).await;
+        assert_eq!(answer, without);
+        assert_eq!(stats.leaves_total, 20);
+        assert!(stats.filter_pruned_leaves > 0, "{sql}: {stats:?}");
+        assert_eq!(zone_stats.filter_pruned_leaves, 0);
+        if hybrid {
+            assert!(stats.leaves_scanned <= 2, "{sql}: {stats:?}");
+            assert_eq!(stats.inv_bytes_read, 0);
+            assert!(zone_stats.inv_bytes_read > 0, "{sql}: {zone_stats:?}");
+        }
+        if count == 0 {
+            assert_eq!(stats.leaves_scanned, 0);
+            assert_eq!(full.file_reads(), (0, 0));
+        }
+        assert!(explain(&filtered, &sql).await.contains("leaf_filters=true"));
+        assert!(
+            explain(&ablation, &sql)
+                .await
+                .contains("leaf_filters=false")
+        );
     }
 }

@@ -26,7 +26,7 @@ use futures::stream;
 use lsm_engine::inverted::{InvertedIndexStats, InvertedQuery};
 use lsm_engine::schemaless::{
     CellRef, ComponentSnapshot, FlatBytes, JsonValue, Leaf, LeafMask, LiveLeafRows,
-    MAX_LEAF_ROWS_LIMIT, MemComponent, PathStep, TypedColumn, TypedPath, TypedProjection,
+    MAX_LEAF_ROWS_LIMIT, MemComponent, PathStep, Table, TypedColumn, TypedPath, TypedProjection,
     TypedValues, VariantTag, retain_ordinals, tokenize_ascii_alnum, tokenize_json_path,
 };
 use parking_lot::Mutex;
@@ -213,6 +213,25 @@ impl PushedPredicate {
         }
     }
 
+    fn may_match_in_table(&self, table: &Table, leaf: usize) -> bool {
+        match self {
+            Self::Int64Range { path, low, high } => {
+                table.may_contain_int_leaf(leaf, path, Some(*low), Some(*high))
+            }
+            Self::StrEq { path, value } | Self::StrContains { path, value } => {
+                table.may_contain_str_leaf(leaf, path, value)
+            }
+            Self::StrNonEmpty { .. } | Self::TextMatch { .. } => true,
+        }
+    }
+
+    fn prunes_leaves(&self) -> bool {
+        matches!(
+            self,
+            Self::Int64Range { .. } | Self::StrEq { .. } | Self::StrContains { .. }
+        )
+    }
+
     fn select(&self, leaf: &Leaf, selected: Option<&[u16]>) -> lsm_engine::Result<Vec<u16>> {
         match self {
             Self::Int64Range { path, low, high } => {
@@ -264,6 +283,7 @@ pub struct SchemalessScanStats {
     pub leaves_scanned: usize,
     pub leaves_total: usize,
     pub inv_bytes_read: u64,
+    pub filter_pruned_leaves: usize,
 }
 
 #[derive(Default)]
@@ -280,6 +300,7 @@ struct ScanWork {
     covered: Vec<Vec<bool>>,
     leaves_total: usize,
     inv_bytes_read: u64,
+    filter_pruned_leaves: usize,
 }
 
 struct LeafWork {
@@ -324,6 +345,31 @@ impl SchemalessScanExec {
         ));
         // Evaluate fixed-width comparisons before touching text payloads.
         filters.sort_by_key(|filter| !matches!(filter, PushedPredicate::Int64Range { .. }));
+        // DataFusion can split BETWEEN into two comparisons. Probe the
+        // intersection so SNARF can rule out windows inside a zone map.
+        let mut ranges = std::collections::HashMap::new();
+        filters.retain(|filter| {
+            if let PushedPredicate::Int64Range { path, low, high } = filter {
+                use std::collections::hash_map::Entry;
+                match ranges.entry(path.clone()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert((*low, *high));
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let range = entry.get_mut();
+                        range.0 = range.0.max(*low);
+                        range.1 = range.1.min(*high);
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        for filter in &mut filters {
+            if let PushedPredicate::Int64Range { path, low, high } = filter {
+                (*low, *high) = ranges[path];
+            }
+        }
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
             Partitioning::UnknownPartitioning(partitions),
@@ -373,6 +419,7 @@ impl SchemalessScanExec {
             leaves_scanned: execution.leaves_scanned.load(Ordering::Relaxed),
             leaves_total: work.leaves_total,
             inv_bytes_read: work.inv_bytes_read,
+            filter_pruned_leaves: work.filter_pruned_leaves,
         })
     }
 
@@ -439,26 +486,38 @@ impl DisplayAs for SchemalessScanExec {
             .projection
             .iter()
             .any(|column| matches!(column, SchemalessProjection::RawDoc));
-        let leaves = match &self.source.input {
-            ScanInput::Settled(table) => table.leaves().len().to_string(),
-            ScanInput::Live(live) if live.snapshot().mow_bitmaps.is_some() => "live (MOW)".into(),
-            ScanInput::Live(_) => "live (LazyBatched)".into(),
+        let snapshot = match &self.source.input {
+            ScanInput::Settled(_) => None,
+            ScanInput::Live(live) => Some(live.snapshot()),
+        };
+        let (leaves, tables) = match &self.source.input {
+            ScanInput::Settled(table) => (
+                table.leaves().len().to_string(),
+                std::slice::from_ref(table),
+            ),
+            ScanInput::Live(_) => {
+                let snapshot = snapshot.as_ref().unwrap();
+                let mode = if snapshot.mow_bitmaps.is_some() {
+                    "live (MOW)"
+                } else {
+                    "live (LazyBatched)"
+                };
+                (mode.into(), snapshot.tables.as_slice())
+            }
         };
         let text = self.source.text_filters();
-        let indexed = |table: &lsm_engine::schemaless::Table| {
+        let indexed = |table: &Arc<Table>| {
             table.inverted().is_some_and(|index| {
                 text.iter()
                     .any(|(_, (path, _))| index.reader(path).is_some())
             })
         };
-        let inverted_index = match &self.source.input {
-            ScanInput::Settled(table) => indexed(table),
-            ScanInput::Live(live) => live.snapshot().tables.iter().any(|table| indexed(table)),
-        };
+        let inverted_index = tables.iter().any(indexed);
+        let leaf_filters = tables.iter().any(|table| table.has_leaf_filters());
         let text_predicates: Vec<_> = text.into_iter().map(|(_, predicate)| predicate).collect();
         write!(
             f,
-            "SchemalessScanExec: leaves={leaves}, partitions={}, projected_paths={paths:?}, pushed_filters={:?}, materialize_doc={materialize_doc}, page_zero_type_summary={}, dictionary_paths={dictionaries:?}, inverted_index={inverted_index}, text_predicates={text_predicates:?}",
+            "SchemalessScanExec: leaves={leaves}, partitions={}, projected_paths={paths:?}, pushed_filters={:?}, materialize_doc={materialize_doc}, page_zero_type_summary={}, dictionary_paths={dictionaries:?}, inverted_index={inverted_index}, leaf_filters={leaf_filters}, text_predicates={text_predicates:?}",
             self.properties.partitioning.partition_count(),
             self.source.filters,
             self.source.type_summary
@@ -574,13 +633,41 @@ impl ScanSource {
             .transpose()?;
         let text = self.text_filters();
         let predicates: Vec<_> = text.iter().map(|&(_, predicate)| predicate).collect();
+        let hybrid =
+            !predicates.is_empty() && self.filters.iter().any(PushedPredicate::prunes_leaves);
         let mut stats = InvertedIndexStats::default();
         let mut leaves = Vec::new();
         let mut coverage = Vec::with_capacity(tables.len());
+        let mut filter_pruned_leaves = 0;
         for (run, table) in tables.iter().enumerate() {
             let bitmap = bitmaps.map(|bitmaps| bitmaps[run].as_ref());
             let mut covered = vec![false; self.filters.len()];
-            let hits = if predicates.is_empty() {
+            let mut check_leaf = |index: usize| {
+                let survives = self
+                    .filters
+                    .iter()
+                    .all(|filter| filter.may_match_in_table(table, index));
+                if !survives
+                    && table.has_leaf_filters()
+                    && self
+                        .filters
+                        .iter()
+                        .all(|filter| filter.may_match(&table.leaves()[index]))
+                {
+                    filter_pruned_leaves += 1;
+                }
+                survives
+            };
+            let survivors = hybrid.then(|| {
+                (0..table.leaves().len())
+                    .map(&mut check_leaf)
+                    .collect::<Vec<_>>()
+            });
+            let bypass_inverted = survivors.as_ref().is_some_and(|survivors| {
+                let count = survivors.iter().filter(|&&keep| keep).take(3).count();
+                count == 0 || (count <= 2 && table.leaves().len() >= 16)
+            });
+            let hits = if predicates.is_empty() || bypass_inverted {
                 None
             } else {
                 let (hits, coverage) = table
@@ -593,10 +680,10 @@ impl ScanSource {
             };
             let count_only = self.projection.is_empty() && covered.iter().all(|&covered| covered);
             coverage.push(covered);
-            let may_match = |index: usize| {
-                self.filters
-                    .iter()
-                    .all(|filter| filter.may_match(&table.leaves()[index]))
+            let mut may_match = |index: usize| {
+                survivors
+                    .as_ref()
+                    .map_or_else(|| check_leaf(index), |keep| keep[index])
             };
             if let Some(hits) = hits {
                 let mut count = 0;
@@ -663,6 +750,7 @@ impl ScanSource {
             covered: coverage,
             leaves_total,
             inv_bytes_read: stats.pst_bytes_read + stats.dict_bytes_read,
+            filter_pruned_leaves,
         })
     }
 

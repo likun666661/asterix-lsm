@@ -15,6 +15,9 @@ use super::blob::BlobStore;
 use super::codec::{self, DecodePage, Encoding, LevelEncoding};
 use super::inverted::{self, Builders, SchemalessInvertedIndex, inverted_sidecar_path};
 use super::key_seq::KeySeqBlock;
+use super::leaf_filters::{
+    self, FilterBuilder, LeafFilterSpec, TableFilterBundle, filter_sidecar_path,
+};
 use super::overflow::OverflowIndex;
 use super::schema::StepRef;
 use super::shared::{self, MAX_BUCKET_RAW, SHARED_BUCKETS, SharedBucket};
@@ -133,6 +136,7 @@ pub struct TableOptions {
     pub inverted_layout: DictLayout,
     pub inverted_policy: PostingPolicy,
     pub inverted_roaring_threshold: u32,
+    pub leaf_filters: Vec<LeafFilterSpec>,
 }
 
 impl Default for TableOptions {
@@ -150,6 +154,7 @@ impl Default for TableOptions {
             inverted_layout: DictLayout::BlockFst,
             inverted_policy: PostingPolicy::Hybrid3Tier,
             inverted_roaring_threshold: 2048,
+            leaf_filters: Vec::new(),
         }
     }
 }
@@ -385,6 +390,7 @@ pub struct CloudReadOptions {
     pub use_meta_bundle: bool,
     pub coalesce: CoalesceMode,
     pub load_inverted: bool,
+    pub load_leaf_filters: bool,
 }
 
 impl Default for CloudReadOptions {
@@ -393,6 +399,7 @@ impl Default for CloudReadOptions {
             use_meta_bundle: true,
             coalesce: CoalesceMode::Megapage,
             load_inverted: true,
+            load_leaf_filters: true,
         }
     }
 }
@@ -940,12 +947,23 @@ pub struct Table {
     pub(super) bitmap: Arc<MutableBitmap>,
     bytes: u64,
     inverted: Option<SchemalessInvertedIndex>,
+    leaf_filters: Option<TableFilterBundle>,
 }
 
 impl Table {
     pub fn open(path: impl AsRef<Path>, cache: Option<Arc<BlockCache>>) -> Result<Self> {
         let path = path.as_ref();
-        let mut table = Self::open_without_inverted(path, cache)?;
+        let mut table = Self::open_without_filters(path, cache)?;
+        table.leaf_filters = TableFilterBundle::open_local(path, table.leaves.len())?;
+        Ok(table)
+    }
+
+    pub fn open_without_filters(
+        path: impl AsRef<Path>,
+        cache: Option<Arc<BlockCache>>,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let mut table = Self::open_local_data(path, cache)?;
         table.inverted = inverted::open_local(path, table.leaves())?;
         Ok(table)
     }
@@ -954,6 +972,13 @@ impl Table {
         path: impl AsRef<Path>,
         cache: Option<Arc<BlockCache>>,
     ) -> Result<Self> {
+        let path = path.as_ref();
+        let mut table = Self::open_local_data(path, cache)?;
+        table.leaf_filters = TableFilterBundle::open_local(path, table.leaves.len())?;
+        Ok(table)
+    }
+
+    fn open_local_data(path: &Path, cache: Option<Arc<BlockCache>>) -> Result<Self> {
         let file = File::open(path)?;
         let bytes = file.metadata()?.len();
         Self::open_source(
@@ -974,6 +999,16 @@ impl Table {
     ) -> Result<Self> {
         let key = key.into();
         let mut table = Self::open_blob_data(Arc::clone(&store), key.clone(), cache, options)?;
+        if options.load_leaf_filters {
+            match store.get(&format!("{key}.flt")) {
+                Ok(bytes) => {
+                    table.leaf_filters =
+                        Some(TableFilterBundle::decode(&bytes, table.leaves.len())?)
+                }
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         if options.load_inverted {
             let key = format!("{key}.inv");
             if store.exists(&key)? {
@@ -1074,11 +1109,45 @@ impl Table {
             bytes,
             bitmap,
             inverted: None,
+            leaf_filters: None,
         })
     }
 
     pub fn inverted(&self) -> Option<&SchemalessInvertedIndex> {
         self.inverted.as_ref()
+    }
+
+    pub fn leaf_filters(&self) -> Option<&TableFilterBundle> {
+        self.leaf_filters.as_ref()
+    }
+
+    pub fn has_leaf_filters(&self) -> bool {
+        self.leaf_filters.is_some()
+    }
+
+    pub fn filter_bytes(&self) -> usize {
+        self.leaf_filters().map_or(0, TableFilterBundle::file_bytes)
+    }
+
+    pub fn may_contain_int_leaf(
+        &self,
+        leaf: usize,
+        path: &[PathStep],
+        low: Option<i64>,
+        high: Option<i64>,
+    ) -> bool {
+        self.leaves[leaf].zero.may_contain_int(path, low, high)
+            && self.leaf_filters().is_none_or(|bundle| {
+                low.zip(high)
+                    .is_none_or(|(low, high)| bundle.may_contain_int(leaf, path, low, high))
+            })
+    }
+
+    pub fn may_contain_str_leaf(&self, leaf: usize, path: &[PathStep], value: &str) -> bool {
+        self.leaves[leaf].zero.may_contain_str(path, value)
+            && self
+                .leaf_filters()
+                .is_none_or(|bundle| bundle.may_contain_str(leaf, path, value))
     }
 
     pub fn leaves(&self) -> &[Leaf] {
@@ -1271,6 +1340,7 @@ pub struct TableWriter {
     version: Version,
     failed: bool,
     inverted: Builders,
+    leaf_filters: FilterBuilder,
     leaf_count: u32,
 }
 
@@ -1332,6 +1402,7 @@ impl TableWriter {
             return Err(Error::InvalidConfig("invalid schemaless inverted options"));
         }
         let inverted = inverted::new_builders(&options.inverted_paths);
+        let leaf_filters = FilterBuilder::new(&mut options.leaf_filters)?;
         let (version, magic) = match options.level_encoding {
             LevelEncoding::RepCoords => (Version::V3, b"ASTRSC03"),
             LevelEncoding::ArrayDelimiter if options.legacy_array_delimiter => {
@@ -1365,6 +1436,7 @@ impl TableWriter {
             version,
             failed: false,
             inverted,
+            leaf_filters,
             leaf_count: 0,
         };
         writer.file().write_all(magic)?;
@@ -1428,18 +1500,20 @@ impl TableWriter {
             let version = self.version;
             let encoded = super::parallel::parallel_map(&chunks, threads, |docs| {
                 let (rows, shredded) = Self::shred(docs, options)?;
+                let filters = FilterBuilder::build_leaf(&options.leaf_filters, &shredded)?;
                 let leaf = Self::encode_leaf(&rows, shredded, options, version, None)?;
                 let mut inverted = inverted::new_builders(&options.inverted_paths);
                 inverted::index_documents(&options.inverted_paths, &mut inverted, 0, docs);
-                Ok((rows, leaf, inverted))
+                Ok((rows, leaf, inverted, filters))
             })?;
-            for (rows, leaf, inverted) in encoded {
+            for (rows, leaf, inverted, filters) in encoded {
                 self.check_rows(&rows)?;
                 let base = self.inverted_base(rows.len())?;
                 for (builder, chunk) in self.inverted.iter_mut().zip(inverted) {
                     builder.merge_at(chunk, base);
                 }
                 self.write_leaf(&rows, leaf, false)?;
+                self.leaf_filters.append(filters);
             }
         }
         Ok(())
@@ -1482,13 +1556,16 @@ impl TableWriter {
 
     pub(crate) fn append_columns(&mut self, rows: &[RowMeta], shredded: Shredded) -> Result<()> {
         self.check_rows(rows)?;
+        let filters = FilterBuilder::build_leaf(&self.options.leaf_filters, &shredded)?;
         let cache = self.options.write_cache.clone();
         let mut lease = cache
             .as_ref()
             .map(|cache| cache.confiscate(0))
             .transpose()?;
         let leaf = Self::encode_leaf(rows, shredded, &self.options, self.version, lease.as_mut())?;
-        self.write_leaf(rows, leaf, lease.is_some())
+        self.write_leaf(rows, leaf, lease.is_some())?;
+        self.leaf_filters.append(filters);
+        Ok(())
     }
 
     fn check_rows(&self, rows: &[RowMeta]) -> Result<()> {
@@ -1700,8 +1777,8 @@ impl TableWriter {
             self.file().flush()?;
         }
         self.rows += rows.len() as u64;
-        if !self.inverted.is_empty() {
-            self.leaf_count += 1;
+        if !self.inverted.is_empty() || !self.options.leaf_filters.is_empty() {
+            self.leaf_count = self.leaf_count.checked_add(1).ok_or(Error::Exhausted)?;
         }
         self.bytes += 8 + zero.len() as u64 + payload_bytes;
         self.last_key = rows.last().map(|r| r.key.clone());
@@ -1741,32 +1818,65 @@ impl TableWriter {
         file.write_all(&self.bytes.to_le_bytes())?;
         file.flush()?;
         file.get_ref().sync_all()?;
-        let sidecar = if self.inverted.is_empty() {
-            None
-        } else {
-            let temp = inverted_sidecar_path(&self.temp);
+        let has_inverted = !self.inverted.is_empty();
+        if has_inverted {
             inverted::write_sidecar(
-                &temp,
+                &inverted_sidecar_path(&self.temp),
                 self.rows as u32,
                 self.leaf_count,
                 &self.options,
                 std::mem::take(&mut self.inverted),
             )?;
-            Some(temp)
+        }
+        let has_filters = !self.options.leaf_filters.is_empty();
+        if has_filters {
+            self.leaf_filters
+                .write(&self.temp, &self.options.leaf_filters, self.leaf_count)?;
+        }
+
+        // The immutable AMAX name is also the recovery checkpoint. Install
+        // sidecars first, excluding competing writers only during publication.
+        let directory = File::open(parent(&self.path))?;
+        directory.lock()?;
+        match self.path.symlink_metadata() {
+            Ok(_) => return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let install = || -> Result<()> {
+            let inverted = install_sidecar(inverted_sidecar_path, &self, has_inverted)?;
+            let filters = install_sidecar(filter_sidecar_path, &self, has_filters)?;
+            if inverted || filters {
+                directory.sync_all()?;
+            }
+            fs::hard_link(&self.temp, &self.path)?;
+            Ok(())
         };
-        // Install without replacing an existing immutable run.
-        fs::hard_link(&self.temp, &self.path)?;
-        let install = match sidecar {
-            Some(temp) => fs::rename(temp, inverted_sidecar_path(&self.path)).map_err(Error::from),
-            None => inverted::remove_sidecar(&self.path),
-        };
-        if let Err(error) = install {
-            let _ = fs::remove_file(&self.path);
+        if let Err(error) = install() {
+            let _ = inverted::remove_sidecar(&self.path);
+            let _ = leaf_filters::remove_sidecar(&self.path);
             return Err(error);
         }
         fs::remove_file(&self.temp)?;
-        File::open(parent(&self.path))?.sync_all()?;
+        directory.sync_all()?;
         Ok(())
+    }
+}
+
+fn install_sidecar(
+    path: fn(&Path) -> PathBuf,
+    writer: &TableWriter,
+    enabled: bool,
+) -> Result<bool> {
+    let target = path(&writer.path);
+    if enabled {
+        fs::rename(path(&writer.temp), target)?;
+        return Ok(true);
+    }
+    match fs::remove_file(target) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1775,6 +1885,9 @@ impl Drop for TableWriter {
         let _ = fs::remove_file(&self.temp);
         if !self.options.inverted_paths.is_empty() {
             let _ = inverted::remove_sidecar(&self.temp);
+        }
+        if !self.options.leaf_filters.is_empty() {
+            let _ = leaf_filters::remove_sidecar(&self.temp);
         }
     }
 }

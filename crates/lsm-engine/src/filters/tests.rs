@@ -362,3 +362,58 @@ proptest::proptest! {
         }
     }
 }
+
+#[test]
+fn persistent_bloom_and_snarf_codecs_validate_payloads() {
+    use crate::format::Decoder;
+
+    let keys: Vec<_> = (0..2049).map(|i| (i * i * 37) as u64).collect();
+    let bloom = BlockedBloom::build_u64(&keys, 12.0);
+    let snarf = Snarf::build(&keys, 14.0);
+    let mut bloom_bytes = Vec::new();
+    let mut snarf_bytes = Vec::new();
+    bloom.encode(&mut bloom_bytes);
+    snarf.encode(&mut snarf_bytes);
+    let b = BlockedBloom::decode(&mut Decoder::new(&bloom_bytes)).unwrap();
+    let s = Snarf::decode(&mut Decoder::new(&snarf_bytes)).unwrap();
+    for &key in &keys {
+        assert!(b.may_contain_u64(key));
+        assert!(s.may_contain_u64(key));
+        assert_eq!(
+            s.may_contain_range_u64(key + 1, key + 10),
+            snarf.may_contain_range_u64(key + 1, key + 10)
+        );
+    }
+    for end in [0, 4, bloom_bytes.len() - 1] {
+        assert!(BlockedBloom::decode(&mut Decoder::new(&bloom_bytes[..end])).is_err());
+    }
+    for end in [0, 4, 16, snarf_bytes.len() / 2, snarf_bytes.len() - 1] {
+        assert!(Snarf::decode(&mut Decoder::new(&snarf_bytes[..end])).is_err());
+    }
+    bloom_bytes[0] = 65;
+    assert!(BlockedBloom::decode(&mut Decoder::new(&bloom_bytes)).is_err());
+    let knots = u32::from_le_bytes(snarf_bytes[17..21].try_into().unwrap()) as usize;
+    let block = 25 + knots * 16;
+    for (offset, value) in [
+        (0, 2),
+        (block + 18, 64),
+        (block + 19, 33),
+        (block + 20, 0),
+        (block + 32, 0),
+    ] {
+        let mut malformed = snarf_bytes.clone();
+        malformed[offset] = value;
+        assert!(
+            Snarf::decode(&mut Decoder::new(&malformed)).is_err(),
+            "offset {offset}"
+        );
+    }
+    snarf_bytes.push(0);
+    assert!(Snarf::decode(&mut Decoder::new(&snarf_bytes)).is_err());
+    for keys in [&[][..], &[u64::MAX][..]] {
+        let mut payload = Vec::new();
+        Snarf::build(keys, 32.0).encode(&mut payload);
+        let filter = Snarf::decode(&mut Decoder::new(&payload)).unwrap();
+        assert_eq!(filter.may_contain_u64(u64::MAX), !keys.is_empty());
+    }
+}

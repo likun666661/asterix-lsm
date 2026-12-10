@@ -1,6 +1,7 @@
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{PointFilter, RangeFilter};
+use crate::{Result, error::corrupt, format::Decoder};
 
 #[derive(Clone, Default)]
 #[repr(align(64))]
@@ -31,6 +32,33 @@ impl BlockedBloom {
         )
     }
 
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.probes as u8);
+        out.extend_from_slice(&(self.blocks.len() as u32).to_le_bytes());
+        for block in &self.blocks {
+            for word in block.0 {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+
+    pub(crate) fn decode(input: &mut Decoder<'_>) -> Result<Self> {
+        let probes = usize::from(input.u8()?);
+        let count = input.u32()? as usize;
+        if probes > 64 || count.checked_mul(64) != Some(input.remaining_len()) {
+            return Err(corrupt("invalid BlockedBloom shape"));
+        }
+        let mut blocks = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut block = CacheLine::default();
+            for word in &mut block.0 {
+                *word = input.u64()?;
+            }
+            blocks.push(block);
+        }
+        Ok(Self { blocks, probes })
+    }
+
     pub(super) fn from_hashes(hashes: impl Iterator<Item = u64>, count: usize, bpk: f64) -> Self {
         let bpk = if bpk.is_nan() {
             8.0
@@ -59,7 +87,7 @@ impl BlockedBloom {
     fn positions(hash: u64, probes: usize) -> impl Iterator<Item = usize> {
         let start = hash as usize;
         let stride = ((hash >> 32) as usize) | 1;
-        (0..probes).map(move |i| (start.wrapping_add(i * stride)) & 511)
+        (0..probes).map(move |i| (start.wrapping_add(i.wrapping_mul(stride))) & 511)
     }
 
     pub(super) fn contains_hash(&self, hash: u64) -> bool {

@@ -3884,6 +3884,7 @@ fn blob_table_open_with_and_without_meta_bundle_matches_local_table() {
                 CloudReadOptions {
                     use_meta_bundle,
                     load_inverted: false,
+                    load_leaf_filters: false,
                     ..CloudReadOptions::default()
                 },
             )
@@ -3929,7 +3930,7 @@ fn blob_table_open_with_and_without_meta_bundle_matches_local_table() {
         Table::open_blob(store.clone(), key, None, CloudReadOptions::default()).unwrap();
         assert_eq!(
             store.take_reads(),
-            (1, 1 + 2 * local.leaves().len() as u64, 1)
+            (2, 1 + 2 * local.leaves().len() as u64, 1)
         );
 
         let mut corrupt = meta;
@@ -4088,6 +4089,7 @@ fn cloud_gap_coalescing_reduces_blob_get_range_calls() {
                 use_meta_bundle: true,
                 coalesce,
                 load_inverted: false,
+                load_leaf_filters: false,
             },
         )
         .unwrap();

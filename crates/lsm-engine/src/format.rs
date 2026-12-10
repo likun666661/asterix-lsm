@@ -127,6 +127,10 @@ impl<'a> Decoder<'a> {
         std::mem::take(&mut self.0)
     }
 
+    pub(crate) fn remaining_len(&self) -> usize {
+        self.0.len()
+    }
+
     pub(crate) fn finish(self) -> Result<()> {
         if self.0.is_empty() {
             Ok(())

@@ -39,14 +39,14 @@ const BUILD_THREADS: usize = 8;
 const SAMPLES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Corpus {
+pub(super) enum Corpus {
     Bluesky,
     Http,
     Bgl,
 }
 
 impl Corpus {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Bluesky => "bluesky",
             Self::Http => "http_logs",
@@ -70,7 +70,7 @@ impl Corpus {
         }
     }
 
-    fn text(self) -> &'static str {
+    pub(super) fn text(self) -> &'static str {
         match self {
             Self::Bluesky => "commit.record.text",
             Self::Http => "request",
@@ -78,7 +78,7 @@ impl Corpus {
         }
     }
 
-    fn options(self, inverted: bool) -> TableOptions {
+    pub(super) fn options(self, inverted: bool) -> TableOptions {
         TableOptions {
             max_leaf_rows: LEAF_ROWS,
             packing: PackingOptions {
@@ -94,7 +94,7 @@ impl Corpus {
         }
     }
 
-    fn prepare(self, jsonbench: &Path, output: &Path) -> Result<()> {
+    pub(super) fn prepare(self, jsonbench: &Path, output: &Path) -> Result<()> {
         let mut output = BufWriter::new(File::create(output)?);
         if self == Self::Bluesky {
             for row in crate::rows(jsonbench, "live-model.csv")? {
@@ -146,7 +146,10 @@ impl Corpus {
     }
 }
 
-fn visit_lines(path: &Path, mut visit: impl FnMut(u64, &str) -> Result<()>) -> Result<usize> {
+pub(super) fn visit_lines(
+    path: &Path,
+    mut visit: impl FnMut(u64, &str) -> Result<()>,
+) -> Result<usize> {
     let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut line = String::new();
     let mut count = 0;
@@ -389,7 +392,7 @@ fn build(
     })
 }
 
-fn find_scan(plan: &dyn ExecutionPlan) -> Option<&SchemalessScanExec> {
+pub(super) fn find_scan(plan: &dyn ExecutionPlan) -> Option<&SchemalessScanExec> {
     plan.downcast_ref::<SchemalessScanExec>().or_else(|| {
         plan.children()
             .into_iter()
@@ -413,7 +416,11 @@ async fn execute_sql(
     ))
 }
 
-fn sql_plan(rt: &Runtime, session: &SessionContext, sql: &str) -> Result<Arc<dyn ExecutionPlan>> {
+pub(super) fn sql_plan(
+    rt: &Runtime,
+    session: &SessionContext,
+    sql: &str,
+) -> Result<Arc<dyn ExecutionPlan>> {
     Ok(rt.block_on(async { session.sql(sql).await?.create_physical_plan().await })?)
 }
 
@@ -515,6 +522,7 @@ impl Settled {
                         leaves_scanned,
                         leaves_total: table.leaves().len(),
                         inv_bytes_read,
+                        filter_pruned_leaves: 0,
                     },
                 )
             }
@@ -527,6 +535,7 @@ impl Settled {
                         leaves_scanned: segments,
                         leaves_total: segments,
                         inv_bytes_read: 0,
+                        filter_pruned_leaves: 0,
                     },
                 )
             }

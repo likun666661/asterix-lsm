@@ -219,7 +219,9 @@ async fn disaggregated_writer_and_stateless_reader_match_over_local_blob_store()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn published_sidecars_follow_cloud_mow_generations() {
-    use lsm_engine::schemaless::PathStep;
+    use lsm_engine::schemaless::{
+        LeafFilterSpec, NvmeColumnCache, PathStep, PersistentFilterKind, VariantTag,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base.amax");
@@ -229,12 +231,18 @@ async fn published_sidecars_follow_cloud_mow_generations() {
     std::fs::create_dir(&writer_dir).unwrap();
     let options = TableOptions {
         inverted_paths: vec![vec![PathStep::field("message")]],
+        leaf_filters: vec![LeafFilterSpec {
+            path: vec![PathStep::field("time")],
+            value_type: VariantTag::Int64,
+            kind: PersistentFilterKind::Snarf,
+            bits_per_key: 14.0,
+        }],
         ..TableOptions::default()
     };
     let mut file = TableWriter::create_with_options(&base, options.clone()).unwrap();
     file.append(&[
-        doc("a", 0, Some(r#"{"message":"disk error"}"#)),
-        doc("b", 0, Some(r#"{"message":"disk notice"}"#)),
+        doc("a", 0, Some(r#"{"message":"disk error","time":-10000}"#)),
+        doc("b", 0, Some(r#"{"message":"disk notice","time":10000}"#)),
     ])
     .unwrap();
     file.finish().unwrap();
@@ -249,17 +257,49 @@ async fn published_sidecars_follow_cloud_mow_generations() {
     )
     .unwrap();
     let mut publisher = CloudSnapshotPublisher::new(origin.clone(), "workload");
-    assert_eq!(
-        publisher.publish(&base, &writer).unwrap().inverted_keys,
-        ["workload/base.amax"]
+    let published = publisher.publish(&base, &writer).unwrap();
+    assert_eq!(published.inverted_keys, ["workload/base.amax"]);
+    assert_eq!(published.filter_keys, ["workload/base.amax.flt"]);
+    let meter = Arc::new(MeteredBlobStore::new(origin.clone(), CloudProfile::LocalS3));
+    let nvme = Arc::new(
+        NvmeColumnCache::new(
+            meter.clone(),
+            dir.path().join("direct-nvme"),
+            1 << 20,
+            NvmeCachePolicy::Selective { max_admit_bytes: 0 },
+        )
+        .unwrap(),
     );
-    let reader = reader(origin.clone(), &dir.path().join("node"));
+    for (filters, requests) in [(false, 1), (true, 1), (true, 0)] {
+        meter.reset_stats();
+        let direct = Table::open_blob(
+            nvme.clone(),
+            &published.base_key,
+            None,
+            CloudReadOptions {
+                load_inverted: false,
+                load_leaf_filters: filters,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(direct.has_leaf_filters(), filters);
+        assert_eq!(meter.stats().head_calls, 0);
+        assert_eq!(meter.stats().get_calls, requests);
+        if filters && requests == 1 {
+            assert_eq!(meter.stats().get_bytes, direct.filter_bytes() as u64);
+        }
+    }
+    // A new AMAX open can attach the .flt entirely from the selective disk cache.
+    assert_eq!(meter.stats().get_calls, 0);
+    let reader = reader(meter.clone(), &dir.path().join("node"));
     reader.refresh().unwrap();
     let context = session(&reader);
     let count = async || {
         let snapshot = reader.live().snapshot();
         for table in &snapshot.tables {
             assert!(table.inverted().is_some());
+            assert!(table.has_leaf_filters());
             table.reset_file_reads();
         }
         let result = context
@@ -277,12 +317,20 @@ async fn published_sidecars_follow_cloud_mow_generations() {
         );
         ScalarValue::try_from_array(result[0].column(0), 0).unwrap()
     };
+    meter.reset_stats();
+    let empty = "SELECT COUNT(*) FROM events WHERE json_has_token(_doc, '$.message', 'ERROR') AND json_get_i64(_doc, '$.time') BETWEEN -10 AND 10";
+    let rows = context.sql(empty).await.unwrap().collect().await.unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(rows[0].column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(0))
+    );
+    assert_eq!(meter.stats().get_calls, 0);
     assert_eq!(count().await, ScalarValue::Int64(Some(1)));
     writer
         .commit(vec![
             doc("a", 1, None),
-            doc("b", 1, Some(r#"{"message":"new error"}"#)),
-            doc("c", 1, Some(r#"{"message":"disk error"}"#)),
+            doc("b", 1, Some(r#"{"message":"new error","time":-10000}"#)),
+            doc("c", 1, Some(r#"{"message":"disk error","time":10000}"#)),
         ])
         .unwrap();
     let manifest = publisher.publish(&base, &writer).unwrap();
@@ -291,7 +339,57 @@ async fn published_sidecars_follow_cloud_mow_generations() {
         ["workload/base.amax", "workload/l0-1.amax"]
     );
     assert!(origin.exists("workload/l0-1.amax.inv").unwrap());
+    assert_eq!(
+        manifest.filter_keys,
+        ["workload/base.amax.flt", "workload/l0-1.amax.flt"]
+    );
+    assert!(origin.exists("workload/l0-1.amax.flt").unwrap());
     reader.refresh().unwrap();
     assert_eq!(count().await, ScalarValue::Int64(Some(2)));
+    meter.reset_stats();
+    let rows = context.sql(empty).await.unwrap().collect().await.unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(rows[0].column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(0))
+    );
+    assert_eq!(meter.stats().get_calls, 0);
+    let raw = CloudSnapshotReader::new(
+        meter.clone(),
+        "workload",
+        1 << 20,
+        dir.path().join("ablation"),
+        1 << 20,
+        NvmeCachePolicy::All,
+        CloudReadOptions {
+            load_leaf_filters: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    raw.refresh().unwrap();
+    let snapshot = raw.live().snapshot();
+    assert!(
+        snapshot
+            .tables
+            .iter()
+            .all(|table| !table.has_leaf_filters())
+    );
+    for table in &snapshot.tables {
+        table.reset_file_reads();
+    }
+    meter.reset_stats();
+    let rows = session(&raw)
+        .sql(empty)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(rows[0].column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(0))
+    );
+    assert!(meter.stats().get_calls > 0);
+    assert!(snapshot.tables.iter().any(|table| table.file_reads().0 > 0));
     writer.finish().unwrap();
 }

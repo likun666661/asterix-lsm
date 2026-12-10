@@ -74,6 +74,7 @@ fn rustfs_s3_multipart_ranges_meta_nvme_and_manifest_refresh() -> Result<()> {
         None,
         CloudReadOptions {
             load_inverted: false,
+            load_leaf_filters: false,
             ..CloudReadOptions::default()
         },
     )?;

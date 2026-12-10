@@ -336,8 +336,18 @@ fn cloud_count_reads_only_warm_nvme_sidecar_ranges() {
         )
         .unwrap(),
     );
-    let opened =
-        || Table::open_blob(cache.clone(), key, None, CloudReadOptions::default()).unwrap();
+    let opened = || {
+        Table::open_blob(
+            cache.clone(),
+            key,
+            None,
+            CloudReadOptions {
+                load_leaf_filters: false,
+                ..CloudReadOptions::default()
+            },
+        )
+        .unwrap()
+    };
     let table = opened();
     let query = InvertedQuery::All(vec!["hello".into(), "cloud".into()]);
     assert_eq!(

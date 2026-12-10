@@ -46,6 +46,17 @@ pub fn compact_with_policy(
         }
         options.inverted_paths.push(path.to_vec());
     }
+    let mut filters = BTreeMap::new();
+    for spec in inputs
+        .iter()
+        .filter_map(|table| table.leaf_filters())
+        .flat_map(|bundle| bundle.specs())
+    {
+        filters
+            .entry((spec.path.as_slice(), spec.value_type))
+            .or_insert_with(|| spec.clone());
+    }
+    options.leaf_filters = filters.into_values().collect();
     compact_with_options(inputs, output, options)
 }
 

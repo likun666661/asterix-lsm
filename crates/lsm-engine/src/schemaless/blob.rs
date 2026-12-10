@@ -390,7 +390,7 @@ impl NvmeColumnCache {
         let id = CacheKey {
             object: xxh3_128(key.as_bytes()),
             range,
-            metadata: [".meta", ".bmap", ".json"]
+            metadata: [".meta", ".bmap", ".json", ".flt"]
                 .iter()
                 .any(|ext| key.ends_with(ext)),
         };

@@ -50,6 +50,9 @@ pub use inverted::{
 };
 pub use json::{JsonTextOperations, JsonValue, json_text_operations};
 pub use key_seq::RESTART_INTERVAL;
+pub use leaf_filters::{
+    LeafFilterSpec, PersistentFilterKind, TableFilterBundle, filter_sidecar_path,
+};
 pub use merge::{compact, compact_reassemble, compact_with_options, compact_with_policy};
 pub use reconcile::{
     ComponentStack, LiveLeafRows, LiveSelections, MemComponent, ReconcileMode, ReconcileStats,
@@ -67,6 +70,8 @@ pub use snapshot::{
 
 #[cfg(test)]
 mod inverted_tests;
+#[cfg(test)]
+mod leaf_filter_tests;
 #[cfg(test)]
 mod tests;
 

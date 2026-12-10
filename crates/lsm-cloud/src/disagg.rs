@@ -4,7 +4,7 @@ use std::sync::Arc;
 use lsm_engine::schemaless::{
     BlobStore, CloudReadOptions, ComponentSnapshot, LiveComponentStack, MowRunLayout,
     NvmeCachePolicy, NvmeColumnCache, SnapshotStore, Table, extract_meta_bundle,
-    inverted_sidecar_path, load_mow_bitmaps_from_bytes, serialize_mow_bitmaps,
+    filter_sidecar_path, inverted_sidecar_path, load_mow_bitmaps_from_bytes, serialize_mow_bitmaps,
 };
 use lsm_engine::{BlockCache, Error, Result};
 use parking_lot::Mutex;
@@ -19,6 +19,9 @@ pub struct CloudManifest {
     /// AMAX object keys with an accompanying `<key>.inv`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inverted_keys: Vec<String>,
+    /// Optional filter object keys for the base and immutable runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filter_keys: Vec<String>,
     pub mow_bmap_key: Option<String>,
     pub expected_live_docs: usize,
 }
@@ -123,11 +126,18 @@ impl CloudSnapshotPublisher {
                 .filter(|(_, table)| table.inverted().is_some())
                 .map(|(key, _)| key.clone())
                 .collect();
+            let filter_keys = std::iter::once(&base_key)
+                .chain(&run_keys)
+                .zip(&snapshot.tables)
+                .filter(|(_, table)| table.has_leaf_filters())
+                .map(|(key, _)| format!("{key}.flt"))
+                .collect();
             let manifest = CloudManifest {
                 generation,
                 base_key,
                 run_keys,
                 inverted_keys,
+                filter_keys,
                 mow_bmap_key: Some(bitmap_key.clone()),
                 expected_live_docs: snapshot.with_stack(|stack| stack.live_row_count())?,
             };
@@ -162,6 +172,13 @@ impl CloudSnapshotPublisher {
                 {
                     self.store
                         .put_file(&format!("{key}.inv"), &inverted_sidecar_path(path))?;
+                }
+                let filter_key = format!("{key}.flt");
+                if manifest.filter_keys.contains(&filter_key)
+                    && !previous.is_some_and(|previous| previous.filter_keys.contains(&filter_key))
+                {
+                    self.store
+                        .put_file(&filter_key, &filter_sidecar_path(path))?;
                 }
             }
             let bitmap = serialize_mow_bitmaps(generation, &entries, bitmaps)?;
@@ -252,12 +269,16 @@ impl CloudSnapshotReader {
         let mut tables = Vec::new();
         for key in std::iter::once(&manifest.base_key).chain(&manifest.run_keys) {
             let load_inverted = self.options.load_inverted && manifest.inverted_keys.contains(key);
+            let load_leaf_filters = self.options.load_leaf_filters
+                && manifest.filter_keys.contains(&format!("{key}.flt"));
             let reused = state.as_ref().and_then(|current| {
                 std::iter::once(&current.manifest.base_key)
                     .chain(&current.manifest.run_keys)
                     .zip(&current.snapshot.tables)
                     .find_map(|(old, table)| {
-                        (old == key && table.inverted().is_some() == load_inverted)
+                        (old == key
+                            && table.inverted().is_some() == load_inverted
+                            && table.has_leaf_filters() == load_leaf_filters)
                             .then(|| table.clone())
                     })
             });
@@ -269,6 +290,7 @@ impl CloudSnapshotReader {
                     Some(self.ram.clone()),
                     CloudReadOptions {
                         load_inverted,
+                        load_leaf_filters,
                         ..self.options
                     },
                 )?),
@@ -276,6 +298,11 @@ impl CloudSnapshotReader {
             if load_inverted && table.inverted().is_none() {
                 return Err(Error::Corruption(format!(
                     "missing cloud inverted sidecar for {key}"
+                )));
+            }
+            if load_leaf_filters && !table.has_leaf_filters() {
+                return Err(Error::Corruption(format!(
+                    "missing cloud leaf filter sidecar for {key}"
                 )));
             }
             tables.push(table);

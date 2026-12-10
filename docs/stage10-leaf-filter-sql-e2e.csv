@@ -1,0 +1,89 @@
+corpus,query,threads,mode,storage,config,median_ms,leaves_total,avg_leaves_scanned,filter_pruned_leaves,remote_gets,exact_parity
+bluesky,BSKY-LF1,1,cold,local,ZoneMap-Only (SQL),2.942542,67,67.0,0.0,0,true
+bluesky,BSKY-LF1,1,cold,local,Persistent .flt (SQL),0.20166699999999999,67,2.0,65.0,0,true
+bluesky,BSKY-LF1,1,warm,local,ZoneMap-Only (SQL),0.27954199999999996,67,67.0,0.0,0,true
+bluesky,BSKY-LF1,1,warm,local,Persistent .flt (SQL),0.063666,67,2.0,65.0,0,true
+bluesky,BSKY-LF1,1,cold,S3Standard,ZoneMap-Only (SQL),1613.40125,67,67.0,0.0,67,true
+bluesky,BSKY-LF1,1,cold,S3Standard,Persistent .flt (SQL),45.644042000000006,67,2.0,65.0,2,true
+bluesky,BSKY-LF1,1,warm,S3Standard,ZoneMap-Only (SQL),1.078709,67,67.0,0.0,0,true
+bluesky,BSKY-LF1,1,warm,S3Standard,Persistent .flt (SQL),0.141458,67,2.0,65.0,0,true
+bluesky,BSKY-LF1,8,cold,local,ZoneMap-Only (SQL),0.953958,67,67.0,0.0,0,true
+bluesky,BSKY-LF1,8,cold,local,Persistent .flt (SQL),0.307584,67,2.0,65.0,0,true
+bluesky,BSKY-LF1,8,warm,local,ZoneMap-Only (SQL),0.16458299999999998,67,67.0,0.0,0,true
+bluesky,BSKY-LF1,8,warm,local,Persistent .flt (SQL),0.121,67,2.0,65.0,0,true
+bluesky,BSKY-LF1,8,cold,S3Standard,ZoneMap-Only (SQL),211.87070799999998,67,67.0,0.0,67,true
+bluesky,BSKY-LF1,8,cold,S3Standard,Persistent .flt (SQL),26.161042,67,2.0,65.0,2,true
+bluesky,BSKY-LF1,8,warm,S3Standard,ZoneMap-Only (SQL),0.64475,67,67.0,0.0,0,true
+bluesky,BSKY-LF1,8,warm,S3Standard,Persistent .flt (SQL),0.105041,67,2.0,65.0,0,true
+bluesky,BSKY-LF2,1,cold,local,ZoneMap-Only (SQL),5.349208,67,67.0,0.0,0,true
+bluesky,BSKY-LF2,1,cold,local,Persistent .flt (SQL),2.756208,67,11.0,56.0,0,true
+bluesky,BSKY-LF2,1,warm,local,ZoneMap-Only (SQL),0.39466700000000005,67,67.0,0.0,0,true
+bluesky,BSKY-LF2,1,warm,local,Persistent .flt (SQL),0.17741600000000002,67,11.0,56.0,0,true
+bluesky,BSKY-LF2,8,cold,local,ZoneMap-Only (SQL),0.9808749999999999,67,67.0,0.0,0,true
+bluesky,BSKY-LF2,8,cold,local,Persistent .flt (SQL),0.814792,67,11.0,56.0,0,true
+bluesky,BSKY-LF2,8,warm,local,ZoneMap-Only (SQL),0.23775000000000002,67,67.0,0.0,0,true
+bluesky,BSKY-LF2,8,warm,local,Persistent .flt (SQL),0.212708,67,11.0,56.0,0,true
+bluesky,BSKY-LF3,1,cold,local,ZoneMap-Only (SQL),37.248416999999996,67,67.0,0.0,0,true
+bluesky,BSKY-LF3,1,cold,local,Persistent .flt (SQL),27.333875,67,26.0,41.0,0,true
+bluesky,BSKY-LF3,1,warm,local,ZoneMap-Only (SQL),7.849958000000001,67,67.0,0.0,0,true
+bluesky,BSKY-LF3,1,warm,local,Persistent .flt (SQL),3.797917,67,26.0,41.0,0,true
+bluesky,BSKY-LF3,8,cold,local,ZoneMap-Only (SQL),6.75375,67,67.0,0.0,0,true
+bluesky,BSKY-LF3,8,cold,local,Persistent .flt (SQL),4.998083,67,26.0,41.0,0,true
+bluesky,BSKY-LF3,8,warm,local,ZoneMap-Only (SQL),1.747,67,67.0,0.0,0,true
+bluesky,BSKY-LF3,8,warm,local,Persistent .flt (SQL),0.988792,67,26.0,41.0,0,true
+bluesky,BSKY-LF4,1,cold,local,ZoneMap-Only (SQL),22.189625,67,67.0,0.0,0,true
+bluesky,BSKY-LF4,1,cold,local,Persistent .flt (SQL),0.40691700000000003,67,1.0,66.0,0,true
+bluesky,BSKY-LF4,1,warm,local,ZoneMap-Only (SQL),3.096875,67,67.0,0.0,0,true
+bluesky,BSKY-LF4,1,warm,local,Persistent .flt (SQL),0.06525,67,1.0,66.0,0,true
+bluesky,BSKY-LF4,1,cold,S3Standard,ZoneMap-Only (SQL),1704.841292,67,67.0,0.0,67,true
+bluesky,BSKY-LF4,1,cold,S3Standard,Persistent .flt (SQL),26.02025,67,1.0,66.0,1,true
+bluesky,BSKY-LF4,1,warm,S3Standard,ZoneMap-Only (SQL),7.025791,67,67.0,0.0,0,true
+bluesky,BSKY-LF4,1,warm,S3Standard,Persistent .flt (SQL),0.45725,67,1.0,66.0,0,true
+bluesky,BSKY-LF4,8,cold,local,ZoneMap-Only (SQL),4.537917,67,67.0,0.0,0,true
+bluesky,BSKY-LF4,8,cold,local,Persistent .flt (SQL),0.410209,67,1.0,66.0,0,true
+bluesky,BSKY-LF4,8,warm,local,ZoneMap-Only (SQL),0.6547499999999999,67,67.0,0.0,0,true
+bluesky,BSKY-LF4,8,warm,local,Persistent .flt (SQL),0.099416,67,1.0,66.0,0,true
+bluesky,BSKY-LF4,8,cold,S3Standard,ZoneMap-Only (SQL),221.36937500000002,67,67.0,0.0,67,true
+bluesky,BSKY-LF4,8,cold,S3Standard,Persistent .flt (SQL),26.663708,67,1.0,66.0,1,true
+bluesky,BSKY-LF4,8,warm,S3Standard,ZoneMap-Only (SQL),1.316375,67,67.0,0.0,0,true
+bluesky,BSKY-LF4,8,warm,S3Standard,Persistent .flt (SQL),0.238917,67,1.0,66.0,0,true
+http_logs,HTTP-LF1,1,cold,local,ZoneMap-Only (SQL),65.81608299999999,181,181.0,0.0,0,true
+http_logs,HTTP-LF1,1,cold,local,Persistent .flt (SQL),0.6415000000000001,181,1.0,180.0,0,true
+http_logs,HTTP-LF1,1,warm,local,ZoneMap-Only (SQL),24.602209,181,181.0,0.0,0,true
+http_logs,HTTP-LF1,1,warm,local,Persistent .flt (SQL),0.20583400000000002,181,1.0,180.0,0,true
+http_logs,HTTP-LF1,8,cold,local,ZoneMap-Only (SQL),10.420833,181,181.0,0.0,0,true
+http_logs,HTTP-LF1,8,cold,local,Persistent .flt (SQL),0.710792,181,1.0,180.0,0,true
+http_logs,HTTP-LF1,8,warm,local,ZoneMap-Only (SQL),4.75875,181,181.0,0.0,0,true
+http_logs,HTTP-LF1,8,warm,local,Persistent .flt (SQL),0.294334,181,1.0,180.0,0,true
+http_logs,HTTP-LF2,1,cold,local,ZoneMap-Only (SQL),45.082875,181,181.0,0.0,0,true
+http_logs,HTTP-LF2,1,cold,local,Persistent .flt (SQL),0.28408300000000003,181,1.0,180.0,0,true
+http_logs,HTTP-LF2,1,warm,local,ZoneMap-Only (SQL),8.276291,181,181.0,0.0,0,true
+http_logs,HTTP-LF2,1,warm,local,Persistent .flt (SQL),0.063917,181,1.0,180.0,0,true
+http_logs,HTTP-LF2,8,cold,local,ZoneMap-Only (SQL),10.029,181,181.0,0.0,0,true
+http_logs,HTTP-LF2,8,cold,local,Persistent .flt (SQL),0.376334,181,1.0,180.0,0,true
+http_logs,HTTP-LF2,8,warm,local,ZoneMap-Only (SQL),1.6280000000000001,181,181.0,0.0,0,true
+http_logs,HTTP-LF2,8,warm,local,Persistent .flt (SQL),0.107666,181,1.0,180.0,0,true
+bgl,BGL-LF1,1,cold,local,ZoneMap-Only (SQL),95.176708,317,257.0,0.0,0,true
+bgl,BGL-LF1,1,cold,local,Persistent .flt (SQL),34.745542,317,29.5,227.5,0,true
+bgl,BGL-LF1,1,warm,local,ZoneMap-Only (SQL),30.015791,317,257.0,0.0,0,true
+bgl,BGL-LF1,1,warm,local,Persistent .flt (SQL),4.538375,317,29.5,227.5,0,true
+bgl,BGL-LF1,1,cold,S3Standard,ZoneMap-Only (SQL),8379.089292,317,257.0,0.0,336,true
+bgl,BGL-LF1,1,cold,S3Standard,Persistent .flt (SQL),2722.615584,317,29.5,227.5,110,true
+bgl,BGL-LF1,1,warm,S3Standard,ZoneMap-Only (SQL),29.064916,317,257.0,0.0,0,true
+bgl,BGL-LF1,1,warm,S3Standard,Persistent .flt (SQL),6.678084,317,29.5,227.5,0,true
+bgl,BGL-LF1,8,cold,local,ZoneMap-Only (SQL),18.701666,317,257.0,0.0,0,true
+bgl,BGL-LF1,8,cold,local,Persistent .flt (SQL),5.631709000000001,317,29.5,227.5,0,true
+bgl,BGL-LF1,8,warm,local,ZoneMap-Only (SQL),5.817334000000001,317,257.0,0.0,0,true
+bgl,BGL-LF1,8,warm,local,Persistent .flt (SQL),1.141375,317,29.5,227.5,0,true
+bgl,BGL-LF1,8,cold,S3Standard,ZoneMap-Only (SQL),1030.952708,317,257.0,0.0,336,true
+bgl,BGL-LF1,8,cold,S3Standard,Persistent .flt (SQL),365.50075,317,29.5,227.5,110,true
+bgl,BGL-LF1,8,warm,S3Standard,ZoneMap-Only (SQL),8.699708000000001,317,257.0,0.0,0,true
+bgl,BGL-LF1,8,warm,S3Standard,Persistent .flt (SQL),3.4465,317,29.5,227.5,0,true
+bgl,BGL-LF2,1,cold,local,ZoneMap-Only (SQL),1.5070000000000001,317,1.0,0.0,0,true
+bgl,BGL-LF2,1,cold,local,Persistent .flt (SQL),1.310542,317,1.0,0.0,0,true
+bgl,BGL-LF2,1,warm,local,ZoneMap-Only (SQL),0.848416,317,1.0,0.0,0,true
+bgl,BGL-LF2,1,warm,local,Persistent .flt (SQL),0.8526659999999999,317,1.0,0.0,0,true
+bgl,BGL-LF2,8,cold,local,ZoneMap-Only (SQL),1.109959,317,1.0,0.0,0,true
+bgl,BGL-LF2,8,cold,local,Persistent .flt (SQL),1.231542,317,1.0,0.0,0,true
+bgl,BGL-LF2,8,warm,local,ZoneMap-Only (SQL),0.9155,317,1.0,0.0,0,true
+bgl,BGL-LF2,8,warm,local,Persistent .flt (SQL),0.9379580000000001,317,1.0,0.0,0,true
