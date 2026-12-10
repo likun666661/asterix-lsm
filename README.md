@@ -377,10 +377,27 @@ Putting all **5 engines** head-to-head on identical deterministic live commit st
 
 ---
 
+### Stage 7 — Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching (`crates/lsm-cloud`, `crates/lsm-engine`)
+👉 Full architecture, real RustFS S3 SigV4 HTTP protocol validation, 2 publication figures (`fig52`–`fig53`), and honest boundary analysis: **[docs/stage7-cloud-s3-deep-dive-report.md](docs/stage7-cloud-s3-deep-dive-report.md)**
+
+Keeping **`crates/lsm-engine` 100% free of new external dependencies** (zero HTTP/Tokio/Arrow/DataFusion deps) and **zero wire-format changes to `ASTRSC01–05`**, we added `BlobStore`, single-GET `ASTRMT01` `.meta` bundles, `CoalesceMode::{Disabled, Megapage, CloudGap}`, Tier-2 persistent `NvmeColumnCache` (`All` vs scan-resistant `Selective`), and a new `crates/lsm-cloud` adapter (`object_store 0.14.2` `aws` feature + `MeteredBlobStore` + `CloudManifest`) tested live over **real AWS SigV4 HTTP (`PUT` multipart & `Range: bytes=start-end` `206 Partial Content`) against RustFS `v1.0.7` (`127.0.0.1:9000`)**:
+
+- **Exp 1 — Ephemeral Compute Cold-Start Recovery (`ASTRMT01` Single-GET)**: On simulated `S3-Standard (20 ms TTFB)`, opening Bluesky 1M (`176.95 MB`, `63` leaves) takes **`43.91 ms` (`1` GET, `0.94 MB`, `$0.40 / 1M`)** — **`85.3×` faster than `SerialPageZeroWalk`** (`3,746.7 ms`, `127` GETs, `$51.20 / 1M`) and **`13.2×` faster than `FullDownload`** (`580.2 ms`, `176.95 MB` = `188×` more transfer); opening BGL 4.75M (`317` leaves) takes **`36.61 ms` (`510×` faster than Serial `18.66 s` / `952` GETs!)**. *(Honest boundary: for compact `< 50 MB` BGL when immediately running a full-column `BQ1` across all 317 leaves, `FullDownload` single-GET prefetch `196.3 ms` beats 317 lazy column GETs `1,149.2 ms`, guiding size-aware prefetch thresholds.)*
+- **Exp 2 — Stage 6.10 Megapage & CloudGap Range-GET Coalescing Revenge on Real S3 (`S3-Standard 20 ms`, `8T`)**:
+  - **`15-col`**: Cuts latency **`9.08×`** (`3,404.4 -> 374.9 ms`; `1T`: `28.9 s -> 2.93 s` = `9.84×`), slashes S3 GETs **`-91.1%`** (`945 -> 84`), and drops GET API cost **`11.25×`** (`$378.0 -> $33.6 / 1M`) via `CloudGap (256 KiB)` (trading `+93.4%` free same-region gap bytes; `Megapage (16 KiB)` delivers `4.48×` speedup at only `+19.0%` extra bytes).
+  - **`FullAssembly` (`943,687` docs)**: Slashes latency **`45.4×`** (`44.4 s -> 0.98 s`; `1T`: `358.6 s -> 9.06 s` = `39.6×`), S3 GETs **`62.9×`** (`11,884 -> 189`), and GET API cost **`62.9×`** (`$4,753.6 -> $75.6 / 1M`) with only **`+0.67%`** extra bytes!
+- **Exp 3 — Tier-2 Local NVMe Selective Column Cache Under Adversarial `SELECT *` Scan Storm (`Bluesky 1M 177 MB`, `S3-Standard 20 ms`, RAM Cleared)**: At **`48 MB` (`27%` table budget)**, naive LRU (`All`) suffers `322` evictions and collapses to **`0.0%` hit (`1,194.6 ms`, `315` GETs, `$31.50 / 1M`)**, whereas **`Selective`** (second-chance admission + storm bypass of `34.7 MB`) achieves **`100.0%` NVMe hit, `0` evictions, `0` S3 GETs (`$0.00 / 1M`), and `18.54 ms` (`64.5×` faster!)** (at `16 MB` = `9%` budget: **`5.78×` faster**, `82.2%` hit, `-82.2%` GET cost).
+- **Exp 4 — Disaggregated Multi-Node Compute Scaling (`1 Writer + 1 / 2 / 4 Stateless DataFusion 56.0 Reader Nodes` Sharing 1 Live RustFS S3 Bucket)**: Scales **`4.23×`** in `ColdStart` (`4.85 -> 20.52 QPS`, flat `P50 ~209–218 ms`), **`3.97×`** under continuous `16`-batch MOW `LiveCommits` (`19.12 -> 75.88 QPS`, preserving **`85.7%–87.2%`** NVMe hit on hot base columns), and hits **`599.0 QPS`** (`0` S3 GETs, `100.0%` NVMe hit) in `Warm` with **`100% exact_parity = true`** across every verified read!
+
+![Stage 7 (Part 1): Real RustFS S3 Cold-Start Recovery & Megapage/CloudGap Coalescing](docs/figures/fig52_stage7_cloud_cold_start_and_coalescing.png)
+![Stage 7 (Part 2): Tier-2 NVMe Selective Column Caching & Disaggregated Stateless Compute Scaling](docs/figures/fig53_stage7_nvme_selective_and_disaggregated_nodes.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (111 tests: unit, concurrency, 256-case crash proptest, HTAP, Ch. 6 tuner, Stage 4 inverted, PAX LZ4, Tantivy, Stage 5 logbench, Stage 5.6 MemBatch & Stage 6-6.17 Schemaless AMAX ASTRSC01-05 + DataFusion SQL + MOW Live HTAP)
+# Run full workspace tests (118 offline tests + 1 live RustFS S3 SigV4 integration test)
 cargo test --workspace
 
 # Strict lint check
@@ -449,7 +466,13 @@ target/release/lsm-schemaless-bench stage617 bench-data/jsonbench-run bench-data
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_stage6_17_e2e.py
 uv run --with 'duckdb==2.0.1' scripts/run_duckdb_schemaless.py --work bench-data/stage6-duck --rust-work bench-data/stage6-work --phase export
 
-# Regenerate all 51 publication figures (300 DPI)
+# Run Stage 7 Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Cache (real RustFS S3)
+docker run -d --name asterix-lsm-rustfs -p 9000:9000 -p 9001:9001 \
+  -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin rustfs/rustfs:latest
+cargo test -p lsm-cloud --test s3_live -- --ignored --nocapture
+target/release/lsm-schemaless-bench stage7 bench-data/jsonbench-run bench-data/stage6-work
+
+# Regenerate all 53 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -473,6 +496,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_14_datafusion_figures.
 uv run --with matplotlib --with numpy scripts/plot_stage6_15_sql_htap_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_16_mow_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_17_grand_e2e_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage7_cloud_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -481,7 +505,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 
 ## Documentation & Artifacts
 
-- **AsterixDB 12-Year Reference Paper Archive (2014–2026, 11 Open-Access PDFs)**: **[docs/papers/README.md](docs/papers/README.md)**
+- **AsterixDB 12-Year Reference Paper Archive & Companion JSON Tiles Paper (2014–2026, 12 Open-Access PDFs)**: **[docs/papers/README.md](docs/papers/README.md)**
 - **Unified VLDB-Format Paper (Stages 1–5.6 Synthesis, CN)**: **[docs/paper/asterix-lsm-vldb-paper.md](docs/paper/asterix-lsm-vldb-paper.md)**
 - **Stage 1 (Ch. 5 Write Stability)**: [SPEC.md](SPEC.md) · [Deep-Dive Report (CN)](docs/stage1-deep-dive-report.md) · [Exp 1 Raw Report](docs/stage1-benchmark-report.md) · [Exp 2 Cache-Miss Report](docs/stage1-cache-miss-mixed-report.md)
 - **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
@@ -492,6 +516,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 4.5 & 4.6 (Head-to-Head vs. Tantivy 0.27.0 & PAX LZ4 Revenge)**: [SPEC-STAGE4-TANTIVY.md](SPEC-STAGE4-TANTIVY.md) · [SPEC-STAGE4-PAX-LZ4.md](SPEC-STAGE4-PAX-LZ4.md) · [Deep-Dive Report (CN)](docs/stage4-tantivy-deep-dive-report.md) · [v1 Raw Report](docs/stage4-tantivy-raw-report.md) · [v2 PAX LZ4 Raw Report](docs/stage4-pax-lz4-raw-report.md)
 - **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
 - **Stage 6–6.17 (Complete Schemaless AMAX `ASTRSC01–05`, All 6 PVLDB 2022 Optimizations, Apache DataFusion 56.0 SQL Engine, MOW Live HTAP & Grand 5-Engine 8.40M-Doc Multi-Client E2E Showdown)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md](SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md) · [SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md](SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md) · [SPEC-STAGE6.16-MOW-LIVE-HTAP.md](SPEC-STAGE6.16-MOW-LIVE-HTAP.md) · [SPEC-STAGE6.17-GRAND-MULTICLIENT-E2E.md](SPEC-STAGE6.17-GRAND-MULTICLIENT-E2E.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.16 MOW Raw](docs/stage6.16-mow-htap-raw-report.md) · [Stage 6.17 Grand E2E Raw](docs/stage6.17-grand-multiclient-e2e-raw-report.md)
+- **Stage 7 (Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching)**: [SPEC-STAGE7-CLOUD-S3-NVME-CACHE.md](SPEC-STAGE7-CLOUD-S3-NVME-CACHE.md) · [Deep-Dive Report (CN)](docs/stage7-cloud-s3-deep-dive-report.md) · [Raw Report](docs/stage7-cloud-s3-raw-report.md) · [Cold-Start CSV](docs/stage7-cloud-cold-start.csv) · [Coalescing CSV](docs/stage7-s3-megapage-coalescing.csv) · [NVMe Cache CSV](docs/stage7-nvme-selective-cache.csv) · [Multi-Node CSV](docs/stage7-disaggregated-multinode.csv)
 
 ## Roadmap
 
@@ -504,4 +529,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 4.5 & 4.6**: **Head-to-Head vs. Tantivy 0.27.0 + PAX LZ4 (`ASTRPX02`) Revenge** — 16 KiB LZ4 `Bytes` sub-pages + per-page decoded `BlockCache` (`-46.4%` PAX `.sst`, `11.6×–49.0×` faster payload reads, beating both Tantivy modes on `FTQ3` & `FTQ5` cold and warm!)
 - [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
 - [x] **Stage 6–6.17**: **Full Schemaless Columnar AMAX (`ASTRSC01–05`) + Apache DataFusion 56.0 SQL Engine + MOW Live HTAP + Grand 5-Engine 8.40M-Doc E2E Showdown** — Pareto #1 footprints (`176.95 MB` Bluesky, `46.69 MB` `http_logs` 2.71M, **`49.62 MB` `BGL` 4.75M = `10.5 B/doc`**) & 8T ingest (`682k` / `2.38M` / `2.00M docs/s`), **MOW Live HTAP (`1,942.3 QPS` Native = `41.0×` over MOR; `971.1 QPS` at `8R+1W` = `13.9×` DuckDB-Struct / `15.7×` Tantivy; `266.9 QPS` live `HASH JOIN` SQL = `5.41×` QPS & `16.2×` lower P95 vs DuckDB-Struct; ONLY high-QPS engine meeting 100% `8k/s` write SLA across both `http_logs` 2.71M & `BGL` 4.75M!)**, and multi-client relational SQL (`RQ1` `HASH JOIN` beating static `DuckDB-Struct` at `1C` `1.25×` & `4C` `1.48×`, sweeping `DuckDB-JSON` `12/12`!)
-- [ ] **Stage 7**: Cloud-native S3 disaggregated storage + 4-Tier NVMe selective column caching + Multi-Tenant resource governance (Al Hubail et al., PVLDB 2025–2026), unified 3-Tier `.inv` full-text index inside `ASTRSC05`, and per-leaf `PageZero` embedded Blocked Bloom Filters
+- [x] **Stage 7**: **Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching** — real RustFS S3 SigV4 HTTP (`object_store 0.14.2`, zero new deps in `lsm-engine`), single-GET `ASTRMT01` cold-open (`43.9 ms` = `85.3×` vs Serial on Bluesky; `36.6 ms` = `510×` on BGL), Megapage/CloudGap S3 coalescing (`9.08×` on `15-col`, `45.4×` & `62.9×` GET cost cut on `FullAssembly`), scan-resistant `Selective` Tier-2 NVMe cache (`64.5×` faster & `$0.00` S3 GETs at `27%` NVMe budget after `SELECT *` storm), and `1 / 2 / 4` stateless DataFusion 56.0 reader scaling (`4.23×` ColdStart, `3.97×` Live MOW Commits, `100% exact_parity`)
+- [ ] **Stage 8**: Multi-Tenant resource governance (per-tenant NVMe/S3/CPU quotas & fair scheduling, Al Hubail et al. PVLDB 2025–2026), unified 3-Tier `.inv` full-text index inside `ASTRSC05`, per-leaf `PageZero` embedded Blocked Bloom Filters, and CBO JSON path HLL/frequency statistics (inspired by Umbra *JSON Tiles*)

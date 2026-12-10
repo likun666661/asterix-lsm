@@ -41,6 +41,14 @@ This directory archives open-access PDFs tracing the 12-year evolution of **Apac
 | :---: | :--- | :--- | :--- | :--- |
 | **2025** | [2025-carey-document-database-design.pdf](2025-carey-document-database-design.pdf) | *Towards Principled, Practical Document Database Design* — M. Carey, W. Alkowaileet, N. Digeronimo, P. Gupta, S. Smotra, T. Westmann | PVLDB Vol. 18, No. 12 (pp. 4804–4816) | Principled JSON document schema/storage design |
 | **2025** | [2025-al-hubail-cloudy-with-a-chance-of-json.pdf](2025-al-hubail-cloudy-with-a-chance-of-json.pdf) | *Cloudy With a Chance of JSON* — M. Al Hubail, A. Alsuliman, W. Alkowaileet, M. Blow, M. Carey et al. | PVLDB Vol. 18, No. 12 (pp. 4938–4950) | Couchbase Capella Columnar cloud-native JSON analytics on AsterixDB |
-| **2026** | [2026-al-hubail-evolution-of-storage-asterixdb.pdf](2026-al-hubail-evolution-of-storage-asterixdb.pdf) | *The Evolution of Storage in Apache AsterixDB* — M. Al Hubail, A. Alsuliman, W. Alkowaileet, M. Blow, M. Carey et al. | PVLDB Vol. 19, No. 12 (pp. 4290–4302) | **Stage 7 target**: 12-year retrospective, S3 compute-storage separation, NVMe selective column caching, multi-tenant resource management |
+| **2026** | [2026-al-hubail-evolution-of-storage-asterixdb.pdf](2026-al-hubail-evolution-of-storage-asterixdb.pdf) | *The Evolution of Storage in Apache AsterixDB* — M. Al Hubail, A. Alsuliman, W. Alkowaileet, M. Blow, M. Carey et al. | PVLDB Vol. 19, No. 12 (pp. 4290–4302) | **Stage 7 implemented**: 12-year retrospective, S3 compute-storage separation, NVMe selective column caching, multi-tenant resource management |
 | **2024** | [IEEE DOI](https://doi.org/10.1109/ICDE60146.2024.00238) · [UCI eScholarship](https://escholarship.org/uc/item/10j9t2wt) | *Graphix: "One User's JSON is Another User's Graph"* — G. Galvizo, M. J. Carey | IEEE ICDE 2024 (closed-access PDF; dissertation on eScholarship) | Property graph views (`gSQL++`) & parallel recursion over JSON |
 | **2026** | [ACM DOI](https://doi.org/10.1145/3841645.3843269) · [NSF PAR 10712707](https://par.nsf.gov/biblio/10712707) | *Geospatial Support in Apache AsterixDB: Holistic Integration of Spatial and Non-Spatial Data* — A. Eldawy, M. T. Mahin, T. Majumder, A. Sevim, S. C. Shivakumar, V. J. Tsotras, T. Vu, I. Maxon, M. J. Carey | ACM SIGSPATIAL 2026 (closed-access portal) | Native OGC geometry, CRS/SRID, LSM R-trees & distributed spatial joins |
+
+---
+
+## Companion Comparative Architecture Reference
+
+| Year | File | Title & Authors | Venue | Relevance to `asterix-lsm` |
+| :---: | :--- | :--- | :--- | :--- |
+| **2021** | [2021_durner_sigmod_json_tiles_umbra.pdf](2021_durner_sigmod_json_tiles_umbra.pdf) | *JSON Tiles: Fast Analytics on Semi-Structured Data* — D. Durner, V. Leis, T. Neumann | ACM SIGMOD 2021 (pp. 445–458) | Comparative JSON columnar design (TUM Umbra: Tile-local schema-on-read + HyperLogLog/frequency CBO stats vs. AsterixDB AMAX global Dremel/SharedData) |
