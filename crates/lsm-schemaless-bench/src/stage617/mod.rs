@@ -1,5 +1,5 @@
 mod live;
-mod oracle;
+pub(super) mod oracle;
 mod serving;
 
 use std::fs::{self, File};
@@ -190,7 +190,7 @@ pub(super) fn run(source: &Path, work: &Path) -> Result<()> {
     let mut details = Vec::new();
     for (index, corpus) in corpora.iter().enumerate() {
         let (replay, indexed_subject) = if index == 0 {
-            oracle::bluesky(source)?
+            oracle::bluesky(source, oracle::A_BATCHES)?
         } else {
             (
                 oracle::logs(

@@ -268,9 +268,9 @@ fn point_keys(source: &Path) -> Result<Vec<Vec<u8>>> {
     Ok(keys)
 }
 
-type Variant = (Vec<PathStep>, VariantTag);
+pub(super) type Variant = (Vec<PathStep>, VariantTag);
 
-fn sparse_columns(table: &Table) -> Vec<Variant> {
+pub(super) fn sparse_columns(table: &Table) -> Vec<Variant> {
     let mut counts = BTreeMap::new();
     for leaf in table.leaves() {
         for (desc, meta) in leaf.zero.schema.columns().iter().zip(&leaf.zero.columns) {

@@ -19,14 +19,14 @@ use crate::{
     stage615::relational::COLLECTIONS,
 };
 
-pub(super) type Answers = BTreeMap<&'static str, Answer>;
+pub(crate) type Answers = BTreeMap<&'static str, Answer>;
 
 pub(super) const A_BATCHES: usize = 64;
 pub(super) const C_BATCHES: usize = 40;
 pub(super) const POST: &str = "app.bsky.feed.post";
 
 #[derive(Serialize)]
-pub(super) struct Replay {
+pub(crate) struct Replay {
     pub batches: Vec<Commit>,
     pub generations: Vec<Answers>,
     pub base_docs: usize,
@@ -110,7 +110,7 @@ impl BlueskyExtra {
     }
 }
 
-pub(super) fn bluesky(source: &Path) -> Result<(Replay, bool)> {
+pub(crate) fn bluesky(source: &Path, batch_count: usize) -> Result<(Replay, bool)> {
     let corpus = Corpus::load(source)?;
     let mut ledger = Ledger::new(&corpus);
     let mut extra = BlueskyExtra::default();
@@ -119,7 +119,7 @@ pub(super) fn bluesky(source: &Path) -> Result<(Replay, bool)> {
     }
     let mut generations = vec![extra.answers(&ledger.expected[0])];
     let mut batches = Vec::new();
-    for _ in 0..A_BATCHES {
+    for _ in 0..batch_count {
         let batch = ledger.next()?;
         for op in &batch.ops {
             let old = ledger

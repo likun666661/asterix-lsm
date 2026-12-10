@@ -666,6 +666,27 @@ impl SnapshotStore {
         Arc::clone(&self.shared.live)
     }
 
+    /// Visit the current on-disk snapshot and its ordered run paths while
+    /// compaction publication and removal of these runs are excluded.
+    /// The visitor must not call back into this store.
+    pub fn with_settled_snapshot<T>(
+        &self,
+        visit: impl FnOnce(&ComponentSnapshot, &[PathBuf]) -> Result<T>,
+    ) -> Result<T> {
+        if self.failed || self.pending_count != 0 {
+            return Err(Error::InvalidConfig(
+                "schemaless snapshot has unsettled commits",
+            ));
+        }
+        let state = self.shared.state.lock().unwrap();
+        let paths: Vec<_> = state
+            .runs
+            .iter()
+            .map(|run| Run::path(&self.shared.root, run.level, run.generation))
+            .collect();
+        visit(&self.shared.live.snapshot(), &paths)
+    }
+
     pub fn commit(&mut self, documents: Vec<Document>) -> Result<usize> {
         if self.failed {
             return Err(Error::Background(

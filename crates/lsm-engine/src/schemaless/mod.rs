@@ -5,6 +5,7 @@
 //! deleted keys. Each opened table has an independent cache namespace.
 
 mod assemble;
+pub mod blob;
 mod codec;
 mod distinct;
 mod execute;
@@ -25,16 +26,20 @@ mod snapshot;
 mod typed;
 mod wire;
 
-pub use mow::{LeafMask, TableBitmap};
+pub use mow::{
+    LeafMask, MowRunLayout, TableBitmap, load_mow_bitmaps_from_bytes, serialize_mow_bitmaps,
+};
 pub use projection::{PageZeroTypeSummary, TypedPath, TypedProjection};
 pub use typed::{CellRef, DictBytes, FlatBytes, TypedColumn, TypedValues};
 
 pub use assemble::{Projection, ScalarProjection};
+pub use blob::{BlobStore, LocalFsBlobStore, NvmeCachePolicy, NvmeCacheStats, NvmeColumnCache};
 pub use codec::{Encoding, LevelEncoding};
 pub use distinct::ExactStringSet;
 pub use format::{
-    ColumnMeta, DEFAULT_MAX_LEAF_ROWS, Leaf, LookupHit, MAX_LEAF_ROWS_LIMIT, MutableBitmap,
-    PackingOptions, PageZero, RowMeta, SharedBucketMeta, Table, TableOptions, TableWriter,
+    CloudReadOptions, CoalesceMode, ColumnMeta, DEFAULT_MAX_LEAF_ROWS, Leaf, LookupHit,
+    MAX_LEAF_ROWS_LIMIT, MutableBitmap, PackingOptions, PageZero, RowMeta, SharedBucketMeta, Table,
+    TableOptions, TableWriter, extract_meta_bundle,
 };
 pub use json::{JsonTextOperations, JsonValue, json_text_operations};
 pub use key_seq::RESTART_INTERVAL;

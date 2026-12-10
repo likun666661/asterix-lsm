@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/lsm-engine",
+    "crates/lsm-cloud",
     "crates/lsm-bench",
     "crates/lsm-table",
     "crates/lsm-ch4-bench",

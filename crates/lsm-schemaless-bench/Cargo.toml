@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version = "1.95"
 
 [dependencies]
+lsm-cloud = { path = "../lsm-cloud" }
 lsm-table = { path = "../lsm-table" }
 datafusion.workspace = true
 tokio.workspace = true

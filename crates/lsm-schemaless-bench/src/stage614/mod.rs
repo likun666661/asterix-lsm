@@ -57,7 +57,7 @@ pub(super) fn latest(work: &Path, stage: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-fn settled(work: &Path, stage: &str, table: &Path) -> Result<Option<PathBuf>> {
+pub(super) fn settled(work: &Path, stage: &str, table: &Path) -> Result<Option<PathBuf>> {
     if let Some(snapshot) = latest(work, stage)?
         && snapshot.join(table).is_file()
     {

@@ -3781,3 +3781,338 @@ fn mow_reopen_matches_with_and_without_bmap_checkpoint() {
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(fs::read_dir(external.path()).unwrap().count(), 1);
 }
+
+#[derive(Default)]
+struct BlobReads {
+    gets: std::sync::atomic::AtomicU64,
+    ranges: std::sync::atomic::AtomicU64,
+    heads: std::sync::atomic::AtomicU64,
+}
+
+struct CountedBlob {
+    inner: LocalFsBlobStore,
+    reads: BlobReads,
+}
+
+impl CountedBlob {
+    fn new(path: &Path) -> Self {
+        Self {
+            inner: LocalFsBlobStore::new(path).unwrap(),
+            reads: BlobReads::default(),
+        }
+    }
+
+    fn take_reads(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.reads.gets.swap(0, Relaxed),
+            self.reads.ranges.swap(0, Relaxed),
+            self.reads.heads.swap(0, Relaxed),
+        )
+    }
+}
+
+impl BlobStore for CountedBlob {
+    fn put(&self, key: &str, data: &[u8]) -> crate::Result<()> {
+        self.inner.put(key, data)
+    }
+    fn get(&self, key: &str) -> crate::Result<Vec<u8>> {
+        self.reads
+            .gets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::Result<Vec<u8>> {
+        self.reads
+            .ranges
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.get_range(key, offset, len)
+    }
+    fn head_len(&self, key: &str) -> crate::Result<u64> {
+        self.reads
+            .heads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.head_len(key)
+    }
+    fn delete(&self, key: &str) -> crate::Result<()> {
+        self.inner.delete(key)
+    }
+    fn exists(&self, key: &str) -> crate::Result<bool> {
+        self.inner.exists(key)
+    }
+}
+
+#[test]
+fn blob_table_open_with_and_without_meta_bundle_matches_local_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.amax");
+    let store = Arc::new(CountedBlob::new(&dir.path().join("objects")));
+    let v5 = dir.path().join("v5.amax");
+    write_mow_fixture(
+        &v5,
+        &[
+            document(
+                1,
+                1,
+                Some(r#"{"name":"a","list":[1,2],"nested":{"ok":true}}"#),
+            ),
+            document(2, 2, None),
+            document(3, 3, Some(r#"{"name":"b","other":"shared"}"#)),
+        ],
+        2,
+    );
+    for bytes in [
+        include_bytes!("fixtures/astrsc01.amax").as_slice(),
+        include_bytes!("fixtures/astrsc02.amax").as_slice(),
+        include_bytes!("fixtures/astrsc03.amax").as_slice(),
+        include_bytes!("fixtures/astrsc04.amax").as_slice(),
+        std::fs::read(v5).unwrap().as_slice(),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        let local = Table::open(&path, None).unwrap();
+        let key = "run/table.amax";
+        store.put(key, bytes).unwrap();
+        let meta = extract_meta_bundle(&path).unwrap();
+        assert_eq!(&meta[..8], b"ASTRMT01");
+        store.put("run/table.amax.meta", &meta).unwrap();
+        for use_meta_bundle in [true, false] {
+            store.take_reads();
+            let cloud = Table::open_blob(
+                store.clone(),
+                key,
+                None,
+                CloudReadOptions {
+                    use_meta_bundle,
+                    ..CloudReadOptions::default()
+                },
+            )
+            .unwrap();
+            if use_meta_bundle {
+                assert_eq!(store.take_reads(), (1, 0, 0));
+                assert_eq!(cloud.file_reads(), (1, meta.len() as u64));
+            } else {
+                assert_eq!(
+                    store.take_reads(),
+                    (0, 1 + 2 * local.leaves().len() as u64, 1)
+                );
+            }
+            assert_eq!(cloud.file_bytes(), local.file_bytes());
+            assert_eq!(cloud.leaves().len(), local.leaves().len());
+            for (left, right) in local.leaves().iter().zip(cloud.leaves()) {
+                let ordinals: Vec<_> = (0..left.zero.row_count).collect();
+                assert_eq!(left.rows().unwrap(), right.rows().unwrap());
+                assert_eq!(
+                    left.assemble(&ordinals).unwrap(),
+                    right.assemble(&ordinals).unwrap()
+                );
+                for col in left.zero.schema.columns() {
+                    let expected = left.project(&col.path).unwrap();
+                    let result = right.project(&col.path).unwrap();
+                    for row in ordinals.iter().copied() {
+                        assert_eq!(
+                            expected.row(row).collect::<Vec<_>>(),
+                            result.row(row).collect::<Vec<_>>()
+                        );
+                    }
+                }
+                for row in left.rows().unwrap() {
+                    assert_eq!(
+                        local.get_document(&row.key).unwrap(),
+                        cloud.get_document(&row.key).unwrap()
+                    );
+                }
+            }
+        }
+        store.delete("run/table.amax.meta").unwrap();
+        store.take_reads();
+        Table::open_blob(store.clone(), key, None, CloudReadOptions::default()).unwrap();
+        assert_eq!(
+            store.take_reads(),
+            (1, 1 + 2 * local.leaves().len() as u64, 1)
+        );
+
+        let mut corrupt = meta;
+        corrupt[8] ^= 1;
+        store.put("run/table.amax.meta", &corrupt).unwrap();
+        assert!(Table::open_blob(store.clone(), key, None, CloudReadOptions::default()).is_err());
+        // The length must also agree with decoded Page Zero frames when its CRC is valid.
+        let crc = corrupt.len() - 4;
+        let check = crc32fast::hash(&corrupt[..crc]);
+        corrupt[crc..].copy_from_slice(&check.to_le_bytes());
+        store.put("run/table.amax.meta", &corrupt).unwrap();
+        assert!(Table::open_blob(store.clone(), key, None, CloudReadOptions::default()).is_err());
+    }
+}
+
+#[test]
+fn nvme_selective_cache_protects_hot_columns_from_full_scan_thrashing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CountedBlob::new(&dir.path().join("objects")));
+    store.put("run.amax", &[13; 4096]).unwrap();
+    store.put("run.amax.meta", &[5; 10]).unwrap();
+    for policy in [
+        NvmeCachePolicy::All,
+        NvmeCachePolicy::Selective {
+            max_admit_bytes: 24,
+        },
+    ] {
+        let cache_dir = dir.path().join(format!("{policy:?}"));
+        let cache = NvmeColumnCache::new(store.clone(), &cache_dir, 100, policy).unwrap();
+        assert_eq!(cache.get("run.amax.meta").unwrap(), vec![5; 10]);
+        for offset in [0, 20, 40, 60] {
+            cache.get_range("run.amax", offset, 20).unwrap();
+        }
+        assert_eq!(cache.stats().nvme_used_bytes, 90);
+        for i in 0..12 {
+            cache.get_range("run.amax", 200 + i * 100, 65).unwrap();
+            cache.get_range("run.amax", 250 + i * 100, 15).unwrap();
+        }
+        let selective = matches!(policy, NvmeCachePolicy::Selective { .. });
+        let stats = cache.stats();
+        assert_eq!(stats.nvme_misses, 29);
+        assert_eq!(stats.nvme_miss_bytes, 1050);
+        assert_eq!(stats.nvme_bypassed_calls, if selective { 24 } else { 0 });
+        assert_eq!(stats.nvme_bypassed_bytes, if selective { 960 } else { 0 });
+        assert_eq!(stats.nvme_evictions, if selective { 0 } else { 26 });
+        assert_eq!(stats.nvme_used_bytes, if selective { 90 } else { 95 });
+        drop(cache);
+
+        // Restart with no in-memory index. Cache hits use the persisted files.
+        let cache = NvmeColumnCache::new(store.clone(), &cache_dir, 100, policy).unwrap();
+        cache.get("run.amax.meta").unwrap();
+        for offset in [0, 20, 40, 60] {
+            cache.get_range("run.amax", offset, 20).unwrap();
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.nvme_hits, if selective { 5 } else { 0 });
+        assert_eq!(stats.nvme_hit_bytes, if selective { 90 } else { 0 });
+        if selective {
+            cache.reset_stats();
+            assert_eq!(
+                cache.stats(),
+                NvmeCacheStats {
+                    nvme_used_bytes: 90,
+                    ..NvmeCacheStats::default()
+                }
+            );
+            cache.get_range("run.amax", 250, 15).unwrap();
+            cache.get_range("run.amax", 250, 15).unwrap();
+            cache.get_range("run.amax", 250, 15).unwrap();
+            let stats = cache.stats();
+            assert_eq!(
+                (stats.nvme_misses, stats.nvme_evictions, stats.nvme_hits),
+                (2, 1, 1)
+            );
+            assert_eq!(stats.nvme_bypassed_calls, 1);
+            cache.put("run.amax", &[42; 100]).unwrap();
+            assert_eq!(cache.stats().nvme_used_bytes, 10);
+            assert_eq!(cache.get_range("run.amax", 0, 20).unwrap(), [42; 20]);
+            cache.delete("run.amax").unwrap();
+            assert!(!cache.exists("run.amax").unwrap());
+            assert!(cache.get_range("run.amax", 0, 20).is_err());
+        }
+    }
+}
+
+#[test]
+fn local_blob_store_rejects_traversal_and_short_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalFsBlobStore::new(dir.path().join("objects")).unwrap();
+    for key in [
+        "",
+        "/absolute",
+        "../outside",
+        "path/../outside",
+        "path//key",
+        "path/./key",
+        "a\\b",
+    ] {
+        assert!(store.put(key, b"x").is_err(), "{key}");
+    }
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("objects/link")).unwrap();
+    assert!(store.get("link/objects").is_err());
+    store.put("a/b", b"0123").unwrap();
+    assert_eq!(store.get_range("a/b", 1, 3).unwrap(), b"123");
+    assert!(store.get_range("a/b", 1, 4).is_err());
+    assert!(store.get_range("a/b", u64::MAX, 2).is_err());
+    store.put("a/b", b"abc").unwrap();
+    assert_eq!(store.get("a/b").unwrap(), b"abc");
+    store.delete("a/b").unwrap();
+    store.delete("a/b").unwrap();
+    assert!(!store.exists("a/b").unwrap());
+}
+
+#[test]
+fn cloud_gap_coalescing_reduces_blob_get_range_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.amax");
+    let mut rng = 42u64;
+    let mut random_text = |len| -> String {
+        (0..len)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                char::from(b'a' + (rng % 26) as u8)
+            })
+            .collect()
+    };
+    let json = format!(
+        r#"{{"a":"{}","gap":"{}","b":"{}","c":"fixed"}}"#,
+        random_text(50_000),
+        random_text(40_000),
+        random_text(30_000)
+    );
+    write_mow_fixture(&path, &[document(1, 1, Some(&json))], 2);
+    let store = Arc::new(CountedBlob::new(&dir.path().join("objects")));
+    store.put_file("run.amax", &path).unwrap();
+    store
+        .put("run.amax.meta", &extract_meta_bundle(&path).unwrap())
+        .unwrap();
+    let mut expected = None;
+    let mut counts = Vec::new();
+    for coalesce in [
+        CoalesceMode::Disabled,
+        CoalesceMode::Megapage,
+        CoalesceMode::CloudGap {
+            max_gap_bytes: 64 << 10,
+            max_span_bytes: 1 << 20,
+        },
+    ] {
+        let table = Table::open_blob(
+            store.clone(),
+            "run.amax",
+            None,
+            CloudReadOptions {
+                use_meta_bundle: true,
+                coalesce,
+            },
+        )
+        .unwrap();
+        table.reset_file_reads();
+        store.take_reads();
+        let leaf = &table.leaves()[0];
+        let ids: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| leaf.zero.schema.variants(&[field(name)]).next().unwrap().1)
+            .collect();
+        let cells: Vec<_> = leaf
+            .read_columns(&ids)
+            .unwrap()
+            .into_iter()
+            .map(|(id, col)| {
+                (
+                    id,
+                    col.row(0)
+                        .map(|(coords, cell)| (coords.to_vec(), cell.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(cells, *expected.get_or_insert_with(|| cells.clone()));
+        let (_, ranges, _) = store.take_reads();
+        assert_eq!(table.file_reads().0, ranges);
+        counts.push(ranges);
+    }
+    assert_eq!(counts, [3, 2, 1]);
+}

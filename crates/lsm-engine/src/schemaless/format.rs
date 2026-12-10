@@ -11,6 +11,7 @@ use std::sync::{
     },
 };
 
+use super::blob::BlobStore;
 use super::codec::{self, DecodePage, Encoding, LevelEncoding};
 use super::key_seq::KeySeqBlock;
 use super::overflow::OverflowIndex;
@@ -31,6 +32,7 @@ use crate::cache::{CacheTree, CachedBlock};
 use crate::{BlockCache, ConfiscatedLease, Error, ReadOrigin, Result, error::corrupt};
 
 const HEADER: u64 = 16;
+const META_MAGIC: &[u8; 8] = b"ASTRMT01";
 const MAX_PAGE_ZERO: usize = 64 << 20;
 const MAX_WIRE_PAGE: usize = 512 << 20;
 const PACKING_HEADER: usize = 20;
@@ -39,8 +41,9 @@ pub const DEFAULT_MAX_LEAF_ROWS: usize = 4096;
 pub const MAX_LEAF_ROWS_LIMIT: usize = u16::MAX as usize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Version {
-    V1,
+    V1 = 1,
     V2,
     V3,
     V4,
@@ -48,6 +51,17 @@ enum Version {
 }
 
 impl Version {
+    fn from_number(number: u8) -> Result<Self> {
+        match number {
+            1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
+            3 => Ok(Self::V3),
+            4 => Ok(Self::V4),
+            5 => Ok(Self::V5),
+            _ => Err(corrupt("AMAX version")),
+        }
+    }
+
     fn has_key_block(self) -> bool {
         matches!(self, Self::V3 | Self::V4 | Self::V5)
     }
@@ -345,8 +359,74 @@ impl MutableBitmap {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CoalesceMode {
+    Disabled,
+    #[default]
+    Megapage,
+    CloudGap {
+        max_gap_bytes: usize,
+        max_span_bytes: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CloudReadOptions {
+    pub use_meta_bundle: bool,
+    pub coalesce: CoalesceMode,
+}
+
+impl Default for CloudReadOptions {
+    fn default() -> Self {
+        Self {
+            use_meta_bundle: true,
+            coalesce: CoalesceMode::Megapage,
+        }
+    }
+}
+
+enum TableSource {
+    Local(File),
+    Blob {
+        store: Arc<dyn BlobStore>,
+        key: String,
+    },
+}
+
+impl TableSource {
+    fn read_exact(&self, reads: &FileReads, bytes: &mut [u8], offset: u64) -> Result<()> {
+        match self {
+            Self::Local(file) => reads.read_exact(file, bytes, offset),
+            Self::Blob { .. } => {
+                bytes.copy_from_slice(&self.read_span(reads, bytes.len(), offset)?);
+                Ok(())
+            }
+        }
+    }
+
+    fn read_span(&self, reads: &FileReads, len: usize, offset: u64) -> Result<Vec<u8>> {
+        match self {
+            Self::Local(file) => {
+                let mut data = vec![0; len];
+                reads.read_exact(file, &mut data, offset)?;
+                Ok(data)
+            }
+            Self::Blob { store, key } => {
+                reads.calls.fetch_add(1, Relaxed);
+                let data = store.get_range(key, offset, len)?;
+                reads.bytes.fetch_add(data.len() as u64, Relaxed);
+                if data.len() != len {
+                    return Err(corrupt("incorrect AMAX blob range length"));
+                }
+                Ok(data)
+            }
+        }
+    }
+}
+
 struct TableFile {
-    file: File,
+    source: TableSource,
+    coalesce: CoalesceMode,
     reads: FileReads,
     cache: CacheTree,
     levels: LevelEncoding,
@@ -378,8 +458,8 @@ impl FileReads {
 }
 
 impl TableFile {
-    fn read_exact(&self, bytes: &mut [u8], offset: u64) -> Result<()> {
-        self.reads.read_exact(&self.file, bytes, offset)
+    fn read_span(&self, len: usize, offset: u64) -> Result<Vec<u8>> {
+        self.source.read_span(&self.reads, len, offset)
     }
 }
 
@@ -614,8 +694,7 @@ impl Leaf {
         if let Some(CachedBlock::KeySeq(block)) = cache.and_then(|cache| cache.get(key, origin)) {
             return Ok(block);
         }
-        let mut bytes = vec![0; meta.wire_size];
-        self.file.read_exact(&mut bytes, meta.offset)?;
+        let bytes = self.file.read_span(meta.wire_size, meta.offset)?;
         self.key_seq_bytes_read
             .fetch_add(meta.wire_size as u64, Relaxed);
         let block = Arc::new(KeySeqBlock::decode(
@@ -649,8 +728,7 @@ impl Leaf {
         if meta.wire_size == 0 {
             return Ok((0, 0));
         }
-        let mut bytes = vec![0; meta.wire_size];
-        self.file.read_exact(&mut bytes, meta.offset)?;
+        let bytes = self.file.read_span(meta.wire_size, meta.offset)?;
         codec::structure_bytes(&bytes, meta.raw_size, meta.max_rep, self.file.levels)
     }
 
@@ -670,8 +748,7 @@ impl Leaf {
         if let Some(decoded) = self.cached_column(meta, origin) {
             return Ok(decoded);
         }
-        let mut bytes = vec![0; meta.wire_size];
-        self.file.read_exact(&mut bytes, meta.offset)?;
+        let bytes = self.file.read_span(meta.wire_size, meta.offset)?;
         self.decode_column(col, &bytes, origin)
     }
 
@@ -721,22 +798,31 @@ impl Leaf {
             let start = directory[first].offset;
             let mut end = start + directory[first].wire_size as u64;
             let mut count = 1;
-            if let Some(page) = page {
-                let page = page.get();
-                for &id in tail {
-                    let meta = &directory[id];
-                    let next_end = meta.offset + meta.wire_size as u64;
-                    if meta.offset / page > (end - 1) / page + 1
-                        || next_end - start > MAX_COALESCED_BYTES
-                    {
-                        break;
+            for &id in tail {
+                let meta = &directory[id];
+                let next_end = meta.offset + meta.wire_size as u64;
+                let merge = match self.file.coalesce {
+                    CoalesceMode::Disabled => false,
+                    CoalesceMode::Megapage => page.is_some_and(|page| {
+                        let page = page.get();
+                        meta.offset / page <= (end - 1) / page + 1
+                            && next_end - start <= MAX_COALESCED_BYTES
+                    }),
+                    CoalesceMode::CloudGap {
+                        max_gap_bytes,
+                        max_span_bytes,
+                    } => {
+                        meta.offset <= end.saturating_add(max_gap_bytes as u64)
+                            && next_end - start <= max_span_bytes as u64
                     }
-                    count += 1;
-                    end = next_end;
+                };
+                if !merge {
+                    break;
                 }
+                count += 1;
+                end = next_end;
             }
-            let mut bytes = vec![0; (end - start) as usize];
-            self.file.read_exact(&mut bytes, start)?;
+            let bytes = self.file.read_span((end - start) as usize, start)?;
             let (span, rest) = remaining.split_at(count);
             for &id in span {
                 let meta = &directory[id];
@@ -813,8 +899,7 @@ impl Leaf {
         {
             return Ok(Some(bucket));
         }
-        let mut bytes = vec![0; meta.wire_size];
-        self.file.read_exact(&mut bytes, meta.offset)?;
+        let bytes = self.file.read_span(meta.wire_size, meta.offset)?;
         self.shared_bytes_read[id].fetch_add(meta.wire_size as u64, Relaxed);
         let bucket = Arc::new(SharedBucket::decode(
             &bytes,
@@ -848,47 +933,79 @@ impl Table {
     pub fn open(path: impl AsRef<Path>, cache: Option<Arc<BlockCache>>) -> Result<Self> {
         let file = File::open(path)?;
         let bytes = file.metadata()?.len();
-        let mut header = [0; HEADER as usize];
+        Self::open_source(
+            TableSource::Local(file),
+            bytes,
+            cache,
+            CoalesceMode::Megapage,
+        )
+    }
+
+    /// Open an immutable object. When the sidecar exists, it contains all
+    /// metadata needed to open the table in one GET without issuing a HEAD.
+    pub fn open_blob(
+        store: Arc<dyn BlobStore>,
+        key: impl Into<String>,
+        cache: Option<Arc<BlockCache>>,
+        options: CloudReadOptions,
+    ) -> Result<Self> {
+        let key = key.into();
+        if options.use_meta_bundle
+            && let Ok(bundle) = store.get(&format!("{key}.meta"))
+        {
+            let (bytes, version, headers) = decode_meta_bundle(&bundle)?;
+            let reads = FileReads::default();
+            reads.calls.store(1, Relaxed);
+            reads.bytes.store(bundle.len() as u64, Relaxed);
+            return Self::from_headers(
+                TableFile {
+                    source: TableSource::Blob { store, key },
+                    reads,
+                    cache: CacheTree::new(cache, false)?,
+                    levels: version.level_encoding(),
+                    coalesce: options.coalesce,
+                },
+                bytes,
+                headers,
+            );
+        }
+        let bytes = store.head_len(&key)?;
+        Self::open_source(
+            TableSource::Blob { store, key },
+            bytes,
+            cache,
+            options.coalesce,
+        )
+    }
+
+    fn open_source(
+        source: TableSource,
+        bytes: u64,
+        cache: Option<Arc<BlockCache>>,
+        coalesce: CoalesceMode,
+    ) -> Result<Self> {
         let reads = FileReads::default();
-        reads.read_exact(&file, &mut header, 0)?;
-        let version = match &header[..8] {
-            b"ASTRSC01" => Version::V1,
-            b"ASTRSC02" => Version::V2,
-            b"ASTRSC03" => Version::V3,
-            b"ASTRSC04" => Version::V4,
-            b"ASTRSC05" => Version::V5,
-            _ => return Err(corrupt("AMAX file magic")),
-        };
-        if u64::from_le_bytes(header[8..].try_into().unwrap()) != bytes {
-            return Err(corrupt("AMAX file length"));
-        }
-        let file = Arc::new(TableFile {
-            file,
-            reads,
-            cache: CacheTree::new(cache, false)?,
-            levels: version.level_encoding(),
-        });
-        let mut offset = HEADER;
-        let mut first_pos = 0;
-        let mut headers: Vec<PageZero> = Vec::new();
-        while offset < bytes {
-            let (zero, next) = read_zero(&file, offset, bytes, first_pos, version)?;
-            if headers
-                .last()
-                .is_some_and(|prev| prev.max_key() >= zero.min_key())
-            {
-                return Err(corrupt("unordered AMAX leaf keys"));
-            }
-            if headers
-                .last()
-                .is_some_and(|prev| prev.physical_page_size != zero.physical_page_size)
-            {
-                return Err(corrupt("inconsistent AMAX physical page size"));
-            }
-            first_pos += zero.row_count as u64;
-            offset = next;
-            headers.push(zero);
-        }
+        let read = |buf: &mut [u8], offset| source.read_exact(&reads, buf, offset);
+        let version = read_version(&read, bytes)?;
+        let headers = walk_zeros(&read, bytes, version, |_, _, _, _| {})?;
+        Self::from_headers(
+            TableFile {
+                source,
+                reads,
+                cache: CacheTree::new(cache, false)?,
+                levels: version.level_encoding(),
+                coalesce,
+            },
+            bytes,
+            headers,
+        )
+    }
+
+    fn from_headers(file: TableFile, bytes: u64, headers: Vec<PageZero>) -> Result<Self> {
+        let file = Arc::new(file);
+        let first_pos = headers
+            .last()
+            .map_or(0, |zero| zero.first_pos + zero.row_count as u64);
         let bitmap = Arc::new(MutableBitmap {
             inner: DeleteBitmap::new(first_pos)?,
             len: first_pos as usize,
@@ -1058,6 +1175,16 @@ impl Table {
     pub fn reset_pread_count(&self) {
         self.file.reads.calls.store(0, Relaxed);
         self.file.reads.bytes.store(0, Relaxed);
+    }
+
+    /// Source read calls and transferred bytes, including the metadata GET
+    /// when opened with a bundle. HEAD requests are excluded.
+    pub fn file_reads(&self) -> (u64, u64) {
+        (self.pread_count(), self.pread_bytes())
+    }
+
+    pub fn reset_file_reads(&self) {
+        self.reset_pread_count();
     }
 
     /// Approximate resident table metadata, excluding decoded blocks and
@@ -1535,21 +1662,68 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn read_zero(
-    file: &TableFile,
-    offset: u64,
-    end: u64,
-    pos: u64,
-    version: Version,
-) -> Result<(PageZero, u64)> {
-    let prefix_len = if version.has_key_block() { 8 } else { 4 };
-    if end - offset < prefix_len as u64 {
-        return Err(corrupt("truncated AMAX Page Zero length"));
+fn read_version(read: &impl Fn(&mut [u8], u64) -> Result<()>, bytes: u64) -> Result<Version> {
+    let mut header = [0; HEADER as usize];
+    read(&mut header, 0)?;
+    if &header[..7] != b"ASTRSC0" {
+        return Err(corrupt("AMAX file magic"));
     }
-    let mut prefix = [0; 8];
-    file.read_exact(&mut prefix[..prefix_len], offset)?;
-    let start = offset + prefix_len as u64;
-    let mut sizes = Input(&prefix[..prefix_len]);
+    let version = Version::from_number(header[7].wrapping_sub(b'0'))?;
+    if u64::from_le_bytes(header[8..].try_into().unwrap()) != bytes {
+        return Err(corrupt("AMAX file length"));
+    }
+    Ok(version)
+}
+
+fn push_zero(headers: &mut Vec<PageZero>, zero: PageZero) -> Result<()> {
+    if let Some(prev) = headers.last() {
+        if prev.max_key() >= zero.min_key() {
+            return Err(corrupt("unordered AMAX leaf keys"));
+        }
+        if prev.physical_page_size != zero.physical_page_size {
+            return Err(corrupt("inconsistent AMAX physical page size"));
+        }
+    }
+    headers.push(zero);
+    Ok(())
+}
+
+fn walk_zeros(
+    read: &impl Fn(&mut [u8], u64) -> Result<()>,
+    bytes: u64,
+    version: Version,
+    mut visit: impl FnMut(u64, u64, &[u8], &[u8]),
+) -> Result<Vec<PageZero>> {
+    let mut headers = Vec::new();
+    let mut offset = HEADER;
+    let mut pos = 0;
+    let prefix_len = zero_prefix_len(version);
+    while offset < bytes {
+        if bytes - offset < prefix_len as u64 {
+            return Err(corrupt("truncated AMAX Page Zero length"));
+        }
+        let mut prefix = [0; 8];
+        let prefix = &mut prefix[..prefix_len];
+        read(prefix, offset)?;
+        let start = offset + prefix_len as u64;
+        let (wire_size, raw_size) = zero_sizes(prefix, bytes - start, version)?;
+        let mut wire = vec![0; wire_size];
+        read(&mut wire, start)?;
+        let (zero, next) = decode_zero_wire(&wire, start, bytes, pos, version, raw_size)?;
+        pos += zero.row_count as u64;
+        push_zero(&mut headers, zero)?;
+        visit(offset, next, prefix, &wire);
+        offset = next;
+    }
+    Ok(headers)
+}
+
+fn zero_prefix_len(version: Version) -> usize {
+    if version.has_key_block() { 8 } else { 4 }
+}
+
+fn zero_sizes(prefix: &[u8], available: u64, version: Version) -> Result<(usize, usize)> {
+    let mut sizes = Input(prefix);
     let wire_size = sizes.u32()?;
     let max_wire = MAX_PAGE_ZERO
         + if version.has_key_block() {
@@ -1557,23 +1731,99 @@ fn read_zero(
         } else {
             0
         };
-    if !(4..=max_wire).contains(&wire_size) || wire_size as u64 > end - start {
+    if !(4..=max_wire).contains(&wire_size) || wire_size as u64 > available {
         return Err(corrupt("AMAX Page Zero length"));
     }
-    let mut wire = vec![0; wire_size];
-    file.read_exact(&mut wire, start)?;
-    let data = start + wire_size as u64;
-    let header_bytes = prefix_len + wire_size;
-    if version.has_key_block() {
-        let raw_size = sizes.u32()?;
-        if raw_size > MAX_PAGE_ZERO {
-            return Err(corrupt("AMAX meta header raw size"));
-        }
-        let raw = unframe(&wire, raw_size)?;
-        decode_zero(&raw, data, end, pos, version, header_bytes)
+    let raw_size = if version.has_key_block() {
+        sizes.u32()?
     } else {
-        decode_zero(check_crc(&wire)?, data, end, pos, version, header_bytes)
+        0
+    };
+    if raw_size > MAX_PAGE_ZERO {
+        return Err(corrupt("AMAX meta header raw size"));
     }
+    Ok((wire_size, raw_size))
+}
+
+fn decode_zero_wire(
+    wire: &[u8],
+    start: u64,
+    end: u64,
+    pos: u64,
+    version: Version,
+    raw_size: usize,
+) -> Result<(PageZero, u64)> {
+    let data = start + wire.len() as u64;
+    let header_bytes = zero_prefix_len(version) + wire.len();
+    if version.has_key_block() {
+        decode_zero(
+            &unframe(wire, raw_size)?,
+            data,
+            end,
+            pos,
+            version,
+            header_bytes,
+        )
+    } else {
+        decode_zero(check_crc(wire)?, data, end, pos, version, header_bytes)
+    }
+}
+
+/// Extract the exact on-disk Page Zero frames of a settled AMAX file.
+pub fn extract_meta_bundle(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let bytes = file.metadata()?.len();
+    let read = |buf: &mut [u8], offset| Ok(file.read_exact_at(buf, offset)?);
+    let version = read_version(&read, bytes)?;
+    let mut bundle = META_MAGIC.to_vec();
+    bundle.extend_from_slice(&bytes.to_le_bytes());
+    bundle.push(version as u8);
+    let count_at = bundle.len();
+    bundle.extend_from_slice(&[0; 4]);
+    let headers = walk_zeros(&read, bytes, version, |offset, next, prefix, wire| {
+        bundle.extend_from_slice(&offset.to_le_bytes());
+        bundle.extend_from_slice(&next.to_le_bytes());
+        bundle.extend_from_slice(prefix);
+        bundle.extend_from_slice(wire);
+    })?;
+    let count = u32::try_from(headers.len()).map_err(|_| Error::Exhausted)?;
+    bundle[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+    bundle.extend_from_slice(&crc32fast::hash(&bundle).to_le_bytes());
+    Ok(bundle)
+}
+
+fn decode_meta_bundle(bytes: &[u8]) -> Result<(u64, Version, Vec<PageZero>)> {
+    let mut input = Input(check_crc(bytes)?);
+    if input.take(8)? != META_MAGIC {
+        return Err(corrupt("AMAX metadata bundle magic"));
+    }
+    let end = input.u64()?;
+    let version = Version::from_number(input.byte()?)?;
+    let count = input.u32()?;
+    let prefix_len = zero_prefix_len(version);
+    let mut headers = Vec::new();
+    let mut offset = HEADER;
+    let mut pos = 0;
+    for _ in 0..count {
+        if input.u64()? != offset || end.saturating_sub(offset) < prefix_len as u64 {
+            return Err(corrupt("AMAX metadata bundle leaf offset"));
+        }
+        let expected_next = input.u64()?;
+        let start = offset + prefix_len as u64;
+        let (size, raw_size) = zero_sizes(input.take(prefix_len)?, end - start, version)?;
+        let (zero, next) = decode_zero_wire(input.take(size)?, start, end, pos, version, raw_size)?;
+        if next != expected_next {
+            return Err(corrupt("AMAX metadata bundle next leaf offset"));
+        }
+        offset = next;
+        pos += zero.row_count as u64;
+        push_zero(&mut headers, zero)?;
+    }
+    input.finish()?;
+    if offset != end {
+        return Err(corrupt("AMAX metadata bundle file length"));
+    }
+    Ok((end, version, headers))
 }
 
 fn decode_zero(

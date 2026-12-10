@@ -1,0 +1,218 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use datafusion::common::ScalarValue;
+use datafusion::prelude::SessionContext;
+use lsm_cloud::{CloudProfile, CloudSnapshotPublisher, CloudSnapshotReader, MeteredBlobStore};
+use lsm_engine::BlockCache;
+use lsm_engine::schemaless::{
+    BlobStore, CloudReadOptions, Document, JsonValue, LocalFsBlobStore, NvmeCachePolicy,
+    SnapshotMode, SnapshotStore, Table, TableOptions, TableWriter,
+};
+use lsm_table::{LiveSchemalessTableProvider, create_schemaless_session};
+
+fn doc(key: &str, seq: u64, body: Option<&str>) -> Document {
+    Document {
+        key: key.as_bytes().to_vec(),
+        seq,
+        value: body.map(|body| JsonValue::parse(body).unwrap()),
+    }
+}
+
+fn reader(store: Arc<dyn BlobStore>, cache: &Path) -> CloudSnapshotReader {
+    CloudSnapshotReader::new(
+        store,
+        "workload",
+        1 << 20,
+        cache,
+        1 << 20,
+        NvmeCachePolicy::Selective {
+            max_admit_bytes: 256 << 10,
+        },
+        CloudReadOptions::default(),
+    )
+    .unwrap()
+}
+
+fn session(reader: &CloudSnapshotReader) -> SessionContext {
+    let session = create_schemaless_session(2, true);
+    session
+        .register_table(
+            "events",
+            Arc::new(LiveSchemalessTableProvider::new(reader.live())),
+        )
+        .unwrap();
+    session
+}
+
+async fn answers(session: &SessionContext) -> Vec<Vec<Vec<String>>> {
+    let mut answers = Vec::new();
+    for sql in [
+        "SELECT json_get_str(_doc, '$.commit.collection') c, count(*) FROM events GROUP BY c ORDER BY c",
+        "SELECT count(*) FROM events WHERE json_get_i64(_doc, '$.time_us') >= 2 AND json_get_str(_doc, '$.commit.record.text') <> ''",
+        "SELECT tag, count(*) FROM (SELECT unnest(json_get_str_list(_doc,'$.commit.record.facets[].features[].$type')) tag FROM events) GROUP BY tag ORDER BY tag",
+        "SELECT tag, n FROM (SELECT json_type(_doc, '$.commit.record.subject') tag, count(*) n FROM events GROUP BY 1) WHERE tag IN ('object', 'str') ORDER BY tag",
+    ] {
+        let batches = session.sql(sql).await.unwrap().collect().await.unwrap();
+        answers.push(
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|column| {
+                                ScalarValue::try_from_array(column, row)
+                                    .unwrap()
+                                    .to_string()
+                            })
+                            .collect()
+                    })
+                })
+                .collect(),
+        );
+    }
+    answers
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disaggregated_writer_and_stateless_reader_match_over_local_blob_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.amax");
+    let origin: Arc<dyn BlobStore> =
+        Arc::new(LocalFsBlobStore::new(dir.path().join("origin")).unwrap());
+    let reads = Arc::new(MeteredBlobStore::new(origin.clone(), CloudProfile::LocalS3));
+    let writer_dir = dir.path().join("writer");
+    std::fs::create_dir(&writer_dir).unwrap();
+    let a = r#"{"time_us":3,"commit":{"collection":"post","record":{"text":"a","facets":[{"features":[{"$type":"link"}]}],"subject":"old"}}}"#;
+    let b =
+        r#"{"time_us":1,"commit":{"collection":"like","record":{"text":"","subject":{"a":1}}}}"#;
+    let c = r#"{"time_us":4,"commit":{"collection":"post","record":{"text":"c","facets":[{"features":[{"$type":"mention"}]}],"subject":"preserved"}}}"#;
+    let a2 =
+        r#"{"time_us":5,"commit":{"collection":"profile","record":{"text":"","subject":{"b":2}}}}"#;
+    let d = r#"{"time_us":6,"commit":{"collection":"post","record":{"text":"d","facets":[{"features":[{"$type":"link"}]}],"subject":"fresh"}}}"#;
+    let mut file = TableWriter::create(&base, 100).unwrap();
+    file.append(&[
+        doc("a", 1, Some(a)),
+        doc("b", 2, Some(b)),
+        doc("c", 3, Some(c)),
+    ])
+    .unwrap();
+    file.finish().unwrap();
+    let table = Arc::new(Table::open(&base, None).unwrap());
+    let cache = Arc::new(BlockCache::new(1 << 20, 2));
+    let mut writer = SnapshotStore::open_with_mode(
+        &writer_dir,
+        table.clone(),
+        cache.clone(),
+        TableOptions::default(),
+        1,
+        None,
+        SnapshotMode::Mow,
+    )
+    .unwrap();
+    let mut publisher = CloudSnapshotPublisher::new(origin.clone(), "workload");
+    assert_eq!(publisher.publish(&base, &writer).unwrap().generation, 0);
+    let reader_a = reader(reads.clone(), &dir.path().join("node-a"));
+    assert_eq!(reader_a.refresh().unwrap().expected_live_docs, 3);
+    // Manifest + base.meta + bitmap, all whole-object GETs.
+    assert_eq!(reads.stats().get_calls, 3);
+    assert_eq!(reads.stats().head_calls, 0);
+    let pinned = reader_a.live().snapshot();
+    let session_a = session(&reader_a);
+    assert_eq!(
+        answers(&session_a).await,
+        vec![
+            vec![vec!["like", "1"], vec!["post", "2"]],
+            vec![vec!["2"]],
+            vec![vec!["link", "1"], vec!["mention", "1"]],
+            vec![vec!["object", "1"], vec!["str", "2"]],
+        ]
+    );
+    writer
+        .commit(vec![doc("a", 4, Some(a2)), doc("b", 5, None)])
+        .unwrap();
+    assert_eq!(
+        publisher
+            .publish(&base, &writer)
+            .unwrap()
+            .expected_live_docs,
+        2
+    );
+    assert_eq!(reader_a.refresh().unwrap().generation, 1);
+    assert_eq!(
+        reader_a
+            .live()
+            .snapshot()
+            .with_stack(|stack| stack.get_document(b"b"))
+            .unwrap(),
+        None
+    );
+    writer.commit(vec![doc("d", 6, Some(d))]).unwrap();
+    let before_compaction = publisher.publish(&base, &writer).unwrap();
+    assert_eq!(before_compaction.generation, 2);
+    assert_eq!(reader_a.refresh().unwrap(), before_compaction);
+    assert_eq!(writer.finish().unwrap().flushes, 2);
+    let compacting = SnapshotStore::open_with_mode(
+        &writer_dir,
+        table.clone(),
+        cache.clone(),
+        TableOptions::default(),
+        1,
+        Some(2),
+        SnapshotMode::Mow,
+    )
+    .unwrap();
+    assert_eq!(compacting.finish().unwrap().compactions, 1);
+    let settled = SnapshotStore::open_with_mode(
+        &writer_dir,
+        table,
+        cache,
+        TableOptions::default(),
+        1,
+        None,
+        SnapshotMode::Mow,
+    )
+    .unwrap();
+    let final_manifest = publisher.publish(&base, &settled).unwrap();
+    assert_eq!(final_manifest.run_keys, ["workload/l1-2.amax"]);
+    assert_eq!(final_manifest.generation, before_compaction.generation);
+    assert_ne!(final_manifest.mow_bmap_key, before_compaction.mow_bmap_key);
+    assert_eq!(final_manifest.expected_live_docs, 3);
+    drop(settled);
+    std::fs::remove_dir_all(writer_dir).unwrap();
+    std::fs::remove_file(base).unwrap();
+
+    reads.reset_stats();
+    assert_eq!(reader_a.refresh().unwrap(), final_manifest);
+    assert_eq!(reads.stats().get_calls, 3); // Reuses the base table.
+    let reader_b = reader(reads.clone(), &dir.path().join("node-b"));
+    assert_eq!(reader_b.refresh().unwrap(), final_manifest);
+    let expected = vec![
+        vec![vec!["post", "2"], vec!["profile", "1"]],
+        vec![vec!["2"]],
+        vec![vec!["link", "1"], vec!["mention", "1"]],
+        vec![vec!["object", "1"], vec!["str", "2"]],
+    ];
+    assert_eq!(answers(&session_a).await, expected);
+    assert_eq!(answers(&session(&reader_b)).await, expected);
+    assert!(reader_b.nvme().stats().nvme_used_bytes > 0);
+    let pinned_doc = pinned
+        .with_stack(|stack| stack.get_document(b"b"))
+        .unwrap()
+        .unwrap();
+    assert!(pinned_doc.semantic_eq(&JsonValue::parse(b).unwrap()));
+
+    // A bad publication leaves the live reader on its last complete snapshot.
+    let mut invalid = final_manifest.clone();
+    invalid.expected_live_docs += 1;
+    origin
+        .put(
+            "workload/manifest.json",
+            &serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+    assert!(reader_a.refresh().is_err());
+    assert_eq!(answers(&session_a).await, expected);
+}

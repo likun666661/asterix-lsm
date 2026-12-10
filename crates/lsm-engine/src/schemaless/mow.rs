@@ -206,15 +206,24 @@ impl TableBitmap {
 
 /// Bind masks to the exact run layout: compaction can replace a checkpoint
 /// at the same flushed generation and leave both layouts on disk after a crash.
-pub(super) type RunLayout<'a> = (usize, u8, &'a Table);
+pub type MowRunLayout<'a> = (usize, u8, &'a Table);
 
 pub(super) fn load_checkpoint(
     root: &Path,
     generation: usize,
-    layout: &[RunLayout<'_>],
+    layout: &[MowRunLayout<'_>],
 ) -> Result<Vec<Arc<TableBitmap>>> {
     let bytes = fs::read(root.join(format!("mow-{generation}.bmap")))?;
-    let mut input = Decoder::new(check_crc(&bytes)?);
+    load_mow_bitmaps_from_bytes(&bytes, generation, layout)
+}
+
+/// Decode the durable MOW checkpoint for an exact, ordered run layout.
+pub fn load_mow_bitmaps_from_bytes(
+    bytes: &[u8],
+    generation: usize,
+    layout: &[MowRunLayout<'_>],
+) -> Result<Vec<Arc<TableBitmap>>> {
+    let mut input = Decoder::new(check_crc(bytes)?);
     if input.take(MAGIC.len())? != MAGIC
         || input.u64()? != generation as u64
         || input.u64()? != layout.len() as u64
@@ -237,12 +246,15 @@ pub(super) fn load_checkpoint(
     Ok(bitmaps)
 }
 
-pub(super) fn save_checkpoint(
-    root: &Path,
+/// Serialize the same CRC-protected checkpoint used by the local store.
+pub fn serialize_mow_bitmaps(
     generation: usize,
-    layout: &[RunLayout<'_>],
+    layout: &[MowRunLayout<'_>],
     bitmaps: &[Arc<TableBitmap>],
-) -> Result<()> {
+) -> Result<Vec<u8>> {
+    if layout.len() != bitmaps.len() {
+        return Err(corrupt("MOW checkpoint bitmap count"));
+    }
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&(generation as u64).to_le_bytes());
     bytes.extend_from_slice(&(layout.len() as u64).to_le_bytes());
@@ -253,6 +265,16 @@ pub(super) fn save_checkpoint(
         bitmap.encode(table, &mut bytes);
     }
     bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+    Ok(bytes)
+}
+
+pub(super) fn save_checkpoint(
+    root: &Path,
+    generation: usize,
+    layout: &[MowRunLayout<'_>],
+    bitmaps: &[Arc<TableBitmap>],
+) -> Result<()> {
+    let bytes = serialize_mow_bitmaps(generation, layout, bitmaps)?;
     let path = root.join(format!("mow-{generation}.bmap"));
     let temp = path.with_extension("bmap.tmp");
     let mut file = File::create(&temp)?;
