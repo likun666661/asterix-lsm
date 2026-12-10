@@ -9,6 +9,7 @@ mod config;
 mod db;
 mod error;
 mod filter;
+pub mod filters;
 mod flow_control;
 mod format;
 pub mod inverted;

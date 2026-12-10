@@ -13,6 +13,8 @@ mod format;
 pub mod index;
 pub mod inverted;
 mod json;
+mod leaf_filters;
+pub use leaf_filters::{LeafFilterKind, TableLeafFilters};
 pub(crate) mod key_seq;
 mod merge;
 mod mow;

@@ -937,7 +937,7 @@ impl Leaf {
 pub struct Table {
     file: Arc<TableFile>,
     leaves: Vec<Leaf>,
-    bitmap: Arc<MutableBitmap>,
+    pub(super) bitmap: Arc<MutableBitmap>,
     bytes: u64,
     inverted: Option<SchemalessInvertedIndex>,
 }
