@@ -415,10 +415,30 @@ Keeping **`crates/lsm-engine` 100% free of new external dependencies** and **zer
 
 ---
 
+### Stage 9 — Modern Database Filters Benchmark & `ASTRSC05` Leaf-Pruning Integration (`BlockedBloom`, `SuRF`, `Proteus`, `SNARF`, `GRF`, `Memento`, `Aeris`)
+👉 Full empirical analysis of all 6 filter families (SIGMOD 2018–2026), 2 publication figures (`fig56`–`fig57`), and production selection matrix: **[docs/stage9-modern-filters-deep-dive-report.md](docs/stage9-modern-filters-deep-dive-report.md)**
+
+Keeping **`crates/lsm-engine` 100% free of new external dependencies** and **zero wire-format changes to `ASTRSC01–05`**, we implemented Professor Huanchen Zhang's complete lineage of modern filters in pure Rust ([crates/lsm-engine/src/filters/](crates/lsm-engine/src/filters/mod.rs)) — `BlockedBloom`, `SuRF` (`LOUDS-Dense`/`LOUDS-Sparse` + `Hash`/`Real` suffixes, SIGMOD '18), `Proteus` (CPFPR self-designing Trie + Prefix Bloom, SIGMOD '22), `SNARF` (Learned CDF + Golomb blocks, VLDB '22), `GRF` (Global LSM Range Filter with MVCC Shape Encoding, SIGMOD '24), and `Memento` / `Aeris` (Monotonically Adaptive Keepsake-Box Range Filter, SIGMOD '26) — verified **`0` false negatives across all `718` benchmark runs & `100% exact_parity`** on real `ASTRSC05` tables:
+
+- **Exp 1 — No-Silver-Bullet Pareto Frontier (`480` runs, `8–24 bpk`)**:
+  - **Smooth / Real Timestamps (`bluesky_time_us`, `16 target bpk`)**: **`SNARF`** (`14.50 actual bpk`) achieves **`0.008%` / `0.010%` / `0.001%` FPR** across `Short / Med / LongRange` (`160×–216×` lower FPR than `SuRF-Real`).
+  - **Adversarial Clustered Keys (`correlated_u64`)**: `SuRF-Real` (`96.65%`) & `SNARF` (`99.999%`) collapse, while spatially robust **`Memento`** holds **`0.388%` FPR (`42–104 ns`)** and self-designing **`Proteus`** recovers to **`3.64%`**.
+  - **Long Shared-Prefix Strings (`bluesky_did` = `did:plc:...`)**: Trie skeleton consumes `SuRF`'s budget (`50%–100%` FPR), while **`BlockedBloom`** achieves **`0.216%` FPR, `15.4 ns` probe (`22×` faster), and `171.7M keys/s` build (`6.2×` faster)**!
+- **Exp 2 — `Aeris` Monotonic Adaptivity Under Zipf Temporal Skew (`500k` queries)**: On `bluesky_time_us` `ShortRange (12 bpk)` under **`Zipf(1.5)`**, **`Aeris`** permanently repairs just **`389`** colliding partitions to slash effective FPR **`49.4×` below `Memento`** (`3.84% -> 0.0778%`) and **`302×` below `SuRF-Real`** (`23.51%`) with zero probe slowdown (`41.5 ns` vs `42.0 ns`) *(honestly noting that our prototype's in-memory reverse map adds 64 bpk vs. the paper's on-disk $B^\epsilon$-tree reverse map)*.
+- **Exp 3 — `GRF` (Shape Encoding) on 12-Run 4-Level LSM (`16 bpk`, MVCC Verified)**: Collapses filter probes from `11.99` to **`1.00` probe/query (`12×` fewer)**, cuts false-positive runs **`2.29×` vs `PerRun-SNARF` & `255×` vs `PerRun-SuRF-Real`** (`0.00499` vs `0.0114` / `1.27` runs/query), runs **`12.2×–12.7×` faster CPU probing (`424–435 ns` vs `5,190–5,509 ns`)**, with **`0` MVCC false negatives** across concurrent flushes and L0→L1 compaction!
+- **Exp 4 — Real `ASTRSC05` Leaf Pruning (Solving Stage 2.5's Key-Order Orthogonality Trap!)**:
+  - **Bluesky 1M `time_us` Orthogonal Windows (`R=500 µs`, `63` leaves)**: `ZoneMap-Only` prunes **`0.0%`** (`4.09 ms`); **`1.48 MB` `SNARF`** prunes **`98.2%–98.6%`** (`4.09 -> 0.092 ms` = **`44.4×` faster!**); under **`Zipf(1.2)`**, **`Aeris`** hits **`0.0718 ms` (`57.0×` faster — fastest overall!)**.
+  - **High-Cardinality String Point Lookups**: **`0.27 MB` `BlockedBloom`** on Bluesky `$.did` prunes **`99.06%`** leaves (`17.24 ms -> 3.0 µs` = **`5,748×` faster!**); **`3.06 MB` `BlockedBloom`** on BGL 4.75M `$.node` prunes **`97.38%`** leaves (`49.50 -> 0.245 ms` = **`202×` faster**, **`51.5×` faster & `2.8×` smaller than `SuRF`**)!
+
+![Stage 9 (Part 1): Filter Pareto Trade-Offs & Temporal Skew Adaptation](docs/figures/fig56_stage9_filter_pareto.png)
+![Stage 9 (Part 2): Global GRF vs Per-Run LSM Probes & ASTRSC05 Leaf Pruning](docs/figures/fig57_stage9_grf_leaf_pruning.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (128 offline tests + 1 live RustFS S3 SigV4 integration test)
+# Run full workspace tests (135 offline tests + 1 live RustFS S3 SigV4 integration test)
 cargo test --workspace
 
 # Strict lint check
@@ -496,7 +516,10 @@ target/release/lsm-schemaless-bench stage7 bench-data/jsonbench-run bench-data/s
 # Run Stage 8 Unified 3-Tier .inv Full-Text Inverted Index Inside Schemaless ASTRSC05 (8.40M docs)
 target/release/lsm-schemaless-bench stage8 bench-data/jsonbench-run bench-data/stage6-work
 
-# Regenerate all 55 publication figures (300 DPI)
+# Run Stage 9 Modern Database Filters Benchmark & ASTRSC05 Leaf-Pruning Integration (6 Filter Families)
+target/release/lsm-schemaless-bench stage9 bench-data/jsonbench-run bench-data/stage6-work
+
+# Regenerate all 57 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -522,6 +545,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_16_mow_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_17_grand_e2e_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage7_cloud_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage8_inverted_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage9_filter_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -530,7 +554,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 
 ## Documentation & Artifacts
 
-- **AsterixDB 12-Year Reference Paper Archive & Companion JSON Tiles Paper (2014–2026, 12 Open-Access PDFs)**: **[docs/papers/README.md](docs/papers/README.md)**
+- **Reference Paper Archive (AsterixDB 2014–2026 + Umbra JSON Tiles + Huanchen Zhang Filter Lineage 2018–2026, 18 Open-Access PDFs)**: **[docs/papers/README.md](docs/papers/README.md)**
 - **Unified VLDB-Format Paper (Stages 1–5.6 Synthesis, CN)**: **[docs/paper/asterix-lsm-vldb-paper.md](docs/paper/asterix-lsm-vldb-paper.md)**
 - **Stage 1 (Ch. 5 Write Stability)**: [SPEC.md](SPEC.md) · [Deep-Dive Report (CN)](docs/stage1-deep-dive-report.md) · [Exp 1 Raw Report](docs/stage1-benchmark-report.md) · [Exp 2 Cache-Miss Report](docs/stage1-cache-miss-mixed-report.md)
 - **Stage 2 (Ch. 4 Auxiliary Structures & DataFusion)**: [SPEC-STAGE2.md](SPEC-STAGE2.md) · [Deep-Dive Report (CN)](docs/stage2-deep-dive-report.md) · [Raw Report](docs/stage2-benchmark-report.md)
@@ -543,6 +567,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 6–6.17 (Complete Schemaless AMAX `ASTRSC01–05`, All 6 PVLDB 2022 Optimizations, Apache DataFusion 56.0 SQL Engine, MOW Live HTAP & Grand 5-Engine 8.40M-Doc Multi-Client E2E Showdown)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md](SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md) · [SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md](SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md) · [SPEC-STAGE6.16-MOW-LIVE-HTAP.md](SPEC-STAGE6.16-MOW-LIVE-HTAP.md) · [SPEC-STAGE6.17-GRAND-MULTICLIENT-E2E.md](SPEC-STAGE6.17-GRAND-MULTICLIENT-E2E.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.16 MOW Raw](docs/stage6.16-mow-htap-raw-report.md) · [Stage 6.17 Grand E2E Raw](docs/stage6.17-grand-multiclient-e2e-raw-report.md)
 - **Stage 7 (Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching)**: [SPEC-STAGE7-CLOUD-S3-NVME-CACHE.md](SPEC-STAGE7-CLOUD-S3-NVME-CACHE.md) · [Deep-Dive Report (CN)](docs/stage7-cloud-s3-deep-dive-report.md) · [Raw Report](docs/stage7-cloud-s3-raw-report.md) · [Cold-Start CSV](docs/stage7-cloud-cold-start.csv) · [Coalescing CSV](docs/stage7-s3-megapage-coalescing.csv) · [NVMe Cache CSV](docs/stage7-nvme-selective-cache.csv) · [Multi-Node CSV](docs/stage7-disaggregated-multinode.csv)
 - **Stage 8 (Unified 3-Tier `.inv` Full-Text Inverted Index Inside Schemaless `ASTRSC05` + DataFusion 56.0 SQL + MOW Live HTAP)**: [SPEC-STAGE8-SCHEMALESS-INVERTED.md](SPEC-STAGE8-SCHEMALESS-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage8-schemaless-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN](docs/stage8-inverted-raw-report.md) · [Footprint CSV](docs/stage8-inverted-footprint.csv) · [Latency CSV](docs/stage8-inverted-sql-latency.csv) · [Live HTAP CSV](docs/stage8-inverted-live-htap.csv)
+- **Stage 9 (Modern Database Filters Benchmark & `ASTRSC05` Leaf Pruning — `BlockedBloom`, `SuRF`, `Proteus`, `SNARF`, `GRF`, `Memento`, `Aeris`)**: [SPEC-STAGE9-MODERN-FILTERS.md](SPEC-STAGE9-MODERN-FILTERS.md) · [Deep-Dive Report (CN)](docs/stage9-modern-filters-deep-dive-report.md) · [Raw Report](docs/stage9-modern-filters-raw-report.md) · [Pareto CSV](docs/stage9-filter-pareto.csv) · [Temporal Skew CSV](docs/stage9-aeris-temporal-skew.csv) · [GRF LSM CSV](docs/stage9-grf-lsm-multirun.csv) · [ASTRSC05 Leaf Pruning CSV](docs/stage9-astrsc05-leaf-pruning.csv)
 
 ## Roadmap
 
@@ -557,4 +582,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 6–6.17**: **Full Schemaless Columnar AMAX (`ASTRSC01–05`) + Apache DataFusion 56.0 SQL Engine + MOW Live HTAP + Grand 5-Engine 8.40M-Doc E2E Showdown** — Pareto #1 footprints (`176.95 MB` Bluesky, `46.69 MB` `http_logs` 2.71M, **`49.62 MB` `BGL` 4.75M = `10.5 B/doc`**) & 8T ingest (`682k` / `2.38M` / `2.00M docs/s`), **MOW Live HTAP (`1,942.3 QPS` Native = `41.0×` over MOR; `971.1 QPS` at `8R+1W` = `13.9×` DuckDB-Struct / `15.7×` Tantivy; `266.9 QPS` live `HASH JOIN` SQL = `5.41×` QPS & `16.2×` lower P95 vs DuckDB-Struct; ONLY high-QPS engine meeting 100% `8k/s` write SLA across both `http_logs` 2.71M & `BGL` 4.75M!)**, and multi-client relational SQL (`RQ1` `HASH JOIN` beating static `DuckDB-Struct` at `1C` `1.25×` & `4C` `1.48×`, sweeping `DuckDB-JSON` `12/12`!)
 - [x] **Stage 7**: **Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching** — real RustFS S3 SigV4 HTTP (`object_store 0.14.2`, zero new deps in `lsm-engine`), single-GET `ASTRMT01` cold-open (`43.9 ms` = `85.3×` vs Serial on Bluesky; `36.6 ms` = `510×` on BGL), Megapage/CloudGap S3 coalescing (`9.08×` on `15-col`, `45.4×` & `62.9×` GET cost cut on `FullAssembly`), scan-resistant `Selective` Tier-2 NVMe cache (`64.5×` faster & `$0.00` S3 GETs at `27%` NVMe budget after `SELECT *` storm), and `1 / 2 / 4` stateless DataFusion 56.0 reader scaling (`4.23×` ColdStart, `3.97×` Live MOW Commits, `100% exact_parity`)
 - [x] **Stage 8**: **Unified 3-Tier `.inv` Full-Text Inverted Index Inside Schemaless `ASTRSC05` + DataFusion 56.0 SQL + MOW Live HTAP (`8.40M` Real Docs)** — multi-path `ASTRSI01` sidecars (`+2.3%` overhead on Bluesky; `3.23×–3.95×` smaller & `3.07×–4.57×` faster 8T build than tokenized Tantivy 0.27.0), zero-column-I/O count-only SQL (`16,863×` speedup on `BGL-FT1`, `9,119×` on `HTTP-FT1`), `BGL-FT4` hybrid SQL beating Tantivy `1.84×`, and `4R+1W` MOW live HTAP (`2,658.5 QPS` SQL = `268.5×` / `3,380.0 QPS` Native = `341.4×`, `P95 3.31–3.42 ms` beating Tantivy `4.10 ms`, at `10.6×` Tantivy's durable write throughput!)
-- [ ] **Stage 9**: Cost-Based Predicate Ordering (DF vs. PageZero ZoneMap selectivity), per-leaf `PageZero` embedded Blocked Bloom Filters for high-cardinality `trace_id`, Time-Partitioned LSM / TWCS zero-cost log TTL + `append_only` fast path, and Multi-Tenant cloud resource governance (Al Hubail et al., PVLDB 2025–2026)
+- [x] **Stage 9**: **Modern Database Filters Benchmark & `ASTRSC05` Leaf-Pruning Integration (`BlockedBloom`, `SuRF`, `Proteus`, `SNARF`, `GRF`, `Memento`, `Aeris`)** — 0 false negatives across 718 measurements (`SNARF` `0.008%` FPR on Bluesky `time_us`; `Memento` `249×` lower FPR than `SuRF` on clustered keys; `Aeris` `49.4×` FPR reduction under `Zipf(1.5)` temporal skew; `GRF` `1.00` global probe = `12.7×` faster CPU probing & `2.29×` fewer FP runs than per-run `SNARF` with 0 MVCC false negatives; real `ASTRSC05` Bluesky `time_us` `98.6%` leaf pruning & `44.4×–57.0×` speedup; `BlockedBloom` `202×–5,748×` speedup on BGL `node` & Bluesky `did`!)
+- [ ] **Stage 10**: Cost-Based Predicate Ordering (DF vs. PageZero ZoneMap selectivity), Time-Partitioned LSM / TWCS zero-cost log TTL + `append_only` fast path, and Multi-Tenant cloud resource governance (Al Hubail et al., PVLDB 2025–2026)

@@ -47,8 +47,14 @@ This directory archives open-access PDFs tracing the 12-year evolution of **Apac
 
 ---
 
-## Companion Comparative Architecture Reference
+## Companion Comparative Architecture & Filter References
 
 | Year | File | Title & Authors | Venue | Relevance to `asterix-lsm` |
 | :---: | :--- | :--- | :--- | :--- |
 | **2021** | [2021_durner_sigmod_json_tiles_umbra.pdf](2021_durner_sigmod_json_tiles_umbra.pdf) | *JSON Tiles: Fast Analytics on Semi-Structured Data* — D. Durner, V. Leis, T. Neumann | ACM SIGMOD 2021 (pp. 445–458) | Comparative JSON columnar design (TUM Umbra: Tile-local schema-on-read + HyperLogLog/frequency CBO stats vs. AsterixDB AMAX global Dremel/SharedData) |
+| **2018** | [2018-zhang-sigmod-surf.pdf](2018-zhang-sigmod-surf.pdf) | *SuRF: Practical Range Query Filtering with Fast Succinct Tries* — H. Zhang, H. Lim, V. Leis, D. G. Andersen, M. Kaminsky, K. Keeton, A. Pavlo | ACM SIGMOD 2018 (Best Paper) | Fast Succinct Trie range filter (~10 bits/key) replacing point-only Bloom filters in LSM engines |
+| **2022** | [2022-knorr-zhang-sigmod-proteus.pdf](2022-knorr-zhang-sigmod-proteus.pdf) | *Proteus: A Self-Designing Range Filter* — E. Knorr, B. Lemaire, A. Lim, S. Idreos, M. Mitzenmacher, M. Bender, H. Zhang | ACM SIGMOD 2022 | Workload-adaptive hybrid prefix Bloom + trie range filter design |
+| **2023** | [2023-wang-zhang-icde-rencoder.pdf](2023-wang-zhang-icde-rencoder.pdf) | *REncoder: A Space-Time Efficient Range Filter with Local Encoder* — Z. Wang, H. Zhang et al. | IEEE ICDE 2023 | Space-time efficient local-encoder range filter for skewed workloads |
+| **2024** | [2024-pandey-zhang-sigmod-beyond-bloom-tutorial.pdf](2024-pandey-zhang-sigmod-beyond-bloom-tutorial.pdf) | *Beyond Bloom: A Tutorial on Future Feature-Rich Filters* — P. Pandey, M. Farach-Colton, N. Dayan, H. Zhang | ACM SIGMOD 2024 Tutorial | Comprehensive taxonomy from Bloom/Cuckoo/Quotient/Ribbon to Range & Adaptive Filters |
+| **2024** | [2024-wang-zhang-sigmod-grf-lsm.pdf](2024-wang-zhang-sigmod-grf-lsm.pdf) | *GRF: A Global Range Filter for LSM-Trees with Shape Encoding* — H. Wang, T. Guo, J. Yang, H. Zhang | ACM SIGMOD 2024 | Cross-level global range filter for LSM-Trees eliminating per-SSTable probe amplification |
+| **2026** | [2026-zhang-sigmod-aeris-filter.pdf](2026-zhang-sigmod-aeris-filter.pdf) | *Aeris Filter: A Strongly and Monotonically Adaptive Range Filter* — H. Zhang et al. | ACM SIGMOD 2026 | Strongly & monotonically adaptive range filter eliminating repeated false positives |
