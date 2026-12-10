@@ -394,10 +394,31 @@ Keeping **`crates/lsm-engine` 100% free of new external dependencies** (zero HTT
 
 ---
 
+### Stage 8 — Unified 3-Tier `.inv` Full-Text Inverted Index Inside Schemaless `ASTRSC05` + DataFusion 56.0 SQL + MOW Live HTAP (`8.40M` Real Docs)
+👉 Full architecture, 12-query `EXPLAIN` pushdown proofs, 2 publication figures (`fig54`–`fig55`), and honest CBO boundary analysis: **[docs/stage8-schemaless-inverted-deep-dive-report.md](docs/stage8-schemaless-inverted-deep-dive-report.md)**
+
+Keeping **`crates/lsm-engine` 100% free of new external dependencies** and **zero wire-format changes to `ASTRSC01–05`**, we unified our Stage 4 3-Tier Hybrid Inverted Index (`BlockFst` + 2-bit tagged 62-bit inline `df<=2` + 128-doc `FOR-Delta` + `RoaringBitmap`) directly into Schemaless AMAX via multi-path `ASTRSI01` sibling sidecars (`<table_path>.inv`), global flat ordinal mapping (`doc_id -> (leaf_idx, row_in_leaf)`), zero-reparse compaction, MOW `TableBitmap` live filtering, `BlobStore` / Tier-2 `NvmeColumnCache` reads, and DataFusion 56.0 SQL pushdown (`json_has_token`, `json_has_all_tokens`, `json_has_any_tokens` + zero-column-I/O count-only fast path):
+
+- **Pareto #1 Storage Footprint & 8-Thread Build (`8.40M` Real Docs vs. Fair Tokenized `Tantivy 0.27.0`)**:
+  - **Bluesky 1M (`$.commit.record.text`)**: **`167.41 MB`** (`163.61 MB` `.amax` + **`3.80 MB` `.inv` = `+2.3%`** overhead; `80.7%` of `141,099` terms are `df<=2` inline!) built in **`1.41 s` (`671.2k docs/s`)** — **`2.58×–3.22×` faster build & `1.39×–1.42×` smaller** than Tantivy (`233.2–238.3 MB`, `3.62–4.53 s`).
+  - **`http_logs` 2.71M (`$.request`)**: **`57.62 MB`** (`1.58 s` = **`1.71M docs/s`**) — **`3.42×–4.57×` faster build & `3.23×–3.65×` smaller** than Tantivy (`185.9–210.4 MB`).
+  - **`BGL` 4.75M (`$.message`)**: **`66.52 MB`** (`3.12 s` = **`1.52M docs/s`**; `77.1%` of `427,568` terms inline!) — **`3.07×–4.07×` faster build & `3.39×–3.95×` smaller** than Tantivy (`225.3–263.0 MB`).
+- **12-Query Full-Text & Hybrid SQL Showdown (`100% exact_parity = true` Across All 5 Engines)**:
+  - **Tier-1 Inline (`df=2`) Zero-Column-I/O Count (`0` `.amax` leaves touched)**: `BGL-FT1` rockets **`16,863×`** in DataFusion SQL (`448.3 -> 0.0266 ms`, `1T` warm; Native **`0.71 µs`** = `3.64×` faster than `Tantivy-MultiSeg` `2.58 µs`), `HTTP-FT1` **`9,119×`** (`266.0 -> 0.0292 ms`), `BSKY-FT1` **`1,294×`** (`34.35 -> 0.0265 ms`).
+  - **Tier-2 `FOR-Delta` + Payload/Agg & Hybrid SQL**: `BGL-FT2` rockets **`2,636×`** (`449.1 -> 0.170 ms` SQL / **`0.0138 ms` Native = `7.57× / 4.82×` faster than Tantivy `MultiSeg / 1Seg`!**); `BGL-FT4` (hybrid text + `FATAL` + `GROUP BY component`) rockets **`226×`** (`276.8 -> 1.225 ms` `1T` SQL — **`1.84×` faster than BOTH `Tantivy-MultiSeg` `2.255 ms` & `Tantivy-1Seg` `2.261 ms`**; `0.959 ms` `8T`!); `HTTP-FT4` beats `Tantivy-MultiSeg` `1.30×` & `Tantivy-1Seg` `4.34×` (`1T` warm). *(Honest CBO finding: on ultra-dense `HTTP-FT3` `images + status=404` and 1-leaf `BGL-FT5` `error + time window`, unconditional inverted-first loses to selective structured/ZoneMap-first scans, pinpointing Cost-Based Predicate Ordering as the next surgical unlock.)*
+- **Live MOW Mixed Full-Text + Analytical HTAP (`4R + 1W`, `10 s`, `269,800+` Generation-Exact Reads)**:
+  - **BGL 4.75M**: DataFusion SQL jumps **`268.5×`** (`9.9 -> 2,658.5 QPS`, **`P50 0.685 ms`**, **`P95 3.42 ms` — beating `Tantivy-MultiSeg` `P95 4.10 ms`!**; Native **`3,380.0 QPS` = `341.4×`, `P95 3.31 ms`**) while sustaining **`11,683 durable mutations/s` (`Commit P50 3.94 ms`)** — **`10.6×` higher write throughput & `19.8×` lower commit P50** than `Tantivy-Tokenized-MultiSeg` (`1,104 ops/s`, `78.1 ms`)!
+  - **Bluesky 1M**: Jumps **`17.7×` SQL / `35.9×` Native** (`94.7 -> 1,677.2 / 3,397.8 QPS`) at **`11,587–11,606 durable ops/s` (`10.9×` Tantivy's `1,066 ops/s`, `20.3×` lower commit P50!)**.
+
+![Stage 8 (Part 1): Full-Text Footprint, 8T Build & Warm 8T Query Latency](docs/figures/fig54_stage8_inverted_footprint_and_latency.png)
+![Stage 8 (Part 2): Live MOW Full-Text & Analytical HTAP (4R + 1W, 10 s)](docs/figures/fig55_stage8_inverted_live_htap.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (118 offline tests + 1 live RustFS S3 SigV4 integration test)
+# Run full workspace tests (128 offline tests + 1 live RustFS S3 SigV4 integration test)
 cargo test --workspace
 
 # Strict lint check
@@ -472,7 +493,10 @@ docker run -d --name asterix-lsm-rustfs -p 9000:9000 -p 9001:9001 \
 cargo test -p lsm-cloud --test s3_live -- --ignored --nocapture
 target/release/lsm-schemaless-bench stage7 bench-data/jsonbench-run bench-data/stage6-work
 
-# Regenerate all 53 publication figures (300 DPI)
+# Run Stage 8 Unified 3-Tier .inv Full-Text Inverted Index Inside Schemaless ASTRSC05 (8.40M docs)
+target/release/lsm-schemaless-bench stage8 bench-data/jsonbench-run bench-data/stage6-work
+
+# Regenerate all 55 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -497,6 +521,7 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_15_sql_htap_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_16_mow_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage6_17_grand_e2e_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage7_cloud_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage8_inverted_figures.py
 ```
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
@@ -517,6 +542,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 5, 5.5 & 5.6 (Full-Scale 7.46M Logs, Multi-Core & Lock-Free `MemBatch` HTAP Revenge)**: [SPEC-STAGE5-LOGBENCH.md](SPEC-STAGE5-LOGBENCH.md) · [SPEC-STAGE5-CONCURRENCY.md](SPEC-STAGE5-CONCURRENCY.md) · [SPEC-STAGE5-LOCKFREE-MEMBATCH.md](SPEC-STAGE5-LOCKFREE-MEMBATCH.md) · [Deep-Dive Report (CN)](docs/stage5-logbench-deep-dive-report.md) · [LogBench Raw](docs/stage5-logbench-raw-report.md) · [Concurrency Raw](docs/stage5-concurrency-raw-report.md) · [MemBatch Revenge Raw](docs/stage5-membatch-raw-report.md)
 - **Stage 6–6.17 (Complete Schemaless AMAX `ASTRSC01–05`, All 6 PVLDB 2022 Optimizations, Apache DataFusion 56.0 SQL Engine, MOW Live HTAP & Grand 5-Engine 8.40M-Doc Multi-Client E2E Showdown)**: [SPEC-STAGE6-SCHEMALESS.md](SPEC-STAGE6-SCHEMALESS.md) · [SPEC-STAGE6.5-SHARED-DATA.md](SPEC-STAGE6.5-SHARED-DATA.md) · [SPEC-STAGE6.6-TYPED-VECTORS.md](SPEC-STAGE6.6-TYPED-VECTORS.md) · [SPEC-STAGE6.7-PAGE-ZERO-DELTA.md](SPEC-STAGE6.7-PAGE-ZERO-DELTA.md) · [SPEC-STAGE6.8-ARRAY-DELIMITER.md](SPEC-STAGE6.8-ARRAY-DELIMITER.md) · [SPEC-STAGE6.9-LAZY-SKIP.md](SPEC-STAGE6.9-LAZY-SKIP.md) · [SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md](SPEC-STAGE6.10-MEGAPAGE-CONFISCATION.md) · [SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md](SPEC-STAGE6.11-PKI-SECONDARY-INDEX.md) · [SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md](SPEC-STAGE6.12-MULTICORE-E2E-SHOWDOWN.md) · [SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md](SPEC-STAGE6.13-MULTICORPUS-7M-E2E.md) · [SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md](SPEC-STAGE6.14-DATAFUSION-SCHEMALESS-SQL.md) · [SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md](SPEC-STAGE6.15-DATAFUSION-FULL-SQL-AND-LIVE-HTAP.md) · [SPEC-STAGE6.16-MOW-LIVE-HTAP.md](SPEC-STAGE6.16-MOW-LIVE-HTAP.md) · [SPEC-STAGE6.17-GRAND-MULTICLIENT-E2E.md](SPEC-STAGE6.17-GRAND-MULTICLIENT-E2E.md) · [Deep-Dive Report (CN)](docs/stage6-schemaless-deep-dive-report.md) · [Stage 6.16 MOW Raw](docs/stage6.16-mow-htap-raw-report.md) · [Stage 6.17 Grand E2E Raw](docs/stage6.17-grand-multiclient-e2e-raw-report.md)
 - **Stage 7 (Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching)**: [SPEC-STAGE7-CLOUD-S3-NVME-CACHE.md](SPEC-STAGE7-CLOUD-S3-NVME-CACHE.md) · [Deep-Dive Report (CN)](docs/stage7-cloud-s3-deep-dive-report.md) · [Raw Report](docs/stage7-cloud-s3-raw-report.md) · [Cold-Start CSV](docs/stage7-cloud-cold-start.csv) · [Coalescing CSV](docs/stage7-s3-megapage-coalescing.csv) · [NVMe Cache CSV](docs/stage7-nvme-selective-cache.csv) · [Multi-Node CSV](docs/stage7-disaggregated-multinode.csv)
+- **Stage 8 (Unified 3-Tier `.inv` Full-Text Inverted Index Inside Schemaless `ASTRSC05` + DataFusion 56.0 SQL + MOW Live HTAP)**: [SPEC-STAGE8-SCHEMALESS-INVERTED.md](SPEC-STAGE8-SCHEMALESS-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage8-schemaless-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN](docs/stage8-inverted-raw-report.md) · [Footprint CSV](docs/stage8-inverted-footprint.csv) · [Latency CSV](docs/stage8-inverted-sql-latency.csv) · [Live HTAP CSV](docs/stage8-inverted-live-htap.csv)
 
 ## Roadmap
 
@@ -530,4 +556,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 5, 5.5 & 5.6**: **Full-Scale 7.46M Logs + Multi-Core + Lock-Free Indexed `Arc<MemBatch>` HTAP Revenge** — `5.46×` 8T read scaling (`61.6×` over Tantivy), sub-ms 8T `BGL3` (`0.675 ms`), and mixed HTAP sweep (`148.1k rows/s` durable writes = `9.43×` Tantivy, `512.6 QPS` mixed reads = `5.57×` Tantivy, `BGL3` P50 `2.77 ms` = `14.8×` lower!)
 - [x] **Stage 6–6.17**: **Full Schemaless Columnar AMAX (`ASTRSC01–05`) + Apache DataFusion 56.0 SQL Engine + MOW Live HTAP + Grand 5-Engine 8.40M-Doc E2E Showdown** — Pareto #1 footprints (`176.95 MB` Bluesky, `46.69 MB` `http_logs` 2.71M, **`49.62 MB` `BGL` 4.75M = `10.5 B/doc`**) & 8T ingest (`682k` / `2.38M` / `2.00M docs/s`), **MOW Live HTAP (`1,942.3 QPS` Native = `41.0×` over MOR; `971.1 QPS` at `8R+1W` = `13.9×` DuckDB-Struct / `15.7×` Tantivy; `266.9 QPS` live `HASH JOIN` SQL = `5.41×` QPS & `16.2×` lower P95 vs DuckDB-Struct; ONLY high-QPS engine meeting 100% `8k/s` write SLA across both `http_logs` 2.71M & `BGL` 4.75M!)**, and multi-client relational SQL (`RQ1` `HASH JOIN` beating static `DuckDB-Struct` at `1C` `1.25×` & `4C` `1.48×`, sweeping `DuckDB-JSON` `12/12`!)
 - [x] **Stage 7**: **Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching** — real RustFS S3 SigV4 HTTP (`object_store 0.14.2`, zero new deps in `lsm-engine`), single-GET `ASTRMT01` cold-open (`43.9 ms` = `85.3×` vs Serial on Bluesky; `36.6 ms` = `510×` on BGL), Megapage/CloudGap S3 coalescing (`9.08×` on `15-col`, `45.4×` & `62.9×` GET cost cut on `FullAssembly`), scan-resistant `Selective` Tier-2 NVMe cache (`64.5×` faster & `$0.00` S3 GETs at `27%` NVMe budget after `SELECT *` storm), and `1 / 2 / 4` stateless DataFusion 56.0 reader scaling (`4.23×` ColdStart, `3.97×` Live MOW Commits, `100% exact_parity`)
-- [ ] **Stage 8**: Multi-Tenant resource governance (per-tenant NVMe/S3/CPU quotas & fair scheduling, Al Hubail et al. PVLDB 2025–2026), unified 3-Tier `.inv` full-text index inside `ASTRSC05`, per-leaf `PageZero` embedded Blocked Bloom Filters, and CBO JSON path HLL/frequency statistics (inspired by Umbra *JSON Tiles*)
+- [x] **Stage 8**: **Unified 3-Tier `.inv` Full-Text Inverted Index Inside Schemaless `ASTRSC05` + DataFusion 56.0 SQL + MOW Live HTAP (`8.40M` Real Docs)** — multi-path `ASTRSI01` sidecars (`+2.3%` overhead on Bluesky; `3.23×–3.95×` smaller & `3.07×–4.57×` faster 8T build than tokenized Tantivy 0.27.0), zero-column-I/O count-only SQL (`16,863×` speedup on `BGL-FT1`, `9,119×` on `HTTP-FT1`), `BGL-FT4` hybrid SQL beating Tantivy `1.84×`, and `4R+1W` MOW live HTAP (`2,658.5 QPS` SQL = `268.5×` / `3,380.0 QPS` Native = `341.4×`, `P95 3.31–3.42 ms` beating Tantivy `4.10 ms`, at `10.6×` Tantivy's durable write throughput!)
+- [ ] **Stage 9**: Cost-Based Predicate Ordering (DF vs. PageZero ZoneMap selectivity), per-leaf `PageZero` embedded Blocked Bloom Filters for high-cardinality `trace_id`, Time-Partitioned LSM / TWCS zero-cost log TTL + `append_only` fast path, and Multi-Tenant cloud resource governance (Al Hubail et al., PVLDB 2025–2026)
