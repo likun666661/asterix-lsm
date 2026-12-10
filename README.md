@@ -476,10 +476,29 @@ Building **ONE single unified table/index per corpus** across all 3 corpora (`Bl
 
 ---
 
+### Stage 12 — LSM-Tree Survey Arena: Compaction RUM Pareto Frontier & Bloom Memory Wars (`crates/lsm-engine`, `crates/lsm-bench`)
+👉 Full empirical analysis of Chen Luo & Michael J. Carey's VLDBJ 2020 LSM Survey (§3.2, §3.5, §3.6), 2 publication figures (`fig62`–`fig63`), and production selection guide: **[docs/stage12-lsm-arena-report.md](docs/stage12-lsm-arena-report.md)**
+
+Implementing **6 real on-disk compaction policies** (`Leveling` [`RoundRobin`/`MinOverlap-ChooseBest`], `Tiering`, **Dostoevsky** `LazyLeveling` & `FluidLsm(K,Z)`, **PebblesDB** `PebblesGuards`, and **Mathieu et al.** `Binomial`) and **3 Bloom memory allocation strategies** (`Uniform`, **Monkey** exact Lagrange optimizer, and **ElasticBF** 8-slice live heat-adaptive controller) **directly inside `crates/lsm-engine`** (zero new dependencies, durable `run_id`/guard MANIFEST recovery, **`98/98` exact-oracle & reopen parity**):
+
+- **Exp 1 — Compaction RUM Pareto Arena (`Uniform-Update`, `Zipf-Skew`, `Append-Mostly`, `11` Policy Configs)**:
+  - **`Uniform-Update`**: `Tiering (T=10)` cuts WA **`2.32×`** (`5.53× -> 2.38×`, `+41%` write throughput) at the exact RUM cost (`SA 1.95×`, zero-point I/O `3.5×` worse, short-range `2.4×` worse), while **`Binomial (K=8)`** (`WA 2.66×`, zero-point `0.058`) and **`Dostoevsky Lazy-Leveling (T=4)`** (`WA 3.47×`, `-37%`, zero-point `0.054`) anchor the Pareto frontier.
+  - **`Zipf-Skew`**: **`Dostoevsky Lazy-Leveling (T=4)` sweeps EVERY metric simultaneously** — `-20.3%` lower WA (`1.54×` vs Leveling `1.93×`), #1 lowest Space Amp (`1.07×`), #1 lowest zero-point I/O (`0.0106`), #1 short-range (`3.17`), and #1 long-range (`144.1`)!
+  - **`PebblesDB Guards` Real-Disk Catch**: Wins #1 lowest WA on `Append-Mostly` (`2.40×`), but guard-boundary splitting creates **`457` tiny SSTables** on `Uniform-Update` (vs `32–49` for rivals), dragging real write throughput to the bottom (`17.6k ops/s`)!
+- **Exp 2 — Bloom Filter Memory Wars (Byte-Identical RAM Budget `2–10 bpk`, `Leveling` & `Lazy-Leveling`)**:
+  - **`Monkey` (SIGMOD '17)** slashes real zero-result disk `block_reads/op` by **`2.0×–2.32×`** across ALL budgets `2–10 bpk` on uniform queries (`2 bpk` Lazy-Leveling: `2.833 -> 1.333`, `-52.9%`; `4 bpk`: `1.168 -> 0.503`, `-56.9%`) AND cuts hit-lookup I/O (`3.12 -> 1.44`) at **zero extra RAM**.
+  - **`ElasticBF` (ATC '19)** crushes skewed Zipf tight-memory (`2–4 bpk`) lookups by **`3.90×–4.64×` vs `Uniform` & `1.75×–2.56×` vs `Monkey`** (`Leveling 2 bpk`: `2.025 -> 1.117 -> 0.437 reads/op`, shutting off all `69` cold SSTables to `0.00` slices!), converges in latency at `10 bpk` (confirming Chen Luo §3.6.3!), and **spontaneously rediscovers Monkey's level-skewed allocation even under uniform queries** (`0.937` vs `0.927` at `2 bpk`)!
+- **Exp 3 — Combo Synergy**: **`Dostoevsky Lazy-Leveling (T=4) + Monkey (10 bpk)`** vs `RocksDB-Style Leveling (T=10) + Uniform (10 bpk)` slashes WA **`-34.3%`** (`5.28× -> 3.47×`), cuts compactions **`-60.9%`** (`64 -> 25`), boosts writes **`+26.7%`**, and even beats hit-lookup I/O (`1.000 vs 1.022`); at tight `4 bpk` skewed reads, **`Dostoevsky + ElasticBF`** cuts WA **`-34.5%`** AND zero-point I/O **`-47.0%`** (`0.589 -> 0.312`)!
+
+![Stage 12 (Part 1): Compaction RUM Pareto Arena](docs/figures/fig62_stage12_compaction_rum_pareto.png)
+![Stage 12 (Part 2): Bloom Filter Memory Wars](docs/figures/fig63_stage12_bloom_memory_wars.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (143 offline tests + 1 live RustFS S3 SigV4 integration test)
+# Run full workspace tests (151 offline tests + 1 live RustFS S3 SigV4 integration test)
 cargo test --workspace
 
 # Strict lint check
@@ -563,13 +582,17 @@ target/release/lsm-schemaless-bench stage9 bench-data/jsonbench-run bench-data/s
 # Run Stage 10 Persistent Leaf Filters, DataFusion SQL, simulated S3 and live MOW
 target/release/lsm-schemaless-bench stage10 bench-data/jsonbench-run bench-data/stage6-work
 
-# Run Stage 11: six engines, identical settled data and live replay, 61 figures total after plotting
+# Run Stage 11: six engines, identical settled data and live replay
 cargo build --offline --locked --release -p lsm-schemaless-bench
 target/release/lsm-schemaless-bench stage11 bench-data/jsonbench-run bench-data/stage6-work
 uv run --offline --with 'duckdb==2.0.1' scripts/run_duckdb_stage11_grand.py
 uv run --offline --with matplotlib --with numpy scripts/plot_stage11_grand_figures.py
 
-# Regenerate all 61 publication figures (300 DPI)
+# Run Stage 12: LSM Compaction RUM Pareto Arena & Bloom Memory Wars (63 figures total after plotting)
+cargo run --release --offline --locked -p lsm-bench --bin stage12_arena -- --out-dir docs
+uv run --offline --with matplotlib --with numpy scripts/plot_stage12_arena_figures.py --in-dir docs --out-dir docs/figures
+
+# Regenerate all 63 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -625,6 +648,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 9 (Modern Database Filters Benchmark & `ASTRSC05` Leaf Pruning — `BlockedBloom`, `SuRF`, `Proteus`, `SNARF`, `GRF`, `Memento`, `Aeris`)**: [SPEC-STAGE9-MODERN-FILTERS.md](SPEC-STAGE9-MODERN-FILTERS.md) · [Deep-Dive Report (CN)](docs/stage9-modern-filters-deep-dive-report.md) · [Raw Report](docs/stage9-modern-filters-raw-report.md) · [Pareto CSV](docs/stage9-filter-pareto.csv) · [Temporal Skew CSV](docs/stage9-aeris-temporal-skew.csv) · [GRF LSM CSV](docs/stage9-grf-lsm-multirun.csv) · [ASTRSC05 Leaf Pruning CSV](docs/stage9-astrsc05-leaf-pruning.csv)
 - **Stage 10 (Persistent Per-Leaf Column Filters `ASTRFL01` `.flt`: `BlockedBloom` + `SNARF` Across `ASTRSC05`, DataFusion 56.0 SQL, Cloud S3 & MOW Live HTAP)**: [SPEC-STAGE10-PERSISTENT-LEAF-FILTERS.md](SPEC-STAGE10-PERSISTENT-LEAF-FILTERS.md) · [Deep-Dive Report (CN)](docs/stage10-leaf-filters-deep-dive-report.md) · [Raw Report & EXPLAIN](docs/stage10-leaf-filters-raw-report.md) · [Footprint CSV](docs/stage10-leaf-filter-footprint.csv) · [SQL E2E CSV](docs/stage10-leaf-filter-sql-e2e.csv) · [Live HTAP CSV](docs/stage10-leaf-filter-live-htap.csv)
 - **Stage 11 (Ultimate Grand 6-Engine Multi-Core Unified Showdown — `8.40M` Real Docs: `ASTRSC05-Unified` vs. `Tantivy 0.27.0` vs. `DuckDB 2.0.1`)**: [SPEC-STAGE11-GRAND-UNIFIED-SHOWDOWN.md](SPEC-STAGE11-GRAND-UNIFIED-SHOWDOWN.md) · [Deep-Dive Report (CN)](docs/stage11-grand-unified-showdown-report.md) · [Raw Report](docs/stage11-grand-showdown-raw-report.md) · [Footprint CSV](docs/stage11-grand-footprint.csv) · [8T Latency CSV](docs/stage11-grand-8t-latency.csv) · [8C QPS CSV](docs/stage11-grand-8c-qps.csv) · [Live HTAP CSV](docs/stage11-grand-live-htap.csv)
+- **Stage 12 (LSM-Tree Survey Arena — Compaction RUM Pareto Frontier & Bloom Memory Wars)**: [SPEC-STAGE12-LSM-ARENA.md](SPEC-STAGE12-LSM-ARENA.md) · [Deep-Dive Report (CN)](docs/stage12-lsm-arena-report.md) · [Raw Report](docs/stage12-arena-raw-report.md) · [Compaction RUM CSV](docs/stage12-compaction-rum.csv) · [Bloom Wars CSV](docs/stage12-bloom-wars.csv) · [Monkey Levels CSV](docs/stage12-monkey-levels.csv) · [ElasticBF Slices CSV](docs/stage12-elastic-slices.csv) · [Combo Synergy CSV](docs/stage12-combo-synergy.csv)
 
 ## Roadmap
 
@@ -642,4 +666,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 9**: **Modern Database Filters Benchmark & `ASTRSC05` Leaf-Pruning Integration (`BlockedBloom`, `SuRF`, `Proteus`, `SNARF`, `GRF`, `Memento`, `Aeris`)** — 0 false negatives across 718 measurements (`SNARF` `0.008%` FPR on Bluesky `time_us`; `Memento` `249×` lower FPR than `SuRF` on clustered keys; `Aeris` `49.4×` FPR reduction under `Zipf(1.5)` temporal skew; `GRF` `1.00` global probe = `12.7×` faster CPU probing & `2.29×` fewer FP runs than per-run `SNARF` with 0 MVCC false negatives; real `ASTRSC05` Bluesky `time_us` `98.6%` leaf pruning & `44.4×–57.0×` speedup; `BlockedBloom` `202×–5,748×` speedup on BGL `node` & Bluesky `did`!)
 - [x] **Stage 10**: **Persistent Per-Leaf Column Filters (`ASTRFL01` `.flt`: `BlockedBloom` + `SNARF`) Across `ASTRSC05`, DataFusion 56.0 SQL, Cloud S3 & MOW Live HTAP** — `+1.2%–7.6%` footprint (`0.54–3.49 MB`), `0%` 8T build overhead, up to **`158.7×`** local DataFusion SQL speedup (`99.45%` leaves pruned), **`65.5×`** Cloud `S3-Standard` speedup (`67 -> 1` S3 GETs!), Stage 8 `BGL-FT5` hybrid bypass (`2.65×` faster, 0% regression), and **`4.80×` BGL / `2.23×` Bluesky** MOW live HTAP QPS leap (`2,350 / 3,003 QPS` at `38.1k–38.5k` durable ops/s!)
 - [x] **Stage 11**: **Ultimate Grand 6-Engine Multi-Core Unified Showdown (`8.40M` Real Docs: `ASTRSC05-Unified` vs. `Tantivy 0.27.0` vs. `DuckDB 2.0.1`)** — #1 smallest footprint across all 3 corpora (`182.4` / `58.1` / `69.8 MB`, up to `6.83×` smaller than DuckDB & `3.68×` smaller than Tantivy), 15/15 zero-weakness 8T latency (sweeping `DuckDB-JSON` `15/15` & beating `DuckDB-Struct` `12/15` in SQL / `14/15` in Native!), **8-client unified mixed QPS sweep** (`1,954` SQL / `15,623` Native Bluesky = `12.5×–100×` Tantivy; `1,134` SQL `http_logs` = `2.07×` Tantivy / `810×` DuckDB; `660` SQL / `2,393` Native BGL = `15.1×–54.6×` Tantivy / `220×–798×` DuckDB!), and **ONLY engine meeting 100% durable write SLA across all 4 live HTAP cases while delivering `10×–33×` Tantivy & `25×–762×` DuckDB read QPS!**
-- [ ] **Stage 12**: Full Cost-Based Predicate Ordering (term DF vs. ZoneMap + `.flt` selectivity), Time-Partitioned LSM / TWCS zero-cost log TTL + `append_only` fast path, and Multi-Tenant cloud resource governance (Al Hubail et al., PVLDB 2025–2026)
+- [x] **Stage 12**: **LSM-Tree Survey Arena — Compaction RUM Pareto Frontier & Bloom Memory Wars (`crates/lsm-engine`, `crates/lsm-bench`)** — 6 real on-disk compaction policies (`Leveling`, `Tiering`, **Dostoevsky** `LazyLeveling` & `FluidLsm(K,Z)`, **PebblesDB** `PebblesGuards`, **Mathieu** `Binomial`) + 3 Bloom allocators (`Uniform`, **Monkey** exact Lagrange optimizer, **ElasticBF** 8-slice heat-adaptive controller) inside `lsm-engine` (`0` new deps, `98/98` exact-oracle & reopen parity): **`Dostoevsky Lazy-Leveling`** sweeps every metric on Zipf skew (`WA -20.3%`, `SA 1.07×`), **`Monkey`** slashes zero-result disk reads **`2.0×–2.32×`** at byte-identical RAM (`2–10 bpk`), **`ElasticBF`** slashes tight-memory skewed reads **`3.90×–4.64×`** (spontaneously rediscovering Monkey under uniform queries!), and **`Dostoevsky + Monkey`** cuts WA **`-34.3%`** & compactions **`-60.9%`** vs RocksDB defaults!
+- [ ] **Stage 13**: LSM Survey Arena Part 2 (`TRIAD` hot/cold MemTable + `Accordion` in-memory compaction + `WiscKey` vs `HashKV` vLog GC cliff, or `LSbM-tree` / `bLSM` compaction cache-thrashing & tail-latency timeline) & Multi-Tenant Cloud Governance
