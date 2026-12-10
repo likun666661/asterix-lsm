@@ -1,7 +1,7 @@
 //! Stage 8 footprint, settled serving, and live MOW experiments.
 mod live;
 mod query;
-mod tantivy;
+pub(super) mod tantivy;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -105,43 +105,54 @@ impl Corpus {
                 output.write_all(b"\n")?;
             }
         } else {
-            let dataset = if self == Self::Http {
-                Dataset::HttpLogs
-            } else {
-                Dataset::Bgl
-            };
-            let logs = jsonbench
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("logbench");
-            dataset.read_with_source(&logs, |_, row, raw| {
-                let doc = match row.fields {
-                    Fields::Http { .. } => {
-                        let mut doc: Value = serde_json::from_slice(raw)?;
-                        // The source calls this @timestamp. Keep it and expose
-                        // the timestamp alias used in the Stage 8 SQL matrix.
-                        doc["timestamp"] = json!(row.ts);
-                        doc
-                    }
-                    Fields::Bgl { level, component } => {
-                        let label: String = raw
-                            .split(|byte| byte.is_ascii_whitespace())
-                            .find(|field| !field.is_empty())
-                            .unwrap_or_default()
-                            .iter()
-                            .copied()
-                            .map(char::from)
-                            .collect();
-                        json!({"timestamp": row.ts, "label": label, "node": row.address,
-                            "level": level, "component": component, "message": row.text})
-                    }
-                };
+            self.visit_logs(jsonbench, |_, doc| {
                 serde_json::to_writer(&mut output, &doc)?;
                 output.write_all(b"\n")?;
                 Ok(())
             })?;
         }
         output.flush()?;
+        Ok(())
+    }
+
+    pub(super) fn visit_logs(
+        self,
+        jsonbench: &Path,
+        mut visit: impl FnMut(usize, Value) -> Result<()>,
+    ) -> Result<()> {
+        let dataset = if self == Self::Http {
+            Dataset::HttpLogs
+        } else {
+            Dataset::Bgl
+        };
+        let logs = jsonbench
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("logbench");
+        dataset.read_with_source(&logs, |id, row, raw| {
+            let doc = match row.fields {
+                Fields::Http { .. } => {
+                    let mut doc: Value = serde_json::from_slice(raw)?;
+                    // The source calls this @timestamp. Keep it and expose
+                    // the timestamp alias used in the Stage 8 SQL matrix.
+                    doc["timestamp"] = json!(row.ts);
+                    doc
+                }
+                Fields::Bgl { level, component } => {
+                    let label: String = raw
+                        .split(|byte| byte.is_ascii_whitespace())
+                        .find(|field| !field.is_empty())
+                        .unwrap_or_default()
+                        .iter()
+                        .copied()
+                        .map(char::from)
+                        .collect();
+                    json!({"timestamp": row.ts, "label": label, "node": row.address,
+                            "level": level, "component": component, "message": row.text})
+                }
+            };
+            visit(id, doc).map_err(|error| std::io::Error::other(error.to_string()).into())
+        })?;
         Ok(())
     }
 }
@@ -400,7 +411,7 @@ pub(super) fn find_scan(plan: &dyn ExecutionPlan) -> Option<&SchemalessScanExec>
     })
 }
 
-async fn execute_sql(
+pub(super) async fn execute_sql(
     session: &SessionContext,
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<(Answer, SchemalessScanStats, Option<usize>)> {

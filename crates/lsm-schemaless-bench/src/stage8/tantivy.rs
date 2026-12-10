@@ -36,11 +36,11 @@ const FIELDS: [ColumnField; 6] = [
 /// Byte offsets refer to the original UTF-8 input. Every emitted token is
 /// ASCII, so its byte boundaries are valid string boundaries.
 #[derive(Clone, Default)]
-struct AsciiAlnum {
+pub(crate) struct AsciiAlnum {
     token: Token,
 }
 
-struct AsciiStream<'a> {
+pub(crate) struct AsciiStream<'a> {
     text: &'a str,
     cursor: usize,
     token: &'a mut Token,
