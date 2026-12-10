@@ -435,10 +435,28 @@ Keeping **`crates/lsm-engine` 100% free of new external dependencies** and **zer
 
 ---
 
+### Stage 10 — Persistent Per-Leaf Column Filters (`ASTRFL01` `.flt`: `BlockedBloom` + `SNARF`) Across `ASTRSC05`, DataFusion 56.0 SQL, Cloud S3 & MOW Live HTAP
+👉 Full architecture, `EXPLAIN` `leaf_filters=true` pushdown proofs, 2 publication figures (`fig58`–`fig59`), and end-to-end analysis: **[docs/stage10-leaf-filters-deep-dive-report.md](docs/stage10-leaf-filters-deep-dive-report.md)**
+
+Productionizing Stage 9's winning column-filter pairing directly into the engine (**zero new external deps in `lsm-engine`**, **zero wire changes to `ASTRSC01–05` `.amax` or `ASTRSI01` `.inv`**), multi-column CRC32-checksummed `<table_path>.flt` sidecars (`ASTRFL01`) now build in parallel inside `TableWriter`, rebuild without JSON re-parsing during `compact_with_options` and `SnapshotStore` background compaction (with orphan `.flt` GC), publish via `CloudSnapshotPublisher` for single-GET cloud open + Tier-2 `NvmeColumnCache` caching, and prune leaves inside DataFusion 56.0 `SchemalessScanExec` BEFORE reading any `.amax` column page (plus hybrid `<= 2`-leaf `.inv` bypass fixing Stage 8's `BGL-FT5` regression):
+
+- **Near-Zero Footprint & Build Overhead (`8.40M` Real Docs)**: `.flt` adds just **`2.67 MB` (`+1.3%`)** on Bluesky 1M (`SNARF time_us` + `BlockedBloom did`), **`0.54 MB` (`+1.2%`)** on `http_logs` 2.71M (`BlockedBloom clientip` + `SNARF timestamp`, `1.20 s` build = `+0.3%`), and **`3.49 MB`** on `BGL` 4.75M (`2.29 s` build = `0.0%` overhead!), with **`1.71–9.50 ms`** cold open.
+- **End-to-End DataFusion 56.0 SQL Speedup (`88/88` `100% exact_parity`)**:
+  - **Local SQL**: `HTTP-LF2` (`$.clientip` miss) prunes **`180/181` leaves (`99.45%`)** for **`158.7×` cold / `129.5×` warm** (`45.1 -> 0.28 ms` / `8.28 -> 0.064 ms`); `HTTP-LF1` hits **`102.6×` cold / `119.5×` warm**; `BSKY-LF4` (`$.did` miss) prunes **`66/67` leaves** for **`54.5×` cold / `47.5×` warm**; `BSKY-LF1` (`time_us` orthogonal `R=500 µs`) prunes **`65/67` leaves** for **`14.6×` cold**; and `BGL-LF2` (`BGL-FT5` hybrid `'error' + time window`) runs in **`0.853 ms` (`2.65×` faster than Stage 8 — 0% regression!)**.
+  - **Cloud `S3-Standard (20 ms)` Remote Range-GETs**: `BSKY-LF4` slashes S3 GETs **`67 -> 1` (`-98.5%`)** and cold latency **`65.5×`** (`1,704.8 -> 26.0 ms` `1T`; `221.4 -> 26.7 ms` `8T`); `BSKY-LF1` slashes GETs **`67 -> 2` (`-97.0%`)** and latency **`35.3×`** (`1,613.4 -> 45.6 ms` `1T`; `8.10×` `8T`); `BGL-LF1` slashes GETs **`336 -> 110` (`-67.3%`)** and latency **`3.08×`**.
+- **Live MOW Mixed HTAP (`4R + 1W`, `10 s`, `71,890` Generation-Exact Verified Reads Across `~95` Background Compactions)**:
+  - **BGL 4.75M**: DataFusion SQL jumps **`4.80×`** (`489.8 -> 2,350.2 QPS`, `P50 3.38 -> 0.954 ms`, **`P95 20.27 -> 5.07 ms` = `4.00×` lower!**) while sustaining **`38,100 durable ops/s`** (`Commit P50 10.56 ms`).
+  - **Bluesky 1M**: DataFusion SQL jumps **`2.23×`** (`1,344.0 -> 3,003.4 QPS`, **`P50 2.68 -> 0.461 ms` = `5.81×` lower!**) at **`38,500 durable ops/s`**.
+
+![Stage 10 (Part 1): Persistent Leaf Filters in DataFusion 56.0 SQL](docs/figures/fig58_stage10_persistent_leaf_filters_sql.png)
+![Stage 10 (Part 2): Cloud S3 Remote Reads & Live MOW HTAP Throughput](docs/figures/fig59_stage10_leaf_filters_cloud_and_htap.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (135 offline tests + 1 live RustFS S3 SigV4 integration test)
+# Run full workspace tests (142 offline tests + 1 live RustFS S3 SigV4 integration test)
 cargo test --workspace
 
 # Strict lint check
@@ -519,7 +537,10 @@ target/release/lsm-schemaless-bench stage8 bench-data/jsonbench-run bench-data/s
 # Run Stage 9 Modern Database Filters Benchmark & ASTRSC05 Leaf-Pruning Integration (6 Filter Families)
 target/release/lsm-schemaless-bench stage9 bench-data/jsonbench-run bench-data/stage6-work
 
-# Regenerate all 57 publication figures (300 DPI)
+# Run Stage 10 Persistent Leaf Filters, DataFusion SQL, simulated S3 and live MOW
+target/release/lsm-schemaless-bench stage10 bench-data/jsonbench-run bench-data/stage6-work
+
+# Regenerate all 59 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -546,7 +567,10 @@ uv run --with matplotlib --with numpy scripts/plot_stage6_17_grand_e2e_figures.p
 uv run --with matplotlib --with numpy scripts/plot_stage7_cloud_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage8_inverted_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage9_filter_figures.py
+uv run --with matplotlib --with numpy scripts/plot_stage10_leaf_filter_figures.py
 ```
+
+Stage 10 writes the footprint, SQL, and live HTAP CSVs and the raw report with captured `EXPLAIN` plans to `docs/`. See the [Stage 10 spec](SPEC-STAGE10-PERSISTENT-LEAF-FILTERS.md) for the workload matrix and sidecar format.
 
 Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from commit `8047662` and the commands in the [original raw report](docs/jsonbench-raw-report.md). The HTAP runner uses fresh `lsm-htap-*` paths inside the benchmark directory.
 
@@ -568,6 +592,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 7 (Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching)**: [SPEC-STAGE7-CLOUD-S3-NVME-CACHE.md](SPEC-STAGE7-CLOUD-S3-NVME-CACHE.md) · [Deep-Dive Report (CN)](docs/stage7-cloud-s3-deep-dive-report.md) · [Raw Report](docs/stage7-cloud-s3-raw-report.md) · [Cold-Start CSV](docs/stage7-cloud-cold-start.csv) · [Coalescing CSV](docs/stage7-s3-megapage-coalescing.csv) · [NVMe Cache CSV](docs/stage7-nvme-selective-cache.csv) · [Multi-Node CSV](docs/stage7-disaggregated-multinode.csv)
 - **Stage 8 (Unified 3-Tier `.inv` Full-Text Inverted Index Inside Schemaless `ASTRSC05` + DataFusion 56.0 SQL + MOW Live HTAP)**: [SPEC-STAGE8-SCHEMALESS-INVERTED.md](SPEC-STAGE8-SCHEMALESS-INVERTED.md) · [Deep-Dive Report (CN)](docs/stage8-schemaless-inverted-deep-dive-report.md) · [Raw Report & EXPLAIN](docs/stage8-inverted-raw-report.md) · [Footprint CSV](docs/stage8-inverted-footprint.csv) · [Latency CSV](docs/stage8-inverted-sql-latency.csv) · [Live HTAP CSV](docs/stage8-inverted-live-htap.csv)
 - **Stage 9 (Modern Database Filters Benchmark & `ASTRSC05` Leaf Pruning — `BlockedBloom`, `SuRF`, `Proteus`, `SNARF`, `GRF`, `Memento`, `Aeris`)**: [SPEC-STAGE9-MODERN-FILTERS.md](SPEC-STAGE9-MODERN-FILTERS.md) · [Deep-Dive Report (CN)](docs/stage9-modern-filters-deep-dive-report.md) · [Raw Report](docs/stage9-modern-filters-raw-report.md) · [Pareto CSV](docs/stage9-filter-pareto.csv) · [Temporal Skew CSV](docs/stage9-aeris-temporal-skew.csv) · [GRF LSM CSV](docs/stage9-grf-lsm-multirun.csv) · [ASTRSC05 Leaf Pruning CSV](docs/stage9-astrsc05-leaf-pruning.csv)
+- **Stage 10 (Persistent Per-Leaf Column Filters `ASTRFL01` `.flt`: `BlockedBloom` + `SNARF` Across `ASTRSC05`, DataFusion 56.0 SQL, Cloud S3 & MOW Live HTAP)**: [SPEC-STAGE10-PERSISTENT-LEAF-FILTERS.md](SPEC-STAGE10-PERSISTENT-LEAF-FILTERS.md) · [Deep-Dive Report (CN)](docs/stage10-leaf-filters-deep-dive-report.md) · [Raw Report & EXPLAIN](docs/stage10-leaf-filters-raw-report.md) · [Footprint CSV](docs/stage10-leaf-filter-footprint.csv) · [SQL E2E CSV](docs/stage10-leaf-filter-sql-e2e.csv) · [Live HTAP CSV](docs/stage10-leaf-filter-live-htap.csv)
 
 ## Roadmap
 
@@ -583,4 +608,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 7**: **Cloud-Native S3 Disaggregated Storage & 4-Tier NVMe Selective Column Caching** — real RustFS S3 SigV4 HTTP (`object_store 0.14.2`, zero new deps in `lsm-engine`), single-GET `ASTRMT01` cold-open (`43.9 ms` = `85.3×` vs Serial on Bluesky; `36.6 ms` = `510×` on BGL), Megapage/CloudGap S3 coalescing (`9.08×` on `15-col`, `45.4×` & `62.9×` GET cost cut on `FullAssembly`), scan-resistant `Selective` Tier-2 NVMe cache (`64.5×` faster & `$0.00` S3 GETs at `27%` NVMe budget after `SELECT *` storm), and `1 / 2 / 4` stateless DataFusion 56.0 reader scaling (`4.23×` ColdStart, `3.97×` Live MOW Commits, `100% exact_parity`)
 - [x] **Stage 8**: **Unified 3-Tier `.inv` Full-Text Inverted Index Inside Schemaless `ASTRSC05` + DataFusion 56.0 SQL + MOW Live HTAP (`8.40M` Real Docs)** — multi-path `ASTRSI01` sidecars (`+2.3%` overhead on Bluesky; `3.23×–3.95×` smaller & `3.07×–4.57×` faster 8T build than tokenized Tantivy 0.27.0), zero-column-I/O count-only SQL (`16,863×` speedup on `BGL-FT1`, `9,119×` on `HTTP-FT1`), `BGL-FT4` hybrid SQL beating Tantivy `1.84×`, and `4R+1W` MOW live HTAP (`2,658.5 QPS` SQL = `268.5×` / `3,380.0 QPS` Native = `341.4×`, `P95 3.31–3.42 ms` beating Tantivy `4.10 ms`, at `10.6×` Tantivy's durable write throughput!)
 - [x] **Stage 9**: **Modern Database Filters Benchmark & `ASTRSC05` Leaf-Pruning Integration (`BlockedBloom`, `SuRF`, `Proteus`, `SNARF`, `GRF`, `Memento`, `Aeris`)** — 0 false negatives across 718 measurements (`SNARF` `0.008%` FPR on Bluesky `time_us`; `Memento` `249×` lower FPR than `SuRF` on clustered keys; `Aeris` `49.4×` FPR reduction under `Zipf(1.5)` temporal skew; `GRF` `1.00` global probe = `12.7×` faster CPU probing & `2.29×` fewer FP runs than per-run `SNARF` with 0 MVCC false negatives; real `ASTRSC05` Bluesky `time_us` `98.6%` leaf pruning & `44.4×–57.0×` speedup; `BlockedBloom` `202×–5,748×` speedup on BGL `node` & Bluesky `did`!)
-- [ ] **Stage 10**: Cost-Based Predicate Ordering (DF vs. PageZero ZoneMap selectivity), Time-Partitioned LSM / TWCS zero-cost log TTL + `append_only` fast path, and Multi-Tenant cloud resource governance (Al Hubail et al., PVLDB 2025–2026)
+- [x] **Stage 10**: **Persistent Per-Leaf Column Filters (`ASTRFL01` `.flt`: `BlockedBloom` + `SNARF`) Across `ASTRSC05`, DataFusion 56.0 SQL, Cloud S3 & MOW Live HTAP** — `+1.2%–7.6%` footprint (`0.54–3.49 MB`), `0%` 8T build overhead, up to **`158.7×`** local DataFusion SQL speedup (`99.45%` leaves pruned), **`65.5×`** Cloud `S3-Standard` speedup (`67 -> 1` S3 GETs!), Stage 8 `BGL-FT5` hybrid bypass (`2.65×` faster, 0% regression), and **`4.80×` BGL / `2.23×` Bluesky** MOW live HTAP QPS leap (`2,350 / 3,003 QPS` at `38.1k–38.5k` durable ops/s!)
+- [ ] **Stage 11**: Full Cost-Based Predicate Ordering (term DF vs. ZoneMap + `.flt` selectivity), Time-Partitioned LSM / TWCS zero-cost log TTL + `append_only` fast path, and Multi-Tenant cloud resource governance (Al Hubail et al., PVLDB 2025–2026)
