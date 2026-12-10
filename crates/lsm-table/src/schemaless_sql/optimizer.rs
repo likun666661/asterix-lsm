@@ -131,17 +131,24 @@ fn extraction(expr: &Expr) -> Option<(&Column, JsonPath)> {
         return None;
     }
     let path = parse_path(string_literal(call.args.get(1)?)?).ok()?;
-    let needle = if udf.kind == JsonExtractKind::Contains {
-        Some(string_literal(call.args.get(2)?)?.to_owned())
+    let argument = if udf.kind.has_needle() {
+        Some(string_literal(call.args.get(2)?)?)
     } else {
         None
     };
+    let query = argument
+        .filter(|_| udf.kind.text())
+        .map(|term| udf.kind.text_query(term));
+    let needle = argument
+        .filter(|_| udf.kind == JsonExtractKind::Contains)
+        .map(str::to_owned);
     Some((
         doc,
         JsonPath {
             kind: udf.kind,
             path,
             needle,
+            query,
         },
     ))
 }

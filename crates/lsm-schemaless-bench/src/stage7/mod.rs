@@ -129,6 +129,7 @@ fn open(
         CloudReadOptions {
             use_meta_bundle: bundle,
             coalesce: mode,
+            load_inverted: false,
         },
     )?;
     Ok(Arc::new(table))

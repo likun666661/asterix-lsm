@@ -68,7 +68,15 @@ fn rustfs_s3_multipart_ranges_meta_nvme_and_manifest_refresh() -> Result<()> {
         NvmeCachePolicy::All,
     )?);
     meter.reset_stats();
-    let table = Table::open_blob(nvme.clone(), &key, None, CloudReadOptions::default())?;
+    let table = Table::open_blob(
+        nvme.clone(),
+        &key,
+        None,
+        CloudReadOptions {
+            load_inverted: false,
+            ..CloudReadOptions::default()
+        },
+    )?;
     assert_eq!(table.file_reads().0, 1);
     assert_eq!(meter.stats().get_calls, 1);
     assert_eq!(meter.stats().head_calls, 0);

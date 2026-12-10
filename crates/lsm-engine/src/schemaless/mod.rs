@@ -11,6 +11,7 @@ mod distinct;
 mod execute;
 mod format;
 pub mod index;
+pub mod inverted;
 mod json;
 pub(crate) mod key_seq;
 mod merge;
@@ -41,11 +42,16 @@ pub use format::{
     MAX_LEAF_ROWS_LIMIT, MutableBitmap, PackingOptions, PageZero, RowMeta, SharedBucketMeta, Table,
     TableOptions, TableWriter, extract_meta_bundle,
 };
+pub use inverted::{
+    LeafHits, SchemalessInvertedIndex, inverted_sidecar_path, split_hits_by_leaf,
+    tokenize_ascii_alnum, tokenize_json_path,
+};
 pub use json::{JsonTextOperations, JsonValue, json_text_operations};
 pub use key_seq::RESTART_INTERVAL;
 pub use merge::{compact, compact_reassemble, compact_with_options, compact_with_policy};
 pub use reconcile::{
     ComponentStack, LiveLeafRows, LiveSelections, MemComponent, ReconcileMode, ReconcileStats,
+    retain_ordinals,
 };
 pub use schema::{
     ColumnId, ColumnMapping, ColumnPath, DEFAULT_MAX_DYNAMIC_PATHS, NodeId, PathPolicy, PathStep,
@@ -57,6 +63,8 @@ pub use snapshot::{
     ComponentSnapshot, LiveComponentStack, SnapshotMode, SnapshotStore, SnapshotStoreStats,
 };
 
+#[cfg(test)]
+mod inverted_tests;
 #[cfg(test)]
 mod tests;
 

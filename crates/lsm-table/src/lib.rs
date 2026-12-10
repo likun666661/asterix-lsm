@@ -18,5 +18,6 @@ pub use repair::RepairStats;
 
 pub use schemaless_sql::{
     JsonPathPushdownRule, LiveSchemalessTableProvider, SchemalessScanExec, SchemalessTableProvider,
-    create_schemaless_session, create_schemaless_session_with_dictionary, register_schemaless_udfs,
+    create_schemaless_session, create_schemaless_session_with_dictionary,
+    create_unoptimized_schemaless_session, register_schemaless_udfs,
 };

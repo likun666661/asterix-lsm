@@ -216,3 +216,82 @@ async fn disaggregated_writer_and_stateless_reader_match_over_local_blob_store()
     assert!(reader_a.refresh().is_err());
     assert_eq!(answers(&session_a).await, expected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_sidecars_follow_cloud_mow_generations() {
+    use lsm_engine::schemaless::PathStep;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.amax");
+    let origin: Arc<dyn BlobStore> =
+        Arc::new(LocalFsBlobStore::new(dir.path().join("origin")).unwrap());
+    let writer_dir = dir.path().join("writer");
+    std::fs::create_dir(&writer_dir).unwrap();
+    let options = TableOptions {
+        inverted_paths: vec![vec![PathStep::field("message")]],
+        ..TableOptions::default()
+    };
+    let mut file = TableWriter::create_with_options(&base, options.clone()).unwrap();
+    file.append(&[
+        doc("a", 0, Some(r#"{"message":"disk error"}"#)),
+        doc("b", 0, Some(r#"{"message":"disk notice"}"#)),
+    ])
+    .unwrap();
+    file.finish().unwrap();
+    let mut writer = SnapshotStore::open_with_mode(
+        &writer_dir,
+        Arc::new(Table::open(&base, None).unwrap()),
+        Arc::new(BlockCache::new(1 << 20, 4)),
+        options,
+        1,
+        None,
+        SnapshotMode::Mow,
+    )
+    .unwrap();
+    let mut publisher = CloudSnapshotPublisher::new(origin.clone(), "workload");
+    assert_eq!(
+        publisher.publish(&base, &writer).unwrap().inverted_keys,
+        ["workload/base.amax"]
+    );
+    let reader = reader(origin.clone(), &dir.path().join("node"));
+    reader.refresh().unwrap();
+    let context = session(&reader);
+    let count = async || {
+        let snapshot = reader.live().snapshot();
+        for table in &snapshot.tables {
+            assert!(table.inverted().is_some());
+            table.reset_file_reads();
+        }
+        let result = context
+            .sql("SELECT COUNT(*) FROM events WHERE json_has_token(_doc, '$.message', 'ERROR')")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(
+            snapshot
+                .tables
+                .iter()
+                .all(|table| table.file_reads() == (0, 0))
+        );
+        ScalarValue::try_from_array(result[0].column(0), 0).unwrap()
+    };
+    assert_eq!(count().await, ScalarValue::Int64(Some(1)));
+    writer
+        .commit(vec![
+            doc("a", 1, None),
+            doc("b", 1, Some(r#"{"message":"new error"}"#)),
+            doc("c", 1, Some(r#"{"message":"disk error"}"#)),
+        ])
+        .unwrap();
+    let manifest = publisher.publish(&base, &writer).unwrap();
+    assert_eq!(
+        manifest.inverted_keys,
+        ["workload/base.amax", "workload/l0-1.amax"]
+    );
+    assert!(origin.exists("workload/l0-1.amax.inv").unwrap());
+    reader.refresh().unwrap();
+    assert_eq!(count().await, ScalarValue::Int64(Some(2)));
+    writer.finish().unwrap();
+}

@@ -15,8 +15,9 @@ use crate::{
     DELETES, EDITS, LIVE, NATIVE, Result, cache, elapsed, flush_run, query, rows, stage68,
 };
 
+const LEAF_ROWS: usize = 4096;
 const OPTIONS: TableOptions = TableOptions {
-    max_leaf_rows: 4096,
+    max_leaf_rows: LEAF_ROWS,
     max_dynamic_paths: lsm_engine::schemaless::DEFAULT_MAX_DYNAMIC_PATHS,
     path_policy: lsm_engine::schemaless::PathPolicy::FrequencyRanked,
     level_encoding: LevelEncoding::ArrayDelimiter,
@@ -27,9 +28,13 @@ const OPTIONS: TableOptions = TableOptions {
     write_cache: None,
     scratch_threshold_bytes: 4096,
     legacy_array_delimiter: true,
+    inverted_paths: Vec::new(),
+    inverted_layout: lsm_engine::inverted::DictLayout::BlockFst,
+    inverted_policy: lsm_engine::inverted::PostingPolicy::Hybrid3Tier,
+    inverted_roaring_threshold: 2048,
 };
 const SWEEP_ROWS: usize = 50_000;
-const SWEEP_LEAVES: usize = SWEEP_ROWS.div_ceil(OPTIONS.max_leaf_rows);
+const SWEEP_LEAVES: usize = SWEEP_ROWS.div_ceil(LEAF_ROWS);
 
 pub fn run(source: &Path, work: &Path) -> Result<()> {
     bluesky(source, work)?;

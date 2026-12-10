@@ -21,11 +21,14 @@ use datafusion::logical_expr::{
 use datafusion::optimizer::Optimizer;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use lsm_engine::schemaless::{JsonValue, LiveComponentStack, PathStep, Table, VariantTag};
+use lsm_engine::inverted::InvertedQuery;
+use lsm_engine::schemaless::{
+    JsonValue, LiveComponentStack, PathStep, Table, VariantTag, tokenize_json_path,
+};
 
 pub use optimizer::JsonPathPushdownRule;
 use scan::PushedPredicate;
-pub use scan::SchemalessScanExec;
+pub use scan::{SchemalessScanExec, SchemalessScanStats};
 
 const PK: &str = "_pk";
 const DOC: &str = "_doc";
@@ -37,17 +40,23 @@ enum JsonExtractKind {
     Float,
     Bool,
     Contains,
+    HasToken,
+    HasAllTokens,
+    HasAnyTokens,
     List,
     Type,
 }
 
 impl JsonExtractKind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 10] = [
         Self::Str,
         Self::Int,
         Self::Float,
         Self::Bool,
         Self::Contains,
+        Self::HasToken,
+        Self::HasAllTokens,
+        Self::HasAnyTokens,
         Self::List,
         Self::Type,
     ];
@@ -59,6 +68,9 @@ impl JsonExtractKind {
             Self::Float => "json_get_f64",
             Self::Bool => "json_get_bool",
             Self::Contains => "json_contains_str",
+            Self::HasToken => "json_has_token",
+            Self::HasAllTokens => "json_has_all_tokens",
+            Self::HasAnyTokens => "json_has_any_tokens",
             Self::List => "json_get_str_list",
             Self::Type => "json_type",
         }
@@ -69,8 +81,41 @@ impl JsonExtractKind {
             Self::Str | Self::Type => DataType::Utf8,
             Self::Int => DataType::Int64,
             Self::Float => DataType::Float64,
-            Self::Bool | Self::Contains => DataType::Boolean,
+            Self::Bool
+            | Self::Contains
+            | Self::HasToken
+            | Self::HasAllTokens
+            | Self::HasAnyTokens => DataType::Boolean,
             Self::List => DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+        }
+    }
+
+    fn text(self) -> bool {
+        matches!(
+            self,
+            Self::HasToken | Self::HasAllTokens | Self::HasAnyTokens
+        )
+    }
+
+    fn has_needle(self) -> bool {
+        self == Self::Contains || self.text()
+    }
+
+    fn text_query(self, input: &str) -> InvertedQuery {
+        // A query term must be one complete tokenizer token. Invalid terms
+        // cannot match, including within a mixed valid/invalid ANY list.
+        let term = |word: &str| {
+            if (2..=64).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                word.to_ascii_lowercase()
+            } else {
+                String::new()
+            }
+        };
+        match self {
+            Self::HasToken => InvertedQuery::Term(term(input)),
+            Self::HasAllTokens => InvertedQuery::All(input.split_whitespace().map(term).collect()),
+            Self::HasAnyTokens => InvertedQuery::Any(input.split_whitespace().map(term).collect()),
+            _ => unreachable!("text extraction kind"),
         }
     }
 
@@ -84,6 +129,7 @@ struct JsonPath {
     kind: JsonExtractKind,
     path: Vec<PathStep>,
     needle: Option<String>,
+    query: Option<InvertedQuery>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,7 +218,7 @@ impl SchemalessTableProvider {
     }
 
     fn predicate(&self, expr: &Expr) -> Option<PushedPredicate> {
-        PushedPredicate::from_expr(expr, |name| {
+        PushedPredicate::from_expr(expr, &|name| {
             let index = self.schema.index_of(name).ok()?;
             match &self.projection[index] {
                 SchemalessProjection::VirtualJsonPath { json, .. } => Some(json),
@@ -277,11 +323,7 @@ impl TableProvider for LiveSchemalessTableProvider {
 
 pub fn register_schemaless_udfs(context: &SessionContext) {
     for kind in JsonExtractKind::ALL {
-        let nargs = if kind == JsonExtractKind::Contains {
-            3
-        } else {
-            2
-        };
+        let nargs = if kind.has_needle() { 3 } else { 2 };
         context.register_udf(ScalarUDF::from(JsonUdf {
             kind,
             signature: Signature::exact(vec![DataType::Utf8; nargs], Volatility::Immutable),
@@ -294,6 +336,11 @@ pub fn create_schemaless_session(
     enable_pushdown: bool,
 ) -> SessionContext {
     create_schemaless_session_with_dictionary(target_partitions, enable_pushdown, true)
+}
+
+/// Register JSON UDFs while keeping raw-document evaluation enabled.
+pub fn create_unoptimized_schemaless_session(target_partitions: usize) -> SessionContext {
+    create_schemaless_session_with_dictionary(target_partitions, false, false)
 }
 
 /// Dictionary ablation with the ordinary JSONPath optimizations intact.
@@ -351,6 +398,11 @@ impl ScalarUDFImpl for JsonUdf {
             })
             .collect::<Result<Vec<_>>>()?;
         let constant_path = literal_arg(&args.args[1]).map(parse_path).transpose()?;
+        let constant_query = if self.kind.text() {
+            literal_arg(&args.args[2]).map(|needle| self.kind.text_query(needle))
+        } else {
+            None
+        };
         let mut output = JsonArrayBuilder::new(self.kind, strings[0].len());
         for row in 0..strings[0].len() {
             if strings.iter().any(|arg| arg.is_null(row)) {
@@ -366,7 +418,18 @@ impl ScalarUDFImpl for JsonUdf {
             };
             let doc = JsonValue::parse(strings[0].value(row)).map_err(external)?;
             let needle = strings.get(2).map(|arg| arg.value(row));
-            output.append_json(self.kind, &doc, path, needle);
+            if self.kind.text() {
+                let owned;
+                let query = if let Some(query) = &constant_query {
+                    query
+                } else {
+                    owned = self.kind.text_query(needle.unwrap());
+                    &owned
+                };
+                output.append_text(&doc, path, query);
+            } else {
+                output.append_json(self.kind, &doc, path, needle);
+            }
         }
         let array = output.finish();
         if args
@@ -466,9 +529,11 @@ impl JsonArrayBuilder {
             }
             JsonExtractKind::Int => Self::Int(Vec::with_capacity(rows)),
             JsonExtractKind::Float => Self::Float(Vec::with_capacity(rows)),
-            JsonExtractKind::Bool | JsonExtractKind::Contains => {
-                Self::Bool(Vec::with_capacity(rows))
-            }
+            JsonExtractKind::Bool
+            | JsonExtractKind::Contains
+            | JsonExtractKind::HasToken
+            | JsonExtractKind::HasAllTokens
+            | JsonExtractKind::HasAnyTokens => Self::Bool(Vec::with_capacity(rows)),
             JsonExtractKind::List => {
                 Self::List(ListBuilder::with_capacity(StringBuilder::new(), rows))
             }
@@ -483,6 +548,15 @@ impl JsonArrayBuilder {
             Self::Bool(values) => values.push(None),
             Self::List(builder) => builder.append(false),
         }
+    }
+
+    fn append_text(&mut self, doc: &JsonValue, path: &[PathStep], query: &InvertedQuery) {
+        let Self::Bool(values) = self else {
+            unreachable!("text extraction uses boolean output");
+        };
+        values.push(Some(
+            query.matches(|emit| tokenize_json_path(doc, path, emit)),
+        ));
     }
 
     fn append_json(

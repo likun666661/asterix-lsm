@@ -2,9 +2,10 @@
 //! footer. Frame lengths let lookups read and verify a whole posting at once.
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fst::{Map, MapBuilder};
 use roaring::RoaringBitmap;
@@ -71,6 +72,41 @@ impl IndexBuilder {
         });
     }
 
+    pub(crate) fn merge_at(&mut self, other: Self, base: u32) {
+        for (term, mut ids) in other.terms {
+            for id in &mut ids {
+                *id += base;
+            }
+            self.terms.entry(term).or_default().append(&mut ids);
+        }
+    }
+
+    pub fn write_to_vec(
+        self,
+        docs: u32,
+        layout: DictLayout,
+        policy: PostingPolicy,
+        threshold: u32,
+    ) -> Result<(Vec<u8>, IndexStats)> {
+        let mut bytes = Vec::new();
+        let stats = self.write_region(&mut bytes, docs, layout, policy, threshold)?;
+        Ok((bytes, stats))
+    }
+
+    /// Write a self-contained ASTRINV1 region at the current sink position.
+    pub fn write_region(
+        self,
+        mut sink: impl Write,
+        docs: u32,
+        layout: DictLayout,
+        policy: PostingPolicy,
+        threshold: u32,
+    ) -> Result<IndexStats> {
+        self.encode(0, docs, layout, policy, threshold, |bytes| {
+            Ok(sink.write_all(bytes)?)
+        })
+    }
+
     pub fn write(
         self,
         path: &Path,
@@ -94,13 +130,26 @@ impl IndexBuilder {
         limiter: Option<&Bandwidth>,
         periodic_sync: usize,
     ) -> Result<IndexStats> {
-        if threshold < 3 {
-            return Err(Error::InvalidConfig(
-                "inverted index threshold must be at least 3",
-            ));
-        }
+        validate_threshold(threshold)?;
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         let mut writer = BackgroundWriter::new(file, limiter, periodic_sync);
+        let result = self.encode(table_id, docs, layout, policy, threshold, |bytes| {
+            writer.write(bytes)
+        })?;
+        writer.finish()?;
+        Ok(result)
+    }
+
+    fn encode(
+        self,
+        table_id: u64,
+        docs: u32,
+        layout: DictLayout,
+        policy: PostingPolicy,
+        threshold: u32,
+        mut write: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<IndexStats> {
+        validate_threshold(threshold)?;
         let mut header = MAGIC.to_vec();
         header.extend_from_slice(&[1, layout as u8, policy as u8, 0]);
         header.extend_from_slice(&threshold.to_le_bytes());
@@ -108,7 +157,7 @@ impl IndexBuilder {
         header.extend_from_slice(&table_id.to_le_bytes());
         header.extend_from_slice(&[0; 4]);
         append_crc(&mut header);
-        writer.write(&header)?;
+        write(&header)?;
         let mut stats = IndexStats::default();
         let mut pst_lengths = Vec::new();
         let mut dct_lengths = Vec::new();
@@ -123,7 +172,7 @@ impl IndexBuilder {
                     "invalid inverted index ordinal order or range",
                 ));
             }
-            let offset = writer.offset - HEADER as u64;
+            let offset = stats.pst_bytes;
             let inline = policy != PostingPolicy::PureRoaring && docs < LIMIT_31;
             let (tag, payload) = match *ids.as_slice() {
                 [one] if inline => (TAG_SINGLE, u64::from(one)),
@@ -151,7 +200,8 @@ impl IndexBuilder {
                     };
                     append_crc(&mut frame);
                     put_varint(&mut pst_lengths, frame.len() as u64);
-                    writer.write(&frame)?;
+                    write(&frame)?;
+                    stats.pst_bytes += frame.len() as u64;
                     stats.tiers[tag as usize].bytes += frame.len() as u64;
                     (tag, offset)
                 }
@@ -180,7 +230,6 @@ impl IndexBuilder {
             }
         }
         dictionary.flush(&mut dct, &mut dct_lengths);
-        stats.pst_bytes = writer.offset - HEADER as u64;
         let fst = fst.into_inner().map_err(fst_error)?;
         stats.dct_bytes = dct.len() as u64;
         stats.fst_bytes = fst.len() as u64;
@@ -208,11 +257,20 @@ impl IndexBuilder {
         }
         append_crc(&mut footer);
         for bytes in [&dct, &fst, &lengths, &footer] {
-            writer.write(bytes)?;
+            write(bytes)?;
         }
-        stats.total_inv_bytes = writer.finish()?;
+        stats.total_inv_bytes = section_at + FOOTER as u64;
         Ok(stats)
     }
+}
+
+fn validate_threshold(threshold: u32) -> Result<()> {
+    if threshold < 3 {
+        return Err(Error::InvalidConfig(
+            "inverted index threshold must be at least 3",
+        ));
+    }
+    Ok(())
 }
 
 fn put_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -346,8 +404,44 @@ fn term_str(term: &[u8]) -> Result<&str> {
     std::str::from_utf8(term).map_err(|_| corrupt("invalid inverted dictionary UTF-8"))
 }
 
+/// Positioned reads from a local file or an immutable object.
+#[derive(Clone)]
+pub enum InvSource {
+    File(Arc<File>),
+    Blob {
+        store: Arc<dyn crate::schemaless::BlobStore>,
+        key: String,
+    },
+}
+
+impl InvSource {
+    pub(crate) fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let len = usize::try_from(len).map_err(|_| Error::Exhausted)?;
+        match self {
+            Self::File(file) => {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(len).map_err(|_| Error::Exhausted)?;
+                bytes.resize(len, 0);
+                file.read_exact_at(&mut bytes, offset)?;
+                Ok(bytes)
+            }
+            Self::Blob { store, key } => {
+                let bytes = store.get_range(key, offset, len)?;
+                if bytes.len() != len {
+                    return Err(corrupt("incorrect inverted index blob range length"));
+                }
+                Ok(bytes)
+            }
+        }
+    }
+}
+
 pub struct IndexReader {
-    file: File,
+    source: InvSource,
+    base_offset: u64,
     fst: Map<Vec<u8>>,
     pst: Vec<u64>,
     dct: Vec<u64>,
@@ -363,12 +457,23 @@ impl IndexReader {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
+        Self::open_region(InvSource::File(Arc::new(file)), 0, size)
+    }
+
+    pub fn open_region(source: InvSource, base_offset: u64, byte_len: u64) -> Result<Self> {
+        let size = byte_len;
+        let end = base_offset.checked_add(size).ok_or(Error::Exhausted)?;
+        if let InvSource::File(file) = &source
+            && end > file.metadata()?.len()
+        {
+            return Err(corrupt("inverted index region exceeds file"));
+        }
+        let read = |offset, len| source.read_range(base_offset + offset, len);
         let footer_at = size
             .checked_sub(FOOTER as u64)
             .filter(|&at| at >= HEADER as u64)
             .ok_or_else(|| corrupt("short inverted index"))?;
-        let mut header = [0; HEADER];
-        file.read_exact_at(&mut header, 0)?;
+        let header = read(0, HEADER as u64)?;
         let mut input = Decoder::new(checked(&header)?);
         if input.take(8)? != MAGIC || input.u8()? != 1 {
             return Err(corrupt("invalid inverted index magic or version"));
@@ -393,8 +498,7 @@ impl IndexReader {
         if roaring_threshold < 3 || input.remaining() != [0; 4] {
             return Err(corrupt("invalid inverted index header"));
         }
-        let mut footer = [0; FOOTER];
-        file.read_exact_at(&mut footer, footer_at)?;
+        let footer = read(footer_at, FOOTER as u64)?;
         let mut input = Decoder::new(checked(&footer)?);
         let mut read_section = |previous_end: u64| {
             let offset = input.u64()?;
@@ -434,8 +538,8 @@ impl IndexReader {
         {
             return Err(corrupt("invalid inverted index sections"));
         }
-        let fst = read_region(&file, fst_at, stats.fst_bytes)?;
-        let lengths = read_region(&file, lengths_at, lengths_size)?;
+        let fst = read(fst_at, stats.fst_bytes)?;
+        let lengths = read(lengths_at, lengths_size)?;
         if crc32fast::hash(&fst) != fst_crc || crc32fast::hash(&lengths) != lengths_crc {
             return Err(corrupt(
                 "inverted index dictionary or lengths checksum mismatch",
@@ -462,7 +566,8 @@ impl IndexReader {
             return Err(corrupt("inverted index term and frame counts disagree"));
         }
         Ok(Self {
-            file,
+            source,
+            base_offset,
             fst,
             pst,
             dct,
@@ -497,9 +602,8 @@ impl IndexReader {
 
     fn dict_block(&self, offset: u64) -> Result<Vec<u8>> {
         let (offset, len) = frame(&self.dct, offset)?;
-        read_region(
-            &self.file,
-            HEADER as u64 + self.stats.pst_bytes + offset,
+        self.source.read_range(
+            self.base_offset + HEADER as u64 + self.stats.pst_bytes + offset,
             len,
         )
     }
@@ -553,7 +657,9 @@ impl IndexReader {
             return Ok(Documents::Inline(first, second));
         }
         let (offset, len) = frame(&self.pst, payload)?;
-        let mut bytes = read_region(&self.file, HEADER as u64 + offset, len)?;
+        let mut bytes = self
+            .source
+            .read_range(self.base_offset + HEADER as u64 + offset, len)?;
         stats.pst_bytes_read += len;
         let body = checked(&bytes)?;
         if tag == TAG_FOR {
@@ -696,15 +802,6 @@ impl Documents {
             }
         }
     }
-}
-
-fn read_region(file: &File, offset: u64, len: u64) -> Result<Vec<u8>> {
-    let len = usize::try_from(len).map_err(|_| Error::Exhausted)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_| Error::Exhausted)?;
-    bytes.resize(len, 0);
-    file.read_exact_at(&mut bytes, offset)?;
-    Ok(bytes)
 }
 
 fn offsets(input: &mut Decoder<'_>, size: u64) -> Result<Vec<u64>> {
@@ -878,7 +975,10 @@ mod tests {
                 let handle = OpenOptions::new().write(true).open(&file).unwrap();
                 let corrupt_byte = |offset| {
                     let mut byte = [0];
-                    reader.file.read_exact_at(&mut byte, offset).unwrap();
+                    File::open(&file)
+                        .unwrap()
+                        .read_exact_at(&mut byte, offset)
+                        .unwrap();
                     byte[0] ^= 1;
                     handle.write_all_at(&byte, offset).unwrap();
                 };

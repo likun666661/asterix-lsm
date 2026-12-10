@@ -3883,6 +3883,7 @@ fn blob_table_open_with_and_without_meta_bundle_matches_local_table() {
                 None,
                 CloudReadOptions {
                     use_meta_bundle,
+                    load_inverted: false,
                     ..CloudReadOptions::default()
                 },
             )
@@ -4086,6 +4087,7 @@ fn cloud_gap_coalescing_reduces_blob_get_range_calls() {
             CloudReadOptions {
                 use_meta_bundle: true,
                 coalesce,
+                load_inverted: false,
             },
         )
         .unwrap();

@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 pub(crate) use format::path;
-pub use format::{IndexBuilder, IndexReader, IndexStats, TierStats};
+pub use format::{IndexBuilder, IndexReader, IndexStats, InvSource, TierStats};
 
 type Tokenizer = dyn Fn(&[u8], &mut dyn FnMut(&str)) + Send + Sync;
 
@@ -58,7 +58,7 @@ impl fmt::Debug for InvertedIndexConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum InvertedQuery {
     Term(String),
     /// All of the listed terms. Empty queries match no documents.

@@ -143,6 +143,17 @@ pub enum LiveLeafRows {
     Selected(Vec<u16>),
 }
 
+/// Intersect sorted, unique physical ordinals in place.
+pub fn retain_ordinals(rows: &mut Vec<u16>, allowed: &[u16]) {
+    let mut allowed = allowed.iter().copied().peekable();
+    rows.retain(|row| {
+        while allowed.peek().is_some_and(|next| next < row) {
+            allowed.next();
+        }
+        allowed.peek() == Some(row)
+    });
+}
+
 pub struct LiveSelections {
     /// Ordinals in the pinned MemComponent's sorted document slice.
     pub mem: Vec<usize>,
@@ -170,6 +181,136 @@ impl<'a> ComponentStack<'a> {
             tables,
             mow_bitmaps: Some(bitmaps),
         }
+    }
+
+    /// Filter a reconciled snapshot by a text query. MOW uses immutable
+    /// snapshot masks directly, while MOR resolves each key before filtering.
+    pub fn eval_inverted(
+        &self,
+        path: &[PathStep],
+        query: &crate::inverted::InvertedQuery,
+        stats: &mut crate::inverted::InvertedIndexStats,
+    ) -> Result<LiveSelections> {
+        self.match_text(&[(path, query)], stats)
+    }
+
+    /// Evaluate conjunctive text predicates across the current snapshot.
+    pub fn match_text(
+        &self,
+        predicates: &[(&[PathStep], &crate::inverted::InvertedQuery)],
+        stats: &mut crate::inverted::InvertedIndexStats,
+    ) -> Result<LiveSelections> {
+        let mor = self
+            .mow_bitmaps
+            .is_none()
+            .then(|| self.lazy_selections())
+            .transpose()?;
+        let mor_mem = mor.as_ref().map(|mor| {
+            mor.mem
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+        });
+        let mem = self
+            .mem
+            .into_iter()
+            .flat_map(|mem| mem.docs.iter().enumerate())
+            .filter_map(|(row, doc)| {
+                if mor_mem.as_ref().is_some_and(|mem| !mem.contains(&row)) {
+                    return None;
+                }
+                let doc = doc.value.as_ref()?;
+                predicates
+                    .iter()
+                    .all(|(path, query)| {
+                        query.matches(|emit| super::tokenize_json_path(doc, path, emit))
+                    })
+                    .then_some(row)
+            })
+            .collect();
+        let mut disk = Vec::with_capacity(self.tables.len());
+        for (run, table) in self.tables.iter().enumerate() {
+            let bitmap = self.mow_bitmaps.map(|bitmaps| bitmaps[run].as_ref());
+            let (hits, covered) = table.intersect_inverted(predicates, bitmap, stats)?;
+            let indexed = hits.is_some();
+            let mut hits = hits.into_iter().flatten().peekable();
+            let mut leaves = Vec::with_capacity(table.leaves().len());
+            for (index, leaf) in table.leaves().iter().enumerate() {
+                let seed = hits
+                    .next_if(|(found, _)| *found == index)
+                    .map(|(_, rows)| rows);
+                let mor_rows = mor.as_ref().map(|mor| &mor.disk[run][index]);
+                let rows = match (seed, mor_rows) {
+                    (None, _) if indexed => Vec::new(),
+                    (_, Some(LiveLeafRows::Shadowed)) => Vec::new(),
+                    (Some(mut seed), Some(LiveLeafRows::Selected(rows))) => {
+                        retain_ordinals(&mut seed, rows);
+                        seed
+                    }
+                    (Some(seed), _) => seed,
+                    (None, Some(LiveLeafRows::Selected(rows))) => rows.clone(),
+                    (None, _) => match bitmap.and_then(|bitmap| bitmap.leaf(index)) {
+                        Some(mask) => mask.live_ordinals(leaf).to_vec(),
+                        None => leaf.live_selection(None)?,
+                    },
+                };
+                let mut rows = rows;
+                for ((path, query), covered) in predicates.iter().zip(&covered) {
+                    if !covered && !rows.is_empty() {
+                        rows = leaf.filter_text_selected(path, query, Some(&rows))?;
+                    }
+                }
+                leaves.push(if rows.is_empty() {
+                    LiveLeafRows::Shadowed
+                } else {
+                    LiveLeafRows::Selected(rows)
+                });
+            }
+            disk.push(leaves);
+        }
+        Ok(LiveSelections { mem, disk })
+    }
+
+    pub fn count_inverted(
+        &self,
+        path: &[PathStep],
+        query: &crate::inverted::InvertedQuery,
+        stats: &mut crate::inverted::InvertedIndexStats,
+    ) -> Result<usize> {
+        if let Some(bitmaps) = self.mow_bitmaps {
+            let mut count = self
+                .mem
+                .into_iter()
+                .flat_map(|mem| mem.documents())
+                .filter(|doc| {
+                    doc.value.as_ref().is_some_and(|doc| {
+                        query.matches(|emit| super::tokenize_json_path(doc, path, emit))
+                    })
+                })
+                .count();
+            for (table, bitmap) in self.tables.iter().zip(bitmaps) {
+                if let Some(hits) = table.count_inverted(path, query, Some(bitmap), stats)? {
+                    count += hits;
+                } else {
+                    for (index, leaf) in table.leaves().iter().enumerate() {
+                        let rows = bitmap.leaf(index).map(|mask| mask.live_ordinals(leaf));
+                        count += leaf.filter_text_selected(path, query, rows)?.len();
+                    }
+                }
+            }
+            return Ok(count);
+        }
+        let hits = self.eval_inverted(path, query, stats)?;
+        Ok(hits.mem.len()
+            + hits
+                .disk
+                .iter()
+                .flatten()
+                .map(|rows| match rows {
+                    LiveLeafRows::Selected(rows) => rows.len(),
+                    _ => 0,
+                })
+                .sum::<usize>())
     }
 
     pub fn is_mow(&self) -> bool {

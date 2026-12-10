@@ -4,7 +4,7 @@ use std::sync::Arc;
 use lsm_engine::schemaless::{
     BlobStore, CloudReadOptions, ComponentSnapshot, LiveComponentStack, MowRunLayout,
     NvmeCachePolicy, NvmeColumnCache, SnapshotStore, Table, extract_meta_bundle,
-    load_mow_bitmaps_from_bytes, serialize_mow_bitmaps,
+    inverted_sidecar_path, load_mow_bitmaps_from_bytes, serialize_mow_bitmaps,
 };
 use lsm_engine::{BlockCache, Error, Result};
 use parking_lot::Mutex;
@@ -16,6 +16,9 @@ pub struct CloudManifest {
     pub base_key: String,
     /// Immutable run keys ordered oldest to newest, after the base.
     pub run_keys: Vec<String>,
+    /// AMAX object keys with an accompanying `<key>.inv`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inverted_keys: Vec<String>,
     pub mow_bmap_key: Option<String>,
     pub expected_live_docs: usize,
 }
@@ -114,10 +117,17 @@ impl CloudSnapshotPublisher {
                 &self.prefix,
                 &format!("layout-{compacted}/mow-{generation}.bmap"),
             );
+            let inverted_keys = std::iter::once(&base_key)
+                .chain(&run_keys)
+                .zip(&snapshot.tables)
+                .filter(|(_, table)| table.inverted().is_some())
+                .map(|(key, _)| key.clone())
+                .collect();
             let manifest = CloudManifest {
                 generation,
                 base_key,
                 run_keys,
+                inverted_keys,
                 mow_bmap_key: Some(bitmap_key.clone()),
                 expected_live_docs: snapshot.with_stack(|stack| stack.live_row_count())?,
             };
@@ -139,14 +149,20 @@ impl CloudSnapshotPublisher {
                     .zip(paths.iter().map(|path| path.as_path())),
             );
             for (key, path) in files {
-                if self.published.as_ref().is_some_and(|previous| {
+                let previous = self.published.as_ref();
+                if !previous.is_some_and(|previous| {
                     previous.base_key == *key || previous.run_keys.contains(key)
                 }) {
-                    continue;
+                    let meta = extract_meta_bundle(path)?;
+                    self.store.put_file(key, path)?;
+                    self.store.put(&format!("{key}.meta"), &meta)?;
                 }
-                let meta = extract_meta_bundle(path)?;
-                self.store.put_file(key, path)?;
-                self.store.put(&format!("{key}.meta"), &meta)?;
+                if manifest.inverted_keys.contains(key)
+                    && !previous.is_some_and(|previous| previous.inverted_keys.contains(key))
+                {
+                    self.store
+                        .put_file(&format!("{key}.inv"), &inverted_sidecar_path(path))?;
+                }
             }
             let bitmap = serialize_mow_bitmaps(generation, &entries, bitmaps)?;
             self.store.put(&bitmap_key, &bitmap)?;
@@ -235,11 +251,15 @@ impl CloudSnapshotReader {
         }
         let mut tables = Vec::new();
         for key in std::iter::once(&manifest.base_key).chain(&manifest.run_keys) {
+            let load_inverted = self.options.load_inverted && manifest.inverted_keys.contains(key);
             let reused = state.as_ref().and_then(|current| {
                 std::iter::once(&current.manifest.base_key)
                     .chain(&current.manifest.run_keys)
                     .zip(&current.snapshot.tables)
-                    .find_map(|(old, table)| (old == key).then(|| table.clone()))
+                    .find_map(|(old, table)| {
+                        (old == key && table.inverted().is_some() == load_inverted)
+                            .then(|| table.clone())
+                    })
             });
             let table = match reused {
                 Some(table) => table,
@@ -247,9 +267,17 @@ impl CloudSnapshotReader {
                     self.nvme.clone(),
                     key,
                     Some(self.ram.clone()),
-                    self.options,
+                    CloudReadOptions {
+                        load_inverted,
+                        ..self.options
+                    },
                 )?),
             };
+            if load_inverted && table.inverted().is_none() {
+                return Err(Error::Corruption(format!(
+                    "missing cloud inverted sidecar for {key}"
+                )));
+            }
             tables.push(table);
         }
         let layout = layout(&manifest.run_keys, &tables)?;

@@ -27,15 +27,26 @@ pub fn compact_with_policy(
     max_dynamic_paths: usize,
     policy: PathPolicy,
 ) -> Result<()> {
-    compact_with_options(
-        inputs,
-        output,
-        TableOptions {
-            max_dynamic_paths,
-            path_policy: policy,
-            ..TableOptions::default()
-        },
-    )
+    let mut options = TableOptions {
+        max_dynamic_paths,
+        path_policy: policy,
+        ..TableOptions::default()
+    };
+    let mut first = true;
+    for (path, reader) in inputs
+        .iter()
+        .filter_map(|table| table.inverted())
+        .flat_map(|index| index.paths())
+    {
+        if first {
+            options.inverted_layout = reader.layout;
+            options.inverted_policy = reader.policy;
+            options.inverted_roaring_threshold = reader.roaring_threshold;
+            first = false;
+        }
+        options.inverted_paths.push(path.to_vec());
+    }
+    compact_with_options(inputs, output, options)
 }
 
 pub fn compact_with_options(
@@ -274,6 +285,7 @@ fn emit(
         // row use a deterministic parent-first order across independent streams.
         candidates.sort_by_key(|column| (column.column.rows[0].0, column.path.len()));
     }
+    writer.index_compaction_columns(rows.len(), &candidates)?;
     writer.append_columns(rows, Shredded::admit(candidates, limit, policy))
 }
 

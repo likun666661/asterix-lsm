@@ -244,7 +244,9 @@ impl StoreShared {
         }
         // Readers that pinned the old snapshot still own open file handles.
         for (generation, level, _) in inputs {
-            fs::remove_file(Run::path(&self.root, level, generation))?;
+            let path = Run::path(&self.root, level, generation);
+            fs::remove_file(&path)?;
+            super::inverted::remove_sidecar(&path)?;
         }
         Ok(true)
     }
@@ -529,11 +531,20 @@ impl SnapshotStore {
         // the entire flushed prefix ending at its generation. Any older
         // files left behind by a crash are redundant.
         let mut files = Vec::new();
+        let mut sidecars = Vec::new();
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             let name = entry.file_name();
-            let parsed = name.to_str().and_then(|name| {
-                let (level, generation) = name.strip_suffix(".amax")?.split_once('-')?;
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(".amax-") && name.ends_with(".tmp.inv") {
+                fs::remove_file(entry.path())?;
+                continue;
+            }
+            let (name, sidecar) = name
+                .strip_suffix(".inv")
+                .map_or((name, false), |name| (name, true));
+            let parsed = name.strip_suffix(".amax").and_then(|name| {
+                let (level, generation) = name.split_once('-')?;
                 let level = match level {
                     "l0" => 0,
                     "l1" => 1,
@@ -542,11 +553,26 @@ impl SnapshotStore {
                 Some((generation.parse::<usize>().ok()?, level))
             });
             if let Some((generation, level)) = parsed {
-                files.push((generation, level, entry.path()));
+                if sidecar {
+                    sidecars.push((generation, level, entry.path()));
+                } else {
+                    files.push((generation, level, entry.path()));
+                }
             }
         }
         files.sort_unstable();
         let l1 = files.iter().rposition(|(_, level, _)| *level == 1);
+        let retained = &files[l1.unwrap_or(0)..];
+        for (generation, level, path) in sidecars {
+            if retained
+                .binary_search_by_key(&(generation, level), |&(generation, level, _)| {
+                    (generation, level)
+                })
+                .is_err()
+            {
+                fs::remove_file(path)?;
+            }
+        }
         let mut runs = files
             .into_iter()
             .skip(l1.unwrap_or(0))

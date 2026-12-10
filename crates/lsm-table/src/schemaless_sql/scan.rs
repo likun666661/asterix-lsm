@@ -23,10 +23,11 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use futures::stream;
+use lsm_engine::inverted::{InvertedIndexStats, InvertedQuery};
 use lsm_engine::schemaless::{
-    CellRef, ComponentSnapshot, FlatBytes, JsonValue, Leaf, LeafMask, LiveLeafRows, LiveSelections,
+    CellRef, ComponentSnapshot, FlatBytes, JsonValue, Leaf, LeafMask, LiveLeafRows,
     MAX_LEAF_ROWS_LIMIT, MemComponent, PathStep, TypedColumn, TypedPath, TypedProjection,
-    TypedValues, VariantTag,
+    TypedValues, VariantTag, retain_ordinals, tokenize_ascii_alnum, tokenize_json_path,
 };
 use parking_lot::Mutex;
 
@@ -53,26 +54,37 @@ pub(super) enum PushedPredicate {
         path: Vec<PathStep>,
         value: String,
     },
+    TextMatch {
+        path: Vec<PathStep>,
+        query: InvertedQuery,
+    },
 }
 
 impl PushedPredicate {
     pub fn from_expr<'a>(
         expr: &Expr,
-        lookup: impl Fn(&str) -> Option<&'a JsonPath>,
+        lookup: &impl Fn(&str) -> Option<&'a JsonPath>,
     ) -> Option<Self> {
         let virtual_path = |expr: &Expr| match expr {
             Expr::Column(column) => lookup(&column.name),
             _ => None,
         };
-        let contains = |json: &JsonPath| {
-            Some(Self::StrContains {
-                path: json.path.clone(),
-                value: json.needle.clone()?,
-            })
+        let boolean = |json: &JsonPath| {
+            if let Some(query) = &json.query {
+                Some(Self::TextMatch {
+                    path: json.path.clone(),
+                    query: query.clone(),
+                })
+            } else {
+                Some(Self::StrContains {
+                    path: json.path.clone(),
+                    value: json.needle.clone()?,
+                })
+            }
         };
         match expr {
-            Expr::Column(_) => contains(virtual_path(expr)?),
-            Expr::IsTrue(expr) => contains(virtual_path(expr)?),
+            Expr::Column(_) => boolean(virtual_path(expr)?),
+            Expr::IsTrue(expr) => boolean(virtual_path(expr)?),
             Expr::Between(expr) if !expr.negated => {
                 let json = virtual_path(&expr.expr)?;
                 (json.kind == JsonExtractKind::Int && !json.path.contains(&PathStep::Each))
@@ -82,6 +94,29 @@ impl PushedPredicate {
                     low: integer(&expr.low)?,
                     high: integer(&expr.high)?,
                 })
+            }
+            Expr::BinaryExpr(expr) if matches!(expr.op, Operator::And | Operator::Or) => {
+                let Self::TextMatch { path, query: left } = Self::from_expr(&expr.left, lookup)?
+                else {
+                    return None;
+                };
+                let Self::TextMatch {
+                    path: right_path,
+                    query: right,
+                } = Self::from_expr(&expr.right, lookup)?
+                else {
+                    return None;
+                };
+                if path != right_path {
+                    return None;
+                }
+                let terms = vec![left, right];
+                let query = if expr.op == Operator::And {
+                    InvertedQuery::And(terms)
+                } else {
+                    InvertedQuery::Or(terms)
+                };
+                Some(Self::TextMatch { path, query })
             }
             Expr::BinaryExpr(expr) => {
                 let (json, value, op) = if let Some(json) = virtual_path(&expr.left) {
@@ -98,11 +133,11 @@ impl PushedPredicate {
                     return None;
                 }
                 match (json.kind, op, value) {
-                    (
-                        JsonExtractKind::Contains,
-                        Operator::Eq,
-                        Expr::Literal(ScalarValue::Boolean(Some(true)), _),
-                    ) => contains(json),
+                    (kind, Operator::Eq, Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+                        if kind.has_needle() =>
+                    {
+                        boolean(json)
+                    }
                     (JsonExtractKind::Str, Operator::Eq, value) => Some(Self::StrEq {
                         path: path(),
                         value: string_literal(value)?.into(),
@@ -145,6 +180,9 @@ impl PushedPredicate {
             | Self::StrEq { path, .. }
             | Self::StrNonEmpty { path }
             | Self::StrContains { path, .. } => path,
+            Self::TextMatch { path, query } => {
+                return query.matches(|emit| tokenize_json_path(doc, path, emit));
+            }
         };
         let mut matches = false;
         visit_json(doc, path, &mut |item| {
@@ -171,7 +209,7 @@ impl PushedPredicate {
             Self::StrEq { path, value } | Self::StrContains { path, value } => {
                 leaf.zero.may_contain_str(path, value)
             }
-            Self::StrNonEmpty { .. } => true,
+            Self::StrNonEmpty { .. } | Self::TextMatch { .. } => true,
         }
     }
 
@@ -184,6 +222,7 @@ impl PushedPredicate {
                 leaf.filter_str_eq_selected(path, value, selected)
             }
             Self::StrNonEmpty { path } => leaf.filter_str_nonempty_selected(path, selected),
+            Self::TextMatch { path, query } => leaf.filter_text_selected(path, query, selected),
         }
     }
 }
@@ -220,62 +259,41 @@ struct ScanRun {
     execution: Arc<ScanExecution>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SchemalessScanStats {
+    pub leaves_scanned: usize,
+    pub leaves_total: usize,
+    pub inv_bytes_read: u64,
+}
+
 #[derive(Default)]
 struct ScanExecution {
     cursor: AtomicUsize,
-    live: OnceLock<std::result::Result<LiveWork, Arc<DataFusionError>>>,
+    leaves_scanned: AtomicUsize,
+    work: OnceLock<std::result::Result<ScanWork, Arc<DataFusionError>>>,
 }
 
-struct LiveWork {
-    snapshot: Arc<ComponentSnapshot>,
-    selections: Option<LiveSelections>,
-    leaves: Vec<(usize, usize)>,
+struct ScanWork {
+    snapshot: Option<Arc<ComponentSnapshot>>,
+    mem_rows: Option<Vec<usize>>,
+    leaves: Vec<LeafWork>,
+    covered: Vec<Vec<bool>>,
+    leaves_total: usize,
+    inv_bytes_read: u64,
 }
 
-impl LiveWork {
-    fn new(snapshot: Arc<ComponentSnapshot>) -> Result<Self> {
-        let mut leaves = Vec::new();
-        let selections = if let Some(bitmaps) = &snapshot.mow_bitmaps {
-            leaves.reserve(
-                snapshot
-                    .tables
-                    .iter()
-                    .map(|table| table.leaves().len())
-                    .sum(),
-            );
-            for (run, (table, bitmap)) in snapshot.tables.iter().zip(bitmaps).enumerate() {
-                leaves.extend(
-                    table
-                        .leaves()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, leaf)| {
-                            (bitmap
-                                .leaf(index)
-                                .map_or(leaf.zero.live_rows, |mask| mask.live_rows())
-                                != 0)
-                                .then_some((run, index))
-                        }),
-                );
-            }
-            None
-        } else {
-            let selections = snapshot
-                .with_stack(|stack| stack.lazy_selections())
-                .map_err(external)?;
-            for (run, rows) in selections.disk.iter().enumerate() {
-                leaves.extend(rows.iter().enumerate().filter_map(|(index, rows)| {
-                    (!matches!(rows, LiveLeafRows::Shadowed)).then_some((run, index))
-                }));
-            }
-            Some(selections)
-        };
-        Ok(Self {
-            snapshot,
-            selections,
-            leaves,
-        })
-    }
+struct LeafWork {
+    run: usize,
+    index: usize,
+    rows: WorkRows,
+}
+
+enum WorkRows {
+    Whole,
+    Mow,
+    Selected(Vec<u16>),
+    Indexed(Vec<u16>),
+    Count(usize),
 }
 
 struct ScanSource {
@@ -333,11 +351,29 @@ impl SchemalessScanExec {
             .iter()
             .find(|run| run.context.ptr_eq(&context))?
             .execution
-            .live
+            .work
             .get()?
             .as_ref()
-            .ok()
-            .map(|work| work.snapshot.generation)
+            .ok()?
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.generation)
+    }
+
+    /// Diagnostics for one execution, including posting and dictionary traffic.
+    pub fn scan_stats(&self, context: &Arc<TaskContext>) -> Option<SchemalessScanStats> {
+        let context = Arc::downgrade(context);
+        let runs = self.runs.lock();
+        let execution = &runs
+            .iter()
+            .find(|run| run.context.ptr_eq(&context))?
+            .execution;
+        let work = execution.work.get()?.as_ref().ok()?;
+        Some(SchemalessScanStats {
+            leaves_scanned: execution.leaves_scanned.load(Ordering::Relaxed),
+            leaves_total: work.leaves_total,
+            inv_bytes_read: work.inv_bytes_read,
+        })
     }
 
     fn execution(&self, context: &Arc<TaskContext>, partition: usize) -> Arc<ScanExecution> {
@@ -408,9 +444,21 @@ impl DisplayAs for SchemalessScanExec {
             ScanInput::Live(live) if live.snapshot().mow_bitmaps.is_some() => "live (MOW)".into(),
             ScanInput::Live(_) => "live (LazyBatched)".into(),
         };
+        let text = self.source.text_filters();
+        let indexed = |table: &lsm_engine::schemaless::Table| {
+            table.inverted().is_some_and(|index| {
+                text.iter()
+                    .any(|(_, (path, _))| index.reader(path).is_some())
+            })
+        };
+        let inverted_index = match &self.source.input {
+            ScanInput::Settled(table) => indexed(table),
+            ScanInput::Live(live) => live.snapshot().tables.iter().any(|table| indexed(table)),
+        };
+        let text_predicates: Vec<_> = text.into_iter().map(|(_, predicate)| predicate).collect();
         write!(
             f,
-            "SchemalessScanExec: leaves={leaves}, partitions={}, projected_paths={paths:?}, pushed_filters={:?}, materialize_doc={materialize_doc}, page_zero_type_summary={}, dictionary_paths={dictionaries:?}",
+            "SchemalessScanExec: leaves={leaves}, partitions={}, projected_paths={paths:?}, pushed_filters={:?}, materialize_doc={materialize_doc}, page_zero_type_summary={}, dictionary_paths={dictionaries:?}, inverted_index={inverted_index}, text_predicates={text_predicates:?}",
             self.properties.partitioning.partition_count(),
             self.source.filters,
             self.source.type_summary
@@ -485,56 +533,180 @@ impl ExecutionPlan for SchemalessScanExec {
 enum LeafRows<'a> {
     Whole,
     Selected(&'a [u16]),
+    Indexed(&'a [u16]),
     Mow(Option<&'a LeafMask>),
 }
 
 impl ScanSource {
-    fn next_batch(&self, execution: &ScanExecution) -> Result<Option<RecordBatch>> {
-        let live = match &self.input {
+    fn text_filters(&self) -> Vec<(usize, (&[PathStep], &InvertedQuery))> {
+        self.filters
+            .iter()
+            .enumerate()
+            .filter_map(|(index, filter)| match filter {
+                PushedPredicate::TextMatch { path, query } => {
+                    Some((index, (path.as_slice(), query)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn plan_work(&self) -> Result<ScanWork> {
+        let snapshot = match &self.input {
             ScanInput::Settled(_) => None,
-            ScanInput::Live(store) => Some(
-                execution
-                    .live
-                    .get_or_init(|| LiveWork::new(store.snapshot()).map_err(Arc::new))
-                    .as_ref()
-                    .map_err(|error| DataFusionError::Shared(Arc::clone(error)))?,
-            ),
+            ScanInput::Live(store) => Some(store.snapshot()),
         };
+        let tables = match &self.input {
+            ScanInput::Settled(table) => std::slice::from_ref(table),
+            ScanInput::Live(_) => &snapshot.as_ref().unwrap().tables,
+        };
+        let bitmaps = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.mow_bitmaps.as_ref());
+        let mor = snapshot
+            .as_ref()
+            .filter(|_| bitmaps.is_none())
+            .map(|snapshot| {
+                snapshot
+                    .with_stack(|stack| stack.lazy_selections())
+                    .map_err(external)
+            })
+            .transpose()?;
+        let text = self.text_filters();
+        let predicates: Vec<_> = text.iter().map(|&(_, predicate)| predicate).collect();
+        let mut stats = InvertedIndexStats::default();
+        let mut leaves = Vec::new();
+        let mut coverage = Vec::with_capacity(tables.len());
+        for (run, table) in tables.iter().enumerate() {
+            let bitmap = bitmaps.map(|bitmaps| bitmaps[run].as_ref());
+            let mut covered = vec![false; self.filters.len()];
+            let hits = if predicates.is_empty() {
+                None
+            } else {
+                let (hits, coverage) = table
+                    .intersect_inverted(&predicates, bitmap, &mut stats)
+                    .map_err(external)?;
+                for ((index, _), hit) in text.iter().zip(coverage) {
+                    covered[*index] = hit;
+                }
+                hits
+            };
+            let count_only = self.projection.is_empty() && covered.iter().all(|&covered| covered);
+            coverage.push(covered);
+            let may_match = |index: usize| {
+                self.filters
+                    .iter()
+                    .all(|filter| filter.may_match(&table.leaves()[index]))
+            };
+            if let Some(hits) = hits {
+                let mut count = 0;
+                for (index, mut rows) in hits {
+                    if !may_match(index) {
+                        continue;
+                    }
+                    if let Some(mor) = &mor {
+                        match &mor.disk[run][index] {
+                            LiveLeafRows::Shadowed => continue,
+                            LiveLeafRows::Selected(live) => retain_ordinals(&mut rows, live),
+                            LiveLeafRows::Whole => {}
+                        }
+                    }
+                    if count_only {
+                        count += rows.len();
+                    } else if !rows.is_empty() {
+                        leaves.push(LeafWork {
+                            run,
+                            index,
+                            rows: WorkRows::Indexed(rows),
+                        });
+                    }
+                }
+                if count != 0 {
+                    leaves.push(LeafWork {
+                        run,
+                        index: 0,
+                        rows: WorkRows::Count(count),
+                    });
+                }
+            } else {
+                for (index, leaf) in table.leaves().iter().enumerate() {
+                    if !may_match(index) {
+                        continue;
+                    }
+                    let rows = if let Some(mor) = &mor {
+                        match &mor.disk[run][index] {
+                            LiveLeafRows::Shadowed => continue,
+                            LiveLeafRows::Whole => WorkRows::Whole,
+                            LiveLeafRows::Selected(rows) => WorkRows::Selected(rows.clone()),
+                        }
+                    } else if let Some(bitmap) = bitmap {
+                        if bitmap
+                            .leaf(index)
+                            .map_or(leaf.zero.live_rows, |mask| mask.live_rows())
+                            == 0
+                        {
+                            continue;
+                        }
+                        WorkRows::Mow
+                    } else {
+                        WorkRows::Whole
+                    };
+                    leaves.push(LeafWork { run, index, rows });
+                }
+            }
+        }
+        let leaves_total = tables.iter().map(|table| table.leaves().len()).sum();
+        Ok(ScanWork {
+            snapshot,
+            mem_rows: mor.map(|mor| mor.mem),
+            leaves,
+            covered: coverage,
+            leaves_total,
+            inv_bytes_read: stats.pst_bytes_read + stats.dict_bytes_read,
+        })
+    }
+
+    fn next_batch(&self, execution: &ScanExecution) -> Result<Option<RecordBatch>> {
+        let work = execution
+            .work
+            .get_or_init(|| self.plan_work().map_err(Arc::new))
+            .as_ref()
+            .map_err(|error| DataFusionError::Shared(Arc::clone(error)))?;
         loop {
             let index = execution.cursor.fetch_add(1, Ordering::Relaxed);
-            let result = if let Some(live) = live {
-                if let Some(&(run, leaf)) = live.leaves.get(index) {
-                    let rows = match (&live.snapshot.mow_bitmaps, &live.selections) {
-                        (Some(bitmaps), _) => {
-                            LeafRows::Mow(bitmaps[run].leaf(leaf).map(Arc::as_ref))
-                        }
-                        (_, Some(selections)) => match &selections.disk[run][leaf] {
-                            LiveLeafRows::Whole => LeafRows::Whole,
-                            LiveLeafRows::Selected(rows) => LeafRows::Selected(rows),
-                            LiveLeafRows::Shadowed => unreachable!(),
-                        },
-                        _ => unreachable!(),
-                    };
-                    self.read(&live.snapshot.tables[run].leaves()[leaf], rows)?
-                } else if index == live.leaves.len()
-                    && let Some(mem) = &live.snapshot.mem
-                {
-                    self.read_mem(
-                        mem,
-                        live.selections
-                            .as_ref()
-                            .map(|selection| selection.mem.as_slice()),
-                    )?
-                } else {
-                    return Ok(None);
-                }
-            } else if let ScanInput::Settled(table) = &self.input {
-                let Some(leaf) = table.leaves().get(index) else {
-                    return Ok(None);
+            let result = if let Some(leaf) = work.leaves.get(index) {
+                let table = match &self.input {
+                    ScanInput::Settled(table) => table,
+                    ScanInput::Live(_) => &work.snapshot.as_ref().unwrap().tables[leaf.run],
                 };
-                self.read(leaf, LeafRows::Whole)?
+                let covered = &work.covered[leaf.run];
+                let rows = match &leaf.rows {
+                    WorkRows::Count(count) => return self.batch(Vec::new(), *count).map(Some),
+                    WorkRows::Whole => LeafRows::Whole,
+                    WorkRows::Selected(rows) => LeafRows::Selected(rows),
+                    WorkRows::Indexed(rows) => LeafRows::Indexed(rows),
+                    WorkRows::Mow => {
+                        let bitmaps = work
+                            .snapshot
+                            .as_ref()
+                            .unwrap()
+                            .mow_bitmaps
+                            .as_ref()
+                            .unwrap();
+                        LeafRows::Mow(bitmaps[leaf.run].leaf(leaf.index).map(Arc::as_ref))
+                    }
+                };
+                execution.leaves_scanned.fetch_add(1, Ordering::Relaxed);
+                self.read(&table.leaves()[leaf.index], rows, covered)?
+            } else if index == work.leaves.len()
+                && let Some(mem) = work
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.mem.as_ref())
+            {
+                self.read_mem(mem, work.mem_rows.as_deref())?
             } else {
-                unreachable!();
+                return Ok(None);
             };
             if result.is_some() {
                 return Ok(result);
@@ -551,14 +723,20 @@ impl ScanSource {
             .into_iter()
             .flatten()
             .map(|&index| &mem.documents()[index]);
-        let docs: Vec<_> = all
-            .chain(selected)
-            .filter(|doc| {
-                doc.value.as_ref().is_some_and(|value| {
-                    self.filters.iter().all(|filter| filter.matches_mem(value))
-                })
-            })
-            .collect();
+        let docs = all.chain(selected).filter(|doc| {
+            doc.value
+                .as_ref()
+                .is_some_and(|value| self.filters.iter().all(|filter| filter.matches_mem(value)))
+        });
+        if self.projection.is_empty() {
+            let count = docs.count();
+            return if count == 0 {
+                Ok(None)
+            } else {
+                self.batch(Vec::new(), count).map(Some)
+            };
+        }
+        let docs: Vec<_> = docs.collect();
         if docs.is_empty() {
             return Ok(None);
         }
@@ -610,12 +788,17 @@ impl ScanSource {
                     SchemalessProjection::VirtualJsonPath { json, .. } => {
                         let mut builder = JsonArrayBuilder::new(json.kind, docs.len());
                         for doc in &docs {
-                            builder.append_json(
-                                json.kind,
-                                doc.value.as_ref().unwrap(),
-                                &json.path,
-                                json.needle.as_deref(),
-                            );
+                            let doc = doc.value.as_ref().unwrap();
+                            if let Some(query) = &json.query {
+                                builder.append_text(doc, &json.path, query);
+                            } else {
+                                builder.append_json(
+                                    json.kind,
+                                    doc,
+                                    &json.path,
+                                    json.needle.as_deref(),
+                                );
+                            }
                         }
                         builder.finish()
                     }
@@ -625,10 +808,12 @@ impl ScanSource {
         self.batch(columns, docs.len()).map(Some)
     }
 
-    fn read(&self, leaf: &Leaf, selection: LeafRows<'_>) -> Result<Option<RecordBatch>> {
-        if self.filters.iter().any(|filter| !filter.may_match(leaf)) {
-            return Ok(None);
-        }
+    fn read(
+        &self,
+        leaf: &Leaf,
+        selection: LeafRows<'_>,
+        covered: &[bool],
+    ) -> Result<Option<RecordBatch>> {
         if self.type_summary
             && self.filters.is_empty()
             && let [
@@ -642,7 +827,7 @@ impl ScanSource {
                     leaf.page_zero_type_summary_with_deleted(&json.path, mask.deleted_ordinals())
                 }
                 LeafRows::Whole | LeafRows::Mow(None) => leaf.page_zero_type_summary(&json.path),
-                LeafRows::Selected(_) => None,
+                LeafRows::Selected(_) | LeafRows::Indexed(_) => None,
             }
         {
             let present: usize = summary.counts.iter().map(|&(_, count)| count).sum();
@@ -672,11 +857,14 @@ impl ScanSource {
 
         let survivors = match selection {
             LeafRows::Mow(Some(mask)) => Some(mask.live_ordinals(leaf)),
-            LeafRows::Selected(rows) => Some(rows),
+            LeafRows::Selected(rows) | LeafRows::Indexed(rows) => Some(rows),
             LeafRows::Whole | LeafRows::Mow(None) => None,
         };
         let mut selected = None;
-        for filter in &self.filters {
+        for (filter, &indexed) in self.filters.iter().zip(covered) {
+            if indexed {
+                continue;
+            }
             let rows = filter
                 .select(leaf, selected.as_deref().or(survivors))
                 .map_err(external)?;
@@ -685,7 +873,7 @@ impl ScanSource {
             }
             selected = Some(rows);
         }
-        let rows = if matches!(selection, LeafRows::Mow(_)) {
+        let rows = if matches!(selection, LeafRows::Mow(_) | LeafRows::Indexed(_)) {
             if let Some(rows) = selected {
                 Cow::Owned(rows)
             } else if let Some(rows) = survivors {
@@ -709,6 +897,9 @@ impl ScanSource {
             return Ok(None);
         }
 
+        if self.projection.is_empty() {
+            return self.batch(Vec::new(), rows.len()).map(Some);
+        }
         let paths: Vec<_> = self
             .projection
             .iter()
@@ -982,6 +1173,21 @@ fn extract(typed: &mut TypedProjection<'_>, json: &JsonPath, rows: &[u16]) -> Re
                     .map_err(external)?;
                 }
                 values.push(Some(found));
+            }
+        }
+        (JsonArrayBuilder::Bool(values), _) if let Some(query) = &json.query => {
+            let column = variant(typed, VariantTag::Str)?;
+            for &row in rows {
+                let mut result = Ok(());
+                let matched = query.matches(|emit| {
+                    result = column.visit_row(usize::from(row), |_, cell| {
+                        if let CellRef::Str(text) = cell {
+                            tokenize_ascii_alnum(text, emit);
+                        }
+                    });
+                });
+                result.map_err(external)?;
+                values.push(Some(matched));
             }
         }
         (JsonArrayBuilder::List(builder), _) => {

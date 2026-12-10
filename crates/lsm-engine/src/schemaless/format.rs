@@ -13,6 +13,7 @@ use std::sync::{
 
 use super::blob::BlobStore;
 use super::codec::{self, DecodePage, Encoding, LevelEncoding};
+use super::inverted::{self, Builders, SchemalessInvertedIndex, inverted_sidecar_path};
 use super::key_seq::KeySeqBlock;
 use super::overflow::OverflowIndex;
 use super::schema::StepRef;
@@ -29,6 +30,7 @@ use super::{
 };
 use crate::bitmap::DeleteBitmap;
 use crate::cache::{CacheTree, CachedBlock};
+use crate::inverted::{DictLayout, InvSource, PostingPolicy};
 use crate::{BlockCache, ConfiscatedLease, Error, ReadOrigin, Result, error::corrupt};
 
 const HEADER: u64 = 16;
@@ -127,6 +129,10 @@ pub struct TableOptions {
     /// Select the original ASTRSC04 envelope for historical AD ablations.
     /// RepCoords continues to select ASTRSC03.
     pub legacy_array_delimiter: bool,
+    pub inverted_paths: Vec<Vec<PathStep>>,
+    pub inverted_layout: DictLayout,
+    pub inverted_policy: PostingPolicy,
+    pub inverted_roaring_threshold: u32,
 }
 
 impl Default for TableOptions {
@@ -140,6 +146,10 @@ impl Default for TableOptions {
             write_cache: None,
             scratch_threshold_bytes: 4 << 10,
             legacy_array_delimiter: false,
+            inverted_paths: Vec::new(),
+            inverted_layout: DictLayout::BlockFst,
+            inverted_policy: PostingPolicy::Hybrid3Tier,
+            inverted_roaring_threshold: 2048,
         }
     }
 }
@@ -374,6 +384,7 @@ pub enum CoalesceMode {
 pub struct CloudReadOptions {
     pub use_meta_bundle: bool,
     pub coalesce: CoalesceMode,
+    pub load_inverted: bool,
 }
 
 impl Default for CloudReadOptions {
@@ -381,6 +392,7 @@ impl Default for CloudReadOptions {
         Self {
             use_meta_bundle: true,
             coalesce: CoalesceMode::Megapage,
+            load_inverted: true,
         }
     }
 }
@@ -927,10 +939,21 @@ pub struct Table {
     leaves: Vec<Leaf>,
     bitmap: Arc<MutableBitmap>,
     bytes: u64,
+    inverted: Option<SchemalessInvertedIndex>,
 }
 
 impl Table {
     pub fn open(path: impl AsRef<Path>, cache: Option<Arc<BlockCache>>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut table = Self::open_without_inverted(path, cache)?;
+        table.inverted = inverted::open_local(path, table.leaves())?;
+        Ok(table)
+    }
+
+    pub fn open_without_inverted(
+        path: impl AsRef<Path>,
+        cache: Option<Arc<BlockCache>>,
+    ) -> Result<Self> {
         let file = File::open(path)?;
         let bytes = file.metadata()?.len();
         Self::open_source(
@@ -950,6 +973,27 @@ impl Table {
         options: CloudReadOptions,
     ) -> Result<Self> {
         let key = key.into();
+        let mut table = Self::open_blob_data(Arc::clone(&store), key.clone(), cache, options)?;
+        if options.load_inverted {
+            let key = format!("{key}.inv");
+            if store.exists(&key)? {
+                let bytes = store.head_len(&key)?;
+                table.inverted = Some(SchemalessInvertedIndex::open(
+                    InvSource::Blob { store, key },
+                    bytes,
+                    table.leaves(),
+                )?);
+            }
+        }
+        Ok(table)
+    }
+
+    fn open_blob_data(
+        store: Arc<dyn BlobStore>,
+        key: String,
+        cache: Option<Arc<BlockCache>>,
+        options: CloudReadOptions,
+    ) -> Result<Self> {
         if options.use_meta_bundle
             && let Ok(bundle) = store.get(&format!("{key}.meta"))
         {
@@ -1029,7 +1073,12 @@ impl Table {
             leaves,
             bytes,
             bitmap,
+            inverted: None,
         })
+    }
+
+    pub fn inverted(&self) -> Option<&SchemalessInvertedIndex> {
+        self.inverted.as_ref()
     }
 
     pub fn leaves(&self) -> &[Leaf] {
@@ -1221,6 +1270,8 @@ pub struct TableWriter {
     options: TableOptions,
     version: Version,
     failed: bool,
+    inverted: Builders,
+    leaf_count: u32,
 }
 
 struct EncodedLeaf {
@@ -1257,7 +1308,7 @@ impl TableWriter {
         )
     }
 
-    pub fn create_with_options(path: impl AsRef<Path>, options: TableOptions) -> Result<Self> {
+    pub fn create_with_options(path: impl AsRef<Path>, mut options: TableOptions) -> Result<Self> {
         if !(1..=MAX_LEAF_ROWS_LIMIT).contains(&options.max_leaf_rows) {
             return Err(Error::InvalidConfig(
                 "AMAX max_leaf_rows must be in 1..=65535",
@@ -1268,6 +1319,19 @@ impl TableWriter {
         {
             return Err(Error::InvalidConfig("invalid AMAX packing options"));
         }
+        options.inverted_paths.sort_unstable();
+        options.inverted_paths.dedup();
+        if !options.inverted_paths.is_empty()
+            && (options.inverted_paths.len() > u16::MAX as usize
+                || options.inverted_roaring_threshold < 3
+                || options
+                    .inverted_paths
+                    .iter()
+                    .any(|path| path.len() > super::json::MAX_DEPTH))
+        {
+            return Err(Error::InvalidConfig("invalid schemaless inverted options"));
+        }
+        let inverted = inverted::new_builders(&options.inverted_paths);
         let (version, magic) = match options.level_encoding {
             LevelEncoding::RepCoords => (Version::V3, b"ASTRSC03"),
             LevelEncoding::ArrayDelimiter if options.legacy_array_delimiter => {
@@ -1300,6 +1364,8 @@ impl TableWriter {
             options,
             version,
             failed: false,
+            inverted,
+            leaf_count: 0,
         };
         writer.file().write_all(magic)?;
         writer.file().write_all(&0u64.to_le_bytes())?;
@@ -1328,6 +1394,8 @@ impl TableWriter {
     fn append_documents(&mut self, documents: &[Document]) -> Result<()> {
         for docs in documents.chunks(self.options.max_leaf_rows) {
             let (rows, shredded) = Self::shred(docs, &self.options)?;
+            let base = self.inverted_base(rows.len())?;
+            inverted::index_documents(&self.options.inverted_paths, &mut self.inverted, base, docs);
             self.append_columns(&rows, shredded)?;
         }
         Ok(())
@@ -1361,10 +1429,16 @@ impl TableWriter {
             let encoded = super::parallel::parallel_map(&chunks, threads, |docs| {
                 let (rows, shredded) = Self::shred(docs, options)?;
                 let leaf = Self::encode_leaf(&rows, shredded, options, version, None)?;
-                Ok((rows, leaf))
+                let mut inverted = inverted::new_builders(&options.inverted_paths);
+                inverted::index_documents(&options.inverted_paths, &mut inverted, 0, docs);
+                Ok((rows, leaf, inverted))
             })?;
-            for (rows, leaf) in encoded {
+            for (rows, leaf, inverted) in encoded {
                 self.check_rows(&rows)?;
+                let base = self.inverted_base(rows.len())?;
+                for (builder, chunk) in self.inverted.iter_mut().zip(inverted) {
+                    builder.merge_at(chunk, base);
+                }
                 self.write_leaf(&rows, leaf, false)?;
             }
         }
@@ -1382,6 +1456,28 @@ impl TableWriter {
             .collect();
         let shredded = Shredded::from_docs(docs, options.max_dynamic_paths, options.path_policy)?;
         Ok((rows, shredded))
+    }
+
+    fn inverted_base(&self, rows: usize) -> Result<u32> {
+        if !self.inverted.is_empty() && self.rows + rows as u64 > u64::from(u32::MAX) {
+            return Err(Error::Exhausted);
+        }
+        Ok(self.rows as u32)
+    }
+
+    pub(super) fn index_compaction_columns(
+        &mut self,
+        rows: usize,
+        columns: &[super::shred::PathColumn],
+    ) -> Result<()> {
+        let base = self.inverted_base(rows)?;
+        inverted::index_columns(
+            &self.options.inverted_paths,
+            &mut self.inverted,
+            base,
+            columns,
+        );
+        Ok(())
     }
 
     pub(crate) fn append_columns(&mut self, rows: &[RowMeta], shredded: Shredded) -> Result<()> {
@@ -1604,6 +1700,9 @@ impl TableWriter {
             self.file().flush()?;
         }
         self.rows += rows.len() as u64;
+        if !self.inverted.is_empty() {
+            self.leaf_count += 1;
+        }
         self.bytes += 8 + zero.len() as u64 + payload_bytes;
         self.last_key = rows.last().map(|r| r.key.clone());
         Ok(())
@@ -1642,8 +1741,29 @@ impl TableWriter {
         file.write_all(&self.bytes.to_le_bytes())?;
         file.flush()?;
         file.get_ref().sync_all()?;
+        let sidecar = if self.inverted.is_empty() {
+            None
+        } else {
+            let temp = inverted_sidecar_path(&self.temp);
+            inverted::write_sidecar(
+                &temp,
+                self.rows as u32,
+                self.leaf_count,
+                &self.options,
+                std::mem::take(&mut self.inverted),
+            )?;
+            Some(temp)
+        };
         // Install without replacing an existing immutable run.
         fs::hard_link(&self.temp, &self.path)?;
+        let install = match sidecar {
+            Some(temp) => fs::rename(temp, inverted_sidecar_path(&self.path)).map_err(Error::from),
+            None => inverted::remove_sidecar(&self.path),
+        };
+        if let Err(error) = install {
+            let _ = fs::remove_file(&self.path);
+            return Err(error);
+        }
         fs::remove_file(&self.temp)?;
         File::open(parent(&self.path))?.sync_all()?;
         Ok(())
@@ -1653,6 +1773,9 @@ impl TableWriter {
 impl Drop for TableWriter {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.temp);
+        if !self.options.inverted_paths.is_empty() {
+            let _ = inverted::remove_sidecar(&self.temp);
+        }
     }
 }
 
