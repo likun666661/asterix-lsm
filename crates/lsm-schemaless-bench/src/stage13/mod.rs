@@ -1,5 +1,5 @@
 //! Stage 13 workload orchestration and independent source records.
-mod cloud;
+pub(crate) mod cloud;
 mod compaction;
 
 use std::ffi::OsString;
@@ -217,11 +217,11 @@ fn build_table(
     Ok(())
 }
 
-fn sql_string(text: &str) -> String {
+pub(crate) fn sql_string(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-fn missing(corpus: Corpus, id: usize) -> String {
+pub(crate) fn missing(corpus: Corpus, id: usize) -> String {
     // Misses share the domain prefix and vary within typical Page Zero bounds.
     match corpus {
         Corpus::Bluesky => format!("did:plc:m{id:023x}"),
@@ -243,7 +243,7 @@ fn missing(corpus: Corpus, id: usize) -> String {
     }
 }
 
-fn random(seed: &mut u64) -> u64 {
+pub(crate) fn random(seed: &mut u64) -> u64 {
     *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
     let mut value = *seed;
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -251,10 +251,10 @@ fn random(seed: &mut u64) -> u64 {
     value ^ (value >> 31)
 }
 
-struct Zipf(Vec<f64>);
+pub(crate) struct Zipf(Vec<f64>);
 
 impl Zipf {
-    fn new(size: usize, exponent: f64) -> Self {
+    pub(crate) fn new(size: usize, exponent: f64) -> Self {
         let mut total = 0.0;
         Self(
             (1..=size)
@@ -266,7 +266,7 @@ impl Zipf {
         )
     }
 
-    fn sample(&self, seed: &mut u64) -> usize {
+    pub(crate) fn sample(&self, seed: &mut u64) -> usize {
         let unit = (random(seed) >> 11) as f64 / (1_u64 << 53) as f64;
         let rank = unit * self.0.last().unwrap();
         self.0.partition_point(|&weight| weight <= rank)

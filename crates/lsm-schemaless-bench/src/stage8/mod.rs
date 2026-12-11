@@ -118,6 +118,15 @@ impl Corpus {
     pub(super) fn visit_logs(
         self,
         jsonbench: &Path,
+        visit: impl FnMut(usize, Value) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_logs_prefix(jsonbench, usize::MAX, visit)
+    }
+
+    pub(super) fn visit_logs_prefix(
+        self,
+        jsonbench: &Path,
+        limit: usize,
         mut visit: impl FnMut(usize, Value) -> Result<()>,
     ) -> Result<()> {
         let dataset = if self == Self::Http {
@@ -130,6 +139,9 @@ impl Corpus {
             .unwrap_or(Path::new("."))
             .join("logbench");
         dataset.read_with_source(&logs, |id, row, raw| {
+            if id >= limit {
+                return Ok(());
+            }
             let doc = match row.fields {
                 Fields::Http { .. } => {
                     let mut doc: Value = serde_json::from_slice(raw)?;

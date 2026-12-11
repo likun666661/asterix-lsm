@@ -24,7 +24,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum Engine {
+pub(crate) enum Engine {
     Sql,
     Native,
     Multi,
@@ -55,7 +55,7 @@ impl Engine {
     }
 }
 
-pub(super) fn options(corpus: Corpus, leaf_rows: usize) -> TableOptions {
+pub(crate) fn options(corpus: Corpus, leaf_rows: usize) -> TableOptions {
     TableOptions {
         max_leaf_rows: leaf_rows,
         leaf_filters: vec![
@@ -76,7 +76,7 @@ pub(super) fn options(corpus: Corpus, leaf_rows: usize) -> TableOptions {
     }
 }
 
-fn document(pk: &str, seq: usize, doc: Option<&serde_json::Value>) -> Result<Document> {
+pub(crate) fn document(pk: &str, seq: usize, doc: Option<&serde_json::Value>) -> Result<Document> {
     Ok(Document {
         key: pk.as_bytes().to_vec(),
         seq: seq as u64,
@@ -86,34 +86,55 @@ fn document(pk: &str, seq: usize, doc: Option<&serde_json::Value>) -> Result<Doc
     })
 }
 
-pub(super) fn build_amax(
+pub(crate) fn build_amax(
     run: &Path,
     path: &Path,
     corpus: Corpus,
     rows: usize,
     leaf_rows: usize,
 ) -> Result<()> {
-    let mut writer = TableWriter::create_with_options(path, options(corpus, leaf_rows))?;
-    let limit = leaf_rows * THREADS;
-    let mut docs = Vec::with_capacity(limit);
-    let count = workload::visit(run, corpus, |_, row| {
-        docs.push(document(&row.pk, 0, Some(&row.doc))?);
-        if docs.len() == limit {
-            writer.append_parallel(&docs, THREADS)?;
-            docs.clear();
-        }
-        Ok(())
-    })?;
+    let mut builder = AmaxBuilder::new(path, options(corpus, leaf_rows))?;
+    let count = workload::visit(run, corpus, |_, row| builder.add(row))?;
     if rows != count {
         return Err("wrong ASTRSC05 document count".into());
     }
-    writer.append_parallel(&docs, THREADS)?;
-    writer.finish()?;
-    Ok(())
+    builder.finish()
+}
+
+pub(crate) struct AmaxBuilder {
+    writer: TableWriter,
+    docs: Vec<Document>,
+    limit: usize,
+}
+
+impl AmaxBuilder {
+    pub(crate) fn new(path: &Path, options: TableOptions) -> Result<Self> {
+        let limit = options.max_leaf_rows * THREADS;
+        Ok(Self {
+            writer: TableWriter::create_with_options(path, options)?,
+            docs: Vec::with_capacity(limit),
+            limit,
+        })
+    }
+
+    pub(crate) fn add(&mut self, row: workload::InputRow) -> Result<()> {
+        self.docs.push(document(&row.pk, 0, Some(&row.doc))?);
+        if self.docs.len() == self.limit {
+            self.writer.append_parallel(&self.docs, THREADS)?;
+            self.docs.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<()> {
+        self.writer.append_parallel(&self.docs, THREADS)?;
+        self.writer.finish()?;
+        Ok(())
+    }
 }
 
 type Plans = Vec<Vec<Arc<dyn ExecutionPlan>>>;
-pub(super) struct SqlReader {
+struct SqlReader {
     session: SessionContext,
     plans: Plans,
     pin: Option<Arc<LiveComponentStack>>,
@@ -165,7 +186,7 @@ impl SqlReader {
 }
 
 #[derive(Clone)]
-pub(super) enum Source {
+pub(crate) enum Source {
     Settled(Arc<Table>),
     Mow(Arc<LiveComponentStack>),
     Text(Arc<TextIndex>, Arc<RwLock<(usize, Searcher)>>),
@@ -196,19 +217,7 @@ impl Source {
         let base = engine.path(run, corpus);
         if matches!(engine, Engine::Multi) {
             tantivy::copy_for_live(&base, root)?;
-            let index = Arc::new(TextIndex::open(root, corpus, 1)?);
-            let writer = index.writer(1, true)?;
-            let reader = index.reader()?;
-            let latest = Arc::new(RwLock::new((0, reader.searcher())));
-            Ok((
-                Self::Text(Arc::clone(&index), Arc::clone(&latest)),
-                Writer::Text {
-                    index,
-                    writer: Box::new(writer),
-                    reader,
-                    latest,
-                },
-            ))
+            Self::text_writer(TextIndex::open(root, corpus, 1)?, 1)
         } else {
             fs::create_dir(root)?;
             let cache = cache();
@@ -224,6 +233,30 @@ impl Source {
             )?;
             Ok((Self::Mow(store.live()), Writer::Mow(Box::new(store))))
         }
+    }
+
+    pub(crate) fn text(index: TextIndex, generation: usize) -> Result<Self> {
+        let searcher = index.reader()?.searcher();
+        Ok(Self::Text(
+            Arc::new(index),
+            Arc::new(RwLock::new((generation, searcher))),
+        ))
+    }
+
+    pub(crate) fn text_writer(index: TextIndex, threads: usize) -> Result<(Self, Writer)> {
+        let index = Arc::new(index);
+        let writer = index.writer(threads, true)?;
+        let reader = index.reader()?;
+        let latest = Arc::new(RwLock::new((0, reader.searcher())));
+        Ok((
+            Self::Text(Arc::clone(&index), Arc::clone(&latest)),
+            Writer::Text {
+                index,
+                writer: Box::new(writer),
+                reader,
+                latest,
+            },
+        ))
     }
 
     pub fn generation_and_rows(&self) -> Result<(usize, usize)> {
@@ -244,7 +277,9 @@ impl Source {
     }
 }
 
-pub(super) enum Reader {
+pub(crate) struct Reader(ReaderKind);
+
+enum ReaderKind {
     Sql(Source, Box<SqlReader>),
     Native(
         Source,
@@ -264,10 +299,10 @@ impl Reader {
         threads: usize,
         rt: &Runtime,
     ) -> Result<Self> {
-        Ok(match engine {
+        Ok(Self(match engine {
             Engine::Sql => {
                 let sql = SqlReader::open(&source, corpus, queries, threads, rt)?;
-                Self::Sql(source, Box::new(sql))
+                ReaderKind::Sql(source, Box::new(sql))
             }
             Engine::Native => {
                 let static_snapshot = match &source {
@@ -289,7 +324,7 @@ impl Reader {
                             .collect()
                     })
                     .collect();
-                Self::Native(source, static_snapshot, plans, threads)
+                ReaderKind::Native(source, static_snapshot, plans, threads)
             }
             Engine::Multi | Engine::Single => {
                 let Source::Text(index, _) = &source else {
@@ -305,9 +340,9 @@ impl Reader {
                             .collect()
                     })
                     .collect();
-                Self::Text(source, plans)
+                ReaderKind::Text(source, plans)
             }
-        })
+        }))
     }
 
     pub fn execute(
@@ -316,8 +351,8 @@ impl Reader {
         query: &Query,
         rt: &Runtime,
     ) -> Result<(usize, Vec<Answer>)> {
-        match self {
-            Self::Sql(source, sql) => {
+        match &self.0 {
+            ReaderKind::Sql(source, sql) => {
                 let generation = match source {
                     Source::Mow(live) => {
                         let snapshot = live.snapshot();
@@ -342,7 +377,7 @@ impl Reader {
                     .collect::<Result<_>>()?;
                 Ok((generation.unwrap_or(0), answers))
             }
-            Self::Native(source, settled, plans, threads) => {
+            ReaderKind::Native(source, settled, plans, threads) => {
                 let pinned;
                 let snapshot = match source {
                     Source::Mow(live) => {
@@ -359,7 +394,7 @@ impl Reader {
                         .collect::<Result<_>>()?,
                 ))
             }
-            Self::Text(source, plans) => {
+            ReaderKind::Text(source, plans) => {
                 let Source::Text(_, latest) = source else {
                     unreachable!("Tantivy source")
                 };
@@ -378,7 +413,7 @@ impl Reader {
     }
 }
 
-pub(super) enum Writer {
+pub(crate) enum Writer {
     Mow(Box<SnapshotStore>),
     Text {
         index: Arc<TextIndex>,
@@ -428,7 +463,15 @@ impl Writer {
             Self::Mow(store) => {
                 store.finish()?;
             }
-            Self::Text { writer, .. } => writer.wait_merging_threads()?,
+            Self::Text {
+                writer,
+                reader,
+                latest,
+                ..
+            } => {
+                drop((reader, latest));
+                writer.wait_merging_threads()?;
+            }
         }
         Ok(())
     }

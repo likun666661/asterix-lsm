@@ -4,6 +4,7 @@ mod raw_path;
 mod stage10;
 mod stage11;
 mod stage13;
+mod stage14;
 mod stage610;
 mod stage611;
 mod stage612;
@@ -47,9 +48,12 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|phase| phase == "stage13") {
         return stage13::run(&args[1..]);
     }
+    if args.first().is_some_and(|phase| phase == "stage14") {
+        return stage14::run(&args[1..]);
+    }
     let [phase, source, work] = args.as_slice() else {
         return Err(
-            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68|stage69|stage610|stage611|stage612|stage613|stage614|stage615|stage616|stage617|stage7|stage8|stage9|stage10|stage11|stage13} SOURCE WORK"
+            "usage: lsm-schemaless-bench {flush|compact|verify|pax|query|query-amax|stress|poison|stage67|stage68|stage69|stage610|stage611|stage612|stage613|stage614|stage615|stage616|stage617|stage7|stage8|stage9|stage10|stage11|stage13|stage14} SOURCE WORK"
                 .into(),
         );
     };

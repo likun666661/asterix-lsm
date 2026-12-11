@@ -12,7 +12,7 @@ use crate::{Result, query::Answer, stage8};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Corpus {
+pub(crate) enum Corpus {
     Bluesky,
     HttpLogs,
     Bgl,
@@ -54,6 +54,10 @@ impl Corpus {
     }
 
     pub fn prepare(self, source: &Path, run: &Path) -> Result<()> {
+        self.prepare_prefix(source, run, self.count())
+    }
+
+    pub(crate) fn prepare_prefix(self, source: &Path, run: &Path, rows: usize) -> Result<()> {
         let mut output = BufWriter::new(File::create(run.join(self.ndjson()))?);
         let mut count = 0;
         let mut previous = String::new();
@@ -75,20 +79,25 @@ impl Corpus {
             Ok(())
         };
         if self == Self::Bluesky {
-            for row in crate::rows(source, "live-model.csv")? {
+            let limit = if rows == self.count() {
+                usize::MAX
+            } else {
+                rows
+            };
+            for row in crate::rows(source, "live-model.csv")?.take(limit) {
                 let row = row?;
                 emit(row.pk, serde_json::from_str(&row.raw_json)?)?;
             }
         } else {
             self.stage8()
-                .visit_logs(source, |id, doc| emit(format!("{id:016x}"), doc))?;
+                .visit_logs_prefix(source, rows, |id, doc| emit(format!("{id:016x}"), doc))?;
         }
         output.flush()?;
-        if count != self.count() {
+        if count != rows {
             return Err(format!(
                 "{}: expected {} settled rows, got {count}",
                 self.name(),
-                self.count()
+                rows
             )
             .into());
         }
@@ -98,7 +107,7 @@ impl Corpus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Field {
+pub(crate) enum Field {
     Point,
     Time,
     Text,
@@ -110,7 +119,7 @@ pub(super) enum Field {
 }
 
 #[derive(Serialize)]
-pub(super) struct FieldSpec {
+pub(crate) struct FieldSpec {
     path: &'static str,
     kind: &'static str,
 }
@@ -230,7 +239,7 @@ impl Field {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(untagged)]
-pub(super) enum Key {
+pub(crate) enum Key {
     #[default]
     Null,
     Int(i64),
@@ -239,7 +248,7 @@ pub(super) enum Key {
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-pub(super) enum Filter {
+pub(crate) enum Filter {
     Eq {
         field: Field,
         value: String,
@@ -265,7 +274,7 @@ impl Filter {
 }
 
 #[derive(Clone, Default, Serialize)]
-pub(super) struct Statement {
+pub(crate) struct Statement {
     pub terms: Vec<String>,
     pub filter: Option<Filter>,
     pub group: Option<Field>,
@@ -331,14 +340,14 @@ impl Statement {
     }
 }
 
-#[derive(Serialize)]
-pub(super) struct Query {
+#[derive(Clone, Serialize)]
+pub(crate) struct Query {
     pub id: &'static str,
     pub archetype: &'static str,
     pub statements: Vec<Statement>,
 }
 
-pub(super) fn matrix(corpus: Corpus, hit: &str, rare: &str, low: i64) -> Vec<Query> {
+pub(crate) fn matrix(corpus: Corpus, hit: &str, rare: &str, low: i64) -> Vec<Query> {
     use Field::*;
     let stmt = |terms: &[&str], filter, group, sum, limit| Statement {
         terms: terms.iter().map(|term| (*term).into()).collect(),
@@ -453,7 +462,7 @@ pub(super) fn matrix(corpus: Corpus, hit: &str, rare: &str, low: i64) -> Vec<Que
 }
 
 #[derive(Default)]
-pub(super) struct Aggregate(BTreeMap<Key, (i64, i128, i64)>);
+pub(crate) struct Aggregate(BTreeMap<Key, (i64, i128, i64)>);
 
 impl Aggregate {
     pub fn add(&mut self, key: Key, count: i64, sum: i128, present: i64) {
@@ -521,12 +530,12 @@ impl Aggregate {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct InputRow {
+pub(crate) struct InputRow {
     pub pk: String,
     pub doc: Value,
 }
 
-pub(super) fn visit(
+pub(crate) fn visit(
     run: &Path,
     corpus: Corpus,
     mut apply: impl FnMut(usize, InputRow) -> Result<()>,
@@ -536,7 +545,7 @@ pub(super) fn visit(
     })
 }
 
-pub(super) fn line(mut out: impl Write, row: &impl Serialize) -> Result<()> {
+pub(crate) fn line(mut out: impl Write, row: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut out, row)?;
     out.write_all(b"\n")?;
     Ok(())
@@ -548,7 +557,7 @@ fn tokens(text: &str) -> impl Iterator<Item = &str> {
 }
 
 #[derive(Serialize)]
-pub(super) struct RangeAudit {
+pub(crate) struct RangeAudit {
     low: i64,
     high: i64,
     leaves: usize,
@@ -556,14 +565,14 @@ pub(super) struct RangeAudit {
     snarf_extra_pruned: usize,
 }
 
-pub(super) struct Anchors {
+pub(crate) struct Anchors {
     pub hit: String,
     pub rare: String,
     pub low: i64,
     pub audit: Option<RangeAudit>,
 }
 
-pub(super) fn anchors(
+pub(crate) fn anchors(
     run: &Path,
     corpus: Corpus,
     count: usize,
@@ -663,42 +672,54 @@ pub(super) fn anchors(
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Update,
     Insert,
     Delete,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Op {
+pub(crate) struct Op {
     pub op: Kind,
     pub pk: String,
     pub doc: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Batch {
+pub(crate) struct Batch {
     pub generation: usize,
     pub ops: Vec<Op>,
 }
 
-pub(super) type Answers = Vec<Vec<Answer>>;
+pub(crate) type Answers = Vec<Vec<Answer>>;
 
-pub(super) struct Replay {
+pub(crate) struct Replay {
     pub generations: Vec<Answers>,
     pub batch_count: usize,
     pub batch_size: usize,
     pub final_rows: usize,
 }
 
-struct Oracle<'a> {
+pub(crate) struct Oracle<'a> {
     corpus: Corpus,
     queries: &'a [Query],
     totals: Vec<Aggregate>,
 }
 
-impl Oracle<'_> {
-    fn apply(&mut self, doc: &Value, sign: i64) {
+impl<'a> Oracle<'a> {
+    pub(crate) fn new(corpus: Corpus, queries: &'a [Query]) -> Self {
+        Self {
+            corpus,
+            queries,
+            totals: queries
+                .iter()
+                .flat_map(|query| &query.statements)
+                .map(|_| Aggregate::default())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, doc: &Value, sign: i64) {
         let corpus = self.corpus;
         let text = Field::Text.raw(corpus, doc);
         let mut present = Vec::new();
@@ -725,7 +746,7 @@ impl Oracle<'_> {
         }
     }
 
-    fn answers(&self) -> Answers {
+    pub(crate) fn answers(&self) -> Answers {
         let mut totals = self.totals.iter();
         self.queries
             .iter()
@@ -740,7 +761,7 @@ impl Oracle<'_> {
     }
 }
 
-pub(super) fn replay(
+pub(crate) fn replay(
     run: &Path,
     corpus: Corpus,
     rows: usize,
@@ -755,15 +776,7 @@ pub(super) fn replay(
         return Err("not enough disjoint replay keys".into());
     }
     let mut pool = Vec::with_capacity(needed);
-    let mut oracle = Oracle {
-        corpus,
-        queries,
-        totals: queries
-            .iter()
-            .flat_map(|query| &query.statements)
-            .map(|_| Aggregate::default())
-            .collect(),
-    };
+    let mut oracle = Oracle::new(corpus, queries);
     visit(run, corpus, |id, row| {
         oracle.apply(&row.doc, 1);
         if pool.len() < needed && id == pool.len() * rows / needed {
@@ -821,7 +834,7 @@ pub(super) fn replay(
     })
 }
 
-fn mutate(corpus: Corpus, original: &Value, anchors: &Anchors, index: usize) -> Value {
+pub(crate) fn mutate(corpus: Corpus, original: &Value, anchors: &Anchors, index: usize) -> Value {
     let mut doc = original.clone();
     if index.is_multiple_of(16) {
         Field::Point.set(corpus, &mut doc, json!(anchors.hit));

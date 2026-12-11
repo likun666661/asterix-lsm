@@ -21,7 +21,7 @@ use crate::{Result, query::Answer, stage8::tantivy::AsciiAlnum};
 
 const TOKENIZER: &str = "ascii-alnum-2-64";
 
-pub(super) struct TextIndex {
+pub(crate) struct TextIndex {
     index: Index,
     corpus: Corpus,
     pk: ColumnField,
@@ -31,7 +31,7 @@ pub(super) struct TextIndex {
 }
 
 impl TextIndex {
-    fn create(path: &Path, corpus: Corpus) -> Result<Self> {
+    pub(crate) fn create(path: &Path, corpus: Corpus) -> Result<Self> {
         fs::create_dir(path)?;
         let mut builder = Schema::builder();
         builder.add_text_field("pk", STRING | STORED);
@@ -68,7 +68,7 @@ impl TextIndex {
         Self::configure(Index::open_in_dir(path)?, corpus, threads)
     }
 
-    fn configure(mut index: Index, corpus: Corpus, threads: usize) -> Result<Self> {
+    pub(crate) fn configure(mut index: Index, corpus: Corpus, threads: usize) -> Result<Self> {
         index
             .tokenizers()
             .register(TOKENIZER, AsciiAlnum::default());
@@ -91,6 +91,19 @@ impl TextIndex {
                 .map(|field| Ok((field, schema.get_field(field.name())?)))
                 .collect::<tantivy::Result<_>>()?,
         })
+    }
+
+    pub(crate) fn segment_count(&self) -> Result<usize> {
+        Ok(self.index.searchable_segment_ids()?.len())
+    }
+
+    pub(crate) fn force_merge(&self, writer: &mut IndexWriter) -> Result<()> {
+        let segments = self.index.searchable_segment_ids()?;
+        if segments.len() > 1 {
+            writer.merge(&segments).wait()?;
+        }
+        writer.garbage_collect_files().wait()?;
+        Ok(())
     }
 
     pub fn reader(&self) -> Result<IndexReader> {
@@ -183,7 +196,7 @@ impl TextIndex {
     }
 }
 
-pub(super) fn build(
+pub(crate) fn build(
     run: &Path,
     path: &Path,
     corpus: Corpus,
@@ -194,10 +207,8 @@ pub(super) fn build(
     let mut writer = index.writer(super::THREADS, false)?;
     let count = workload::visit(run, corpus, |_, row| index.add(&writer, &row.pk, row.doc))?;
     writer.commit()?;
-    let segments = index.index.searchable_segment_ids()?;
-    if single && segments.len() > 1 {
-        writer.merge(&segments).wait()?;
-        writer.garbage_collect_files().wait()?;
+    if single {
+        index.force_merge(&mut writer)?;
     }
     writer.wait_merging_threads()?;
     let searcher = index.reader()?.searcher();
@@ -208,7 +219,7 @@ pub(super) fn build(
     Ok(segments)
 }
 
-pub(super) fn copy_for_live(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn copy_for_live(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -228,7 +239,7 @@ pub(super) fn copy_for_live(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn execute(searcher: &Searcher, query: &dyn Search, stmt: &Statement) -> Result<Answer> {
+pub(crate) fn execute(searcher: &Searcher, query: &dyn Search, stmt: &Statement) -> Result<Answer> {
     let aggregate = if stmt.group.is_none() && stmt.sum.is_none() {
         let mut aggregate = Aggregate::default();
         aggregate.count(searcher.search(query, &Count)?);

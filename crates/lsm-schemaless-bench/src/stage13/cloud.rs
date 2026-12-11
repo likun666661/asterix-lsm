@@ -176,7 +176,7 @@ fn leaf_starts(runs: &[Run], leaf_rows: usize) -> Vec<usize> {
         .collect()
 }
 
-fn meter(root: &Path) -> Result<Arc<MeteredBlobStore>> {
+pub(crate) fn meter(root: &Path) -> Result<Arc<MeteredBlobStore>> {
     let fs = Arc::new(LocalFsBlobStore::new(root)?);
     // Virtual query latency is derived from actual S3-compatible Range GETs.
     Ok(Arc::new(MeteredBlobStore::new(fs, CloudProfile::LocalS3)))
@@ -322,7 +322,7 @@ impl BudgetedFilters {
 }
 
 /// Round fractional Bloom cache-line targets to a shared whole-line budget.
-fn allocate_lines(weights: &[f64], caps: &[usize], total: usize) -> Vec<usize> {
+pub(crate) fn allocate_lines(weights: &[f64], caps: &[usize], total: usize) -> Vec<usize> {
     let active = weights.iter().filter(|&&weight| weight > 0.0).count();
     // A positive target builds at least one cache line when it fits. Skipping
     // small leaves entirely would turn every probe of those leaves into a pass.

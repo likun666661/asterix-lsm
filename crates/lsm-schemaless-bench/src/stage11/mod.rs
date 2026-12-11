@@ -1,7 +1,7 @@
-mod engines;
+pub(crate) mod engines;
 mod native;
-mod tantivy;
-mod workload;
+pub(crate) mod tantivy;
+pub(crate) mod workload;
 
 #[cfg(test)]
 mod tests;
