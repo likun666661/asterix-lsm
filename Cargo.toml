@@ -10,6 +10,8 @@ members = [
     "crates/lsm-tantivy-bench",
     "crates/lsm-logbench",
     "crates/lsm-schemaless-bench",
+    "crates/tpde-aarch64",
+    "crates/datafusion-tpde-jit",
 ]
 resolver = "3"
 
@@ -18,8 +20,14 @@ edition = "2024"
 rust-version = "1.89"
 
 [workspace.dependencies]
+arrow = "60.2.0"
 datafusion = { version = "56.0.0", default-features = false, features = ["sql", "unicode_expressions"] }
+futures = "0.3"
+libc = "0.2"
+proptest = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tpde-aarch64 = { path = "crates/tpde-aarch64" }
+datafusion-tpde-jit = { path = "crates/datafusion-tpde-jit" }
 
 [profile.test]
 debug = "line-tables-only"

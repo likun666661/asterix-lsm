@@ -768,3 +768,121 @@ async fn live_mow_hash_join_and_top_k_keep_exact_prepared_answers() {
     assert_eq!((stats.flushes, stats.compactions), (2, 1));
     check(&[("content", 15)], &[("ada", 2), ("ben", 1)]).await;
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn stage15_fuses_nullable_schemaless_scan_and_preserves_dictionary_fallback() {
+    use datafusion::common::stats::Precision;
+    use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
+    use lsm_table::{JitConfig, SchemalessScanExec, create_schemaless_jit_session};
+
+    fn scan(plan: &dyn ExecutionPlan) -> Option<&SchemalessScanExec> {
+        plan.downcast_ref::<SchemalessScanExec>().or_else(|| {
+            plan.children()
+                .into_iter()
+                .find_map(|child| scan(child.as_ref()))
+        })
+    }
+
+    let docs: Vec<_> = (0..162)
+        .map(|i| {
+            let ts = if i % 11 == 0 {
+                "null".to_owned()
+            } else {
+                (i * 300 - 7200).to_string()
+            };
+            let bytes = if i % 7 == 0 {
+                "null".to_owned()
+            } else {
+                (i * 64).to_string()
+            };
+            // Each leaf has a different dictionary value, even though it can reuse ID 0.
+            format!(r#"{{"ts":{ts},"size":{bytes},"label":"leaf-{}"}}"#, i / 9)
+        })
+        .collect();
+    let borrowed = docs
+        .iter()
+        .map(|doc| Some(doc.as_str()))
+        .collect::<Vec<_>>();
+    let table = table(&borrowed, 9, 32);
+    let grouped = "SELECT json_get_i64(_doc, '$.ts') / 3600 AS hour,
+        COUNT(*) AS rows, COUNT(json_get_i64(_doc, '$.size')) AS present,
+        SUM(CASE WHEN json_get_i64(_doc, '$.size') > 100
+            THEN -CAST(json_get_i64(_doc, '$.size') AS DOUBLE) * 0.25
+            ELSE CAST(json_get_i64(_doc, '$.size') AS DOUBLE) * 0.5 END) AS score,
+        MIN(-json_get_i64(_doc, '$.ts')) AS min_ts
+        FROM events
+        WHERE CAST(json_get_i64(_doc, '$.ts') AS DOUBLE) * 0.25 > -1000.0
+           OR json_get_i64(_doc, '$.ts') IS NULL
+        GROUP BY 1 ORDER BY 1 NULLS FIRST";
+    let dictionary = "SELECT json_get_str(_doc, '$.label') AS label, COUNT(*) AS n
+        FROM events GROUP BY 1 ORDER BY 1";
+
+    for threads in [1, 8] {
+        let native = session(threads, true, &table);
+        let (jit, rule) = create_schemaless_jit_session(threads, true, JitConfig::default());
+        jit.register_table(
+            "events",
+            Arc::new(SchemalessTableProvider::new(Arc::clone(&table))),
+        )
+        .unwrap();
+        let plan = explain(&jit, grouped).await;
+        assert!(
+            plan.contains("SchemalessScanExec") && plan.contains("JitFusedFilterAggExec"),
+            "{plan}"
+        );
+        assert!(plan.contains("materialize_doc=false"), "{plan}");
+        assert!(
+            !explain(&native, grouped)
+                .await
+                .contains("JitFusedFilterAggExec")
+        );
+        let planned = jit
+            .sql(grouped)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let source = scan(planned.as_ref()).unwrap();
+        assert_eq!(
+            source.properties().output_partitioning().partition_count(),
+            threads
+        );
+        assert!(
+            source
+                .schema()
+                .fields()
+                .iter()
+                .all(|field| field.is_nullable())
+        );
+        let stats = StatisticsContext::new()
+            .compute(source, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(stats.num_rows, Precision::Absent);
+        assert!(rule.compilations() > 0);
+        let expected = results(&native, grouped).await;
+        let actual = results(&jit, grouped).await;
+        assert_eq!(expected, actual);
+        assert!(expected.iter().any(|row| row[0].is_null()));
+        for (expected, actual) in expected.iter().zip(&actual) {
+            let (ScalarValue::Float64(expected), ScalarValue::Float64(actual)) =
+                (&expected[3], &actual[3])
+            else {
+                panic!("expected a Float64 score");
+            };
+            assert_eq!(expected.map(f64::to_bits), actual.map(f64::to_bits));
+        }
+        let plan = explain(&jit, dictionary).await;
+        assert!(plan.contains("Dictionary(UInt32, Utf8)"), "{plan}");
+        assert!(!plan.contains("Jit"), "{plan}");
+        let expected = results(&native, dictionary).await;
+        assert_eq!(expected.len(), 18);
+        assert!(
+            expected
+                .iter()
+                .all(|row| row[1] == ScalarValue::Int64(Some(9)))
+        );
+        assert_eq!(expected, results(&jit, dictionary).await);
+    }
+}

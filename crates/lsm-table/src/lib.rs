@@ -17,7 +17,8 @@ pub use record::Tweet;
 pub use repair::RepairStats;
 
 pub use schemaless_sql::{
-    JsonPathPushdownRule, LiveSchemalessTableProvider, SchemalessScanExec, SchemalessTableProvider,
+    CodegenMode, JitConfig, JitFusionRule, JsonPathPushdownRule, LiveSchemalessTableProvider,
+    SchemalessScanExec, SchemalessTableProvider, create_schemaless_jit_session,
     create_schemaless_session, create_schemaless_session_with_dictionary,
     create_unoptimized_schemaless_session, register_schemaless_udfs,
 };

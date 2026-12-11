@@ -21,6 +21,7 @@ use datafusion::logical_expr::{
 use datafusion::optimizer::Optimizer;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
+pub use datafusion_tpde_jit::{CodegenMode, JitConfig, JitFusionRule};
 use lsm_engine::inverted::InvertedQuery;
 use lsm_engine::schemaless::{
     JsonValue, LiveComponentStack, PathStep, Table, VariantTag, tokenize_json_path,
@@ -349,6 +350,30 @@ pub fn create_schemaless_session_with_dictionary(
     enable_pushdown: bool,
     enable_dictionary: bool,
 ) -> SessionContext {
+    build_schemaless_session(schemaless_session_builder(
+        target_partitions,
+        enable_pushdown,
+        enable_dictionary,
+    ))
+}
+
+/// Enable TPDE fusion after DataFusion's standard physical optimization.
+pub fn create_schemaless_jit_session(
+    target_partitions: usize,
+    enable_pushdown: bool,
+    jit: JitConfig,
+) -> (SessionContext, Arc<JitFusionRule>) {
+    let rule = Arc::new(JitFusionRule::new(jit));
+    let builder = schemaless_session_builder(target_partitions, enable_pushdown, true)
+        .with_physical_optimizer_rule(rule.clone());
+    (build_schemaless_session(builder), rule)
+}
+
+fn schemaless_session_builder(
+    target_partitions: usize,
+    enable_pushdown: bool,
+    enable_dictionary: bool,
+) -> SessionStateBuilder {
     let mut builder = SessionStateBuilder::new()
         .with_default_features()
         .with_config(SessionConfig::new().with_target_partitions(target_partitions.max(1)));
@@ -365,6 +390,10 @@ pub fn create_schemaless_session_with_dictionary(
         rules.insert(0, rule);
         builder = builder.with_optimizer_rules(rules);
     }
+    builder
+}
+
+fn build_schemaless_session(builder: SessionStateBuilder) -> SessionContext {
     let context = SessionContext::new_with_state(builder.build());
     register_schemaless_udfs(&context);
     context
