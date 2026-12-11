@@ -378,7 +378,13 @@ impl<'a> ComponentStack<'a> {
             }
         }
         for (table, run) in self.tables.iter().zip(selections.disk) {
-            for (leaf, live) in table.leaves().iter().zip(run) {
+            for (index, (leaf, live)) in table.leaves().iter().zip(run).enumerate() {
+                if matches!(live, LiveLeafRows::Shadowed)
+                    || !table.may_contain_str_leaf(index, filter, needle)
+                    || !table.may_contain_int_leaf(index, time, Some(lower), None)
+                {
+                    continue;
+                }
                 let selected = match &live {
                     LiveLeafRows::Shadowed => continue,
                     LiveLeafRows::Whole => None,
@@ -703,9 +709,7 @@ impl<'a> ComponentStack<'a> {
                         continue;
                     }
                     stats.disjoint_fast_leaves += usize::from(mask.is_none());
-                    if let Scan::Filter(path, lo, hi, ..) = &scan
-                        && !leaf.zero.may_contain_int(path, *lo, *hi)
-                    {
+                    if !scan.may_scan(table, index) {
                         continue;
                     }
                     if let Scan::Variants(path, variants, counts) = &mut scan
@@ -732,19 +736,23 @@ impl<'a> ComponentStack<'a> {
                 }
             }
             for (table, run) in self.tables.iter().zip(selections.disk) {
-                for (leaf, rows) in table.leaves().iter().zip(run) {
+                for (index, (leaf, rows)) in table.leaves().iter().zip(run).enumerate() {
                     match rows {
                         LiveLeafRows::Shadowed => stats.fully_shadowed_leaves += 1,
                         LiveLeafRows::Whole => {
                             stats.disjoint_fast_leaves += 1;
                             stats.surviving_disk_rows += leaf.zero.live_rows;
-                            scan.batch(leaf, None)?;
+                            if scan.may_scan(table, index) {
+                                scan.batch(leaf, None)?;
+                            }
                         }
                         LiveLeafRows::Selected(rows) => {
                             stats.surviving_disk_rows += rows.len();
                             let selected =
                                 (rows.len() != leaf.zero.live_rows).then_some(rows.as_slice());
-                            scan.batch(leaf, selected)?;
+                            if scan.may_scan(table, index) {
+                                scan.batch(leaf, selected)?;
+                            }
                         }
                     }
                 }
@@ -817,7 +825,7 @@ impl<'a> ComponentStack<'a> {
             .iter()
             .enumerate()
             .map(|(source, table)| DiskCursor {
-                leaves: table.leaves(),
+                table,
                 mask: &masks[source],
                 bypass: bypass.map(|runs| runs[source].as_slice()),
                 next_leaf: 0,
@@ -866,7 +874,9 @@ impl<'a> ComponentStack<'a> {
             // The winning cursor's projections remain pinned until after evaluation.
             if winner.live {
                 if let Some(cursor) = cursors.get(winner.source) {
-                    if let Some(scan) = eager.as_deref_mut() {
+                    if let Some(scan) = eager.as_deref_mut()
+                        && (!matches!(scan, Scan::Filter(..)) || !cursor.columns.is_empty())
+                    {
                         scan.eager_row(&cursor.columns, winner.ordinal)?;
                     }
                 } else if let Some(scan) = eager.as_deref_mut() {
@@ -939,7 +949,7 @@ fn insert_version<'a>(
 }
 
 struct DiskCursor<'a, 'q> {
-    leaves: &'a [Leaf],
+    table: &'a Table,
     mask: &'a [u64],
     bypass: Option<&'a [bool]>,
     next_leaf: usize,
@@ -958,7 +968,7 @@ impl<'q> DiskCursor<'_, 'q> {
                 break row;
             }
             self.columns.clear();
-            let Some(leaf) = self.leaves.get(self.next_leaf) else {
+            let Some(leaf) = self.table.leaves().get(self.next_leaf) else {
                 return Ok(None);
             };
             let index = self.next_leaf;
@@ -966,13 +976,15 @@ impl<'q> DiskCursor<'_, 'q> {
             if self.bypass.is_some_and(|bypass| bypass[index]) {
                 continue;
             }
-            if let Some(scan) = eager {
+            if let Some(scan) = eager
+                && scan.may_scan(self.table, index)
+            {
                 scan.open_columns(leaf, &mut self.columns)?;
             }
             self.rows = leaf.rows()?.into_iter().enumerate();
         };
         let leaf = self.next_leaf - 1;
-        let pos = self.leaves[leaf].zero.first_pos as u32 + ordinal as u32;
+        let pos = self.table.leaves()[leaf].zero.first_pos as u32 + ordinal as u32;
         let version = Version {
             source,
             leaf,
@@ -1019,6 +1031,15 @@ enum Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
+    fn may_scan(&self, table: &Table, leaf: usize) -> bool {
+        match self {
+            Self::Filter(path, low, high, ..) => {
+                table.may_contain_int_leaf(leaf, path, *low, *high)
+            }
+            _ => true,
+        }
+    }
+
     fn batch(&mut self, leaf: &Leaf, selected: Option<&[u16]>) -> Result<()> {
         match self {
             Self::Aggregate(path, missing, counts) => {

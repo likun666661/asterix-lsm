@@ -51,7 +51,10 @@ pub use inverted::{
 pub use json::{JsonTextOperations, JsonValue, json_text_operations};
 pub use key_seq::RESTART_INTERVAL;
 pub use leaf_filters::{
-    LeafFilterSpec, PersistentFilterKind, TableFilterBundle, filter_sidecar_path,
+    ElasticFilterBundle, ElasticLeafFilterController, LeafFilterInputs, LeafFilterProbeStats,
+    LeafFilterSpec, PersistentFilterKind, SlicedLeafBloom, TableFilterBundle,
+    build_filter_bundle_for_table, filter_sidecar_path, monkey_flt_bits_for_leaves,
+    monkey_flt_bits_for_stack,
 };
 pub use merge::{compact, compact_reassemble, compact_with_options, compact_with_policy};
 pub use reconcile::{
@@ -65,7 +68,8 @@ pub use schema::{
 pub use shared::SHARED_BUCKETS;
 pub use shred::{Cell, Column, Document};
 pub use snapshot::{
-    ComponentSnapshot, LiveComponentStack, SnapshotMode, SnapshotStore, SnapshotStoreStats,
+    ComponentSnapshot, LiveComponentStack, SchemalessCompactionPolicy, SnapshotMode, SnapshotStore,
+    SnapshotStoreStats,
 };
 
 #[cfg(test)]

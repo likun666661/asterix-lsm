@@ -16,7 +16,8 @@ use super::codec::{self, DecodePage, Encoding, LevelEncoding};
 use super::inverted::{self, Builders, SchemalessInvertedIndex, inverted_sidecar_path};
 use super::key_seq::KeySeqBlock;
 use super::leaf_filters::{
-    self, FilterBuilder, LeafFilterSpec, TableFilterBundle, filter_sidecar_path,
+    self, ElasticFilterBundle, FilterBuilder, LeafFilterSpec, TableFilterBundle,
+    filter_sidecar_path,
 };
 use super::overflow::OverflowIndex;
 use super::schema::StepRef;
@@ -941,20 +942,22 @@ impl Leaf {
 
 /// One sorted, immutable run. ASTRSC03 and later open only Page Zero meta headers.
 /// Key/sequence blocks and column pages are read and cached on demand.
+#[derive(Clone)]
 pub struct Table {
     file: Arc<TableFile>,
-    leaves: Vec<Leaf>,
+    leaves: Arc<[Leaf]>,
     pub(super) bitmap: Arc<MutableBitmap>,
     bytes: u64,
-    inverted: Option<SchemalessInvertedIndex>,
-    leaf_filters: Option<TableFilterBundle>,
+    inverted: Option<Arc<SchemalessInvertedIndex>>,
+    leaf_filters: Option<Arc<TableFilterBundle>>,
+    elastic_filters: Option<Arc<ElasticFilterBundle>>,
 }
 
 impl Table {
     pub fn open(path: impl AsRef<Path>, cache: Option<Arc<BlockCache>>) -> Result<Self> {
         let path = path.as_ref();
         let mut table = Self::open_without_filters(path, cache)?;
-        table.leaf_filters = TableFilterBundle::open_local(path, table.leaves.len())?;
+        table.leaf_filters = TableFilterBundle::open_local(path, table.leaves.len())?.map(Arc::new);
         Ok(table)
     }
 
@@ -964,7 +967,7 @@ impl Table {
     ) -> Result<Self> {
         let path = path.as_ref();
         let mut table = Self::open_local_data(path, cache)?;
-        table.inverted = inverted::open_local(path, table.leaves())?;
+        table.inverted = inverted::open_local(path, table.leaves())?.map(Arc::new);
         Ok(table)
     }
 
@@ -974,7 +977,7 @@ impl Table {
     ) -> Result<Self> {
         let path = path.as_ref();
         let mut table = Self::open_local_data(path, cache)?;
-        table.leaf_filters = TableFilterBundle::open_local(path, table.leaves.len())?;
+        table.leaf_filters = TableFilterBundle::open_local(path, table.leaves.len())?.map(Arc::new);
         Ok(table)
     }
 
@@ -1002,8 +1005,10 @@ impl Table {
         if options.load_leaf_filters {
             match store.get(&format!("{key}.flt")) {
                 Ok(bytes) => {
-                    table.leaf_filters =
-                        Some(TableFilterBundle::decode(&bytes, table.leaves.len())?)
+                    table.leaf_filters = Some(Arc::new(TableFilterBundle::decode(
+                        &bytes,
+                        table.leaves.len(),
+                    )?))
                 }
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -1013,11 +1018,11 @@ impl Table {
             let key = format!("{key}.inv");
             if store.exists(&key)? {
                 let bytes = store.head_len(&key)?;
-                table.inverted = Some(SchemalessInvertedIndex::open(
+                table.inverted = Some(Arc::new(SchemalessInvertedIndex::open(
                     InvSource::Blob { store, key },
                     bytes,
                     table.leaves(),
-                )?);
+                )?));
             }
         }
         Ok(table)
@@ -1110,19 +1115,53 @@ impl Table {
             bitmap,
             inverted: None,
             leaf_filters: None,
+            elastic_filters: None,
         })
     }
 
     pub fn inverted(&self) -> Option<&SchemalessInvertedIndex> {
-        self.inverted.as_ref()
+        self.inverted.as_deref()
     }
 
     pub fn leaf_filters(&self) -> Option<&TableFilterBundle> {
-        self.leaf_filters.as_ref()
+        self.leaf_filters.as_deref()
+    }
+
+    /// Attach filters to a new view sharing the same immutable data and cache.
+    pub fn with_filter_bundle(&self, bundle: Option<TableFilterBundle>) -> Result<Arc<Self>> {
+        if bundle
+            .as_ref()
+            .is_some_and(|bundle| !bundle.matches_table(self))
+        {
+            return Err(Error::InvalidConfig(
+                "leaf filter bundle belongs to a different table",
+            ));
+        }
+        Ok(Arc::new(Self {
+            leaf_filters: bundle.map(Arc::new),
+            elastic_filters: None,
+            ..self.clone()
+        }))
+    }
+
+    pub fn with_elastic_filters(&self, bundle: ElasticFilterBundle) -> Result<Arc<Self>> {
+        if !bundle.matches_table(self) {
+            return Err(Error::InvalidConfig(
+                "elastic filter bundle belongs to a different table",
+            ));
+        }
+        Ok(Arc::new(Self {
+            elastic_filters: Some(Arc::new(bundle)),
+            ..self.clone()
+        }))
+    }
+
+    pub fn elastic_filters(&self) -> Option<&ElasticFilterBundle> {
+        self.elastic_filters.as_deref()
     }
 
     pub fn has_leaf_filters(&self) -> bool {
-        self.leaf_filters.is_some()
+        self.leaf_filters.is_some() || self.elastic_filters.is_some()
     }
 
     pub fn filter_bytes(&self) -> usize {
@@ -1137,17 +1176,56 @@ impl Table {
         high: Option<i64>,
     ) -> bool {
         self.leaves[leaf].zero.may_contain_int(path, low, high)
-            && self.leaf_filters().is_none_or(|bundle| {
-                low.zip(high)
-                    .is_none_or(|(low, high)| bundle.may_contain_int(leaf, path, low, high))
+            && low.zip(high).is_none_or(|(low, high)| {
+                self.may_contain_bounded_int_filter(leaf, path, low, high)
             })
+    }
+
+    pub fn may_contain_int64_range_leaf(
+        &self,
+        leaf: usize,
+        path: &[PathStep],
+        low: i64,
+        high: i64,
+    ) -> bool {
+        self.may_contain_int_leaf(leaf, path, Some(low), Some(high))
+    }
+
+    fn may_contain_bounded_int_filter(
+        &self,
+        leaf: usize,
+        path: &[PathStep],
+        low: i64,
+        high: i64,
+    ) -> bool {
+        if low > high {
+            return false;
+        }
+        if low == high
+            && let Some(result) = self.elastic_filters().and_then(|bundle| {
+                bundle.probe(
+                    leaf,
+                    path,
+                    VariantTag::Int64,
+                    &leaf_filters::ordered(low).to_be_bytes(),
+                )
+            })
+        {
+            return result;
+        }
+        self.leaf_filters()
+            .is_none_or(|bundle| bundle.may_contain_int(leaf, path, low, high))
     }
 
     pub fn may_contain_str_leaf(&self, leaf: usize, path: &[PathStep], value: &str) -> bool {
         self.leaves[leaf].zero.may_contain_str(path, value)
             && self
-                .leaf_filters()
-                .is_none_or(|bundle| bundle.may_contain_str(leaf, path, value))
+                .elastic_filters()
+                .and_then(|bundle| bundle.probe(leaf, path, VariantTag::Str, value.as_bytes()))
+                .unwrap_or_else(|| {
+                    self.leaf_filters()
+                        .is_none_or(|bundle| bundle.may_contain_str(leaf, path, value))
+                })
     }
 
     pub fn leaves(&self) -> &[Leaf] {
@@ -1310,7 +1388,7 @@ impl Table {
     pub fn metadata_bytes_estimate(&self) -> usize {
         size_of::<Self>()
             + size_of::<TableFile>()
-            + self.leaves.capacity() * size_of::<Leaf>()
+            + self.leaves.len() * size_of::<Leaf>()
             + self.bitmap.len.div_ceil(64) * size_of::<AtomicU64>()
             + self
                 .leaves

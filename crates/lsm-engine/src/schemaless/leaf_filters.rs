@@ -1,5 +1,14 @@
 //! Persistent and in-memory filters for immutable AMAX column values.
 
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
+
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::bloom::{Bloom, FPR_EXPONENT, LINE_BYTES, MAX_BPK, slice_hash};
+
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +45,7 @@ pub struct LeafFilterSpec {
 impl LeafFilterSpec {
     fn valid(&self) -> bool {
         self.path.len() <= super::json::MAX_DEPTH
-            && (4.0..=32.0).contains(&self.bits_per_key)
+            && (0.0..=MAX_BPK).contains(&self.bits_per_key)
             && match self.kind {
                 PersistentFilterKind::BlockedBloom => {
                     matches!(self.value_type, VariantTag::Int64 | VariantTag::Str)
@@ -72,12 +81,15 @@ enum PersistentFilter {
 struct FilterColumn {
     spec: LeafFilterSpec,
     leaves: Vec<Option<PersistentFilter>>,
+    bypass_empty: bool,
 }
 
 /// Filters for the physical ordinals of an immutable AMAX run.
 pub struct TableFilterBundle {
     columns: Vec<FilterColumn>,
     bytes: usize,
+    memory_bytes: usize,
+    source: Option<std::sync::Weak<MutableBitmap>>,
 }
 
 impl TableFilterBundle {
@@ -87,6 +99,11 @@ impl TableFilterBundle {
 
     pub fn file_bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Heap bytes owned by filter payloads, excluding descriptors and counters.
+    pub fn memory_bytes(&self) -> usize {
+        self.memory_bytes
     }
 
     pub(super) fn open_local(path: &Path, leaves: usize) -> Result<Option<Self>> {
@@ -136,6 +153,9 @@ impl TableFilterBundle {
             let filters = (0..leaves)
                 .map(|_| {
                     let len = body.u32()?;
+                    if len != 0 && effective_bits(&spec) == 0.0 {
+                        return Err(corrupt("omitted leaf filter contains a payload"));
+                    }
                     let mut section = Decoder::new(body.take(len)?);
                     let filter = match (len, kind) {
                         (0, _) => return Ok(None),
@@ -150,6 +170,7 @@ impl TableFilterBundle {
                 })
                 .collect::<Result<Vec<_>>>()?;
             columns.push(FilterColumn {
+                bypass_empty: effective_bits(&spec) == 0.0,
                 spec,
                 leaves: filters,
             });
@@ -162,10 +183,40 @@ impl TableFilterBundle {
         {
             return Err(corrupt("duplicate leaf filter column"));
         }
-        Ok(Self {
+        Ok(Self::new(columns, bytes.len()))
+    }
+
+    fn new(columns: Vec<FilterColumn>, bytes: usize) -> Self {
+        let memory_bytes = columns
+            .iter()
+            .flat_map(|column| column.leaves.iter().flatten())
+            .map(|filter| match filter {
+                PersistentFilter::Bloom(filter) => {
+                    filter.memory_bytes() - size_of::<BlockedBloom>()
+                }
+                PersistentFilter::Snarf(filter) => filter.memory_bytes() - size_of::<Snarf>(),
+            })
+            .sum();
+        Self {
             columns,
-            bytes: bytes.len(),
-        })
+            bytes,
+            memory_bytes,
+            source: None,
+        }
+    }
+
+    pub(super) fn fits(&self, leaves: usize) -> bool {
+        self.columns
+            .iter()
+            .all(|column| column.leaves.len() == leaves)
+    }
+
+    pub(super) fn matches_table(&self, table: &Table) -> bool {
+        self.fits(table.leaves().len())
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|source| source.as_ptr() == Arc::as_ptr(&table.bitmap))
     }
 
     fn may_contain(
@@ -179,9 +230,10 @@ impl TableFilterBundle {
             .binary_search_by(|column| column.spec.key().cmp(&(path, tag)))
             .ok()
             .is_none_or(|column| {
-                self.columns[column].leaves[leaf]
+                let column = &self.columns[column];
+                column.leaves[leaf]
                     .as_ref()
-                    .is_some_and(probe)
+                    .map_or(column.bypass_empty, probe)
             })
     }
 
@@ -254,43 +306,23 @@ impl FilterBuilder {
                             })
                             .map(|column| column.column.values.as_slice())
                     });
-                let mut bytes = vec![0; 4];
-                if let Some(values) = values {
-                    match spec.value_type {
-                        VariantTag::Int64 => {
-                            let mut keys: Vec<_> = values
-                                .iter()
-                                .filter_map(|cell| match cell {
-                                    Cell::Int64(value) => Some(ordered(*value)),
-                                    _ => None,
-                                })
-                                .collect();
-                            keys.sort_unstable();
-                            keys.dedup();
-                            match spec.kind {
-                                PersistentFilterKind::BlockedBloom => {
-                                    BlockedBloom::build_u64(&keys, spec.bits_per_key)
-                                        .encode(&mut bytes)
-                                }
-                                PersistentFilterKind::Snarf => {
-                                    Snarf::build(&keys, spec.bits_per_key).encode(&mut bytes)
-                                }
-                            }
+                let mut keys = FilterKeys::default();
+                if effective_bits(spec) > 0.0 {
+                    for cell in values.into_iter().flatten() {
+                        match cell {
+                            Cell::Int64(value) => keys.push_int(spec.kind, *value),
+                            Cell::Str(value) => keys.0.push(xxh3_64(value.as_bytes())),
+                            _ => {}
                         }
-                        VariantTag::Str => {
-                            let mut keys: Vec<_> = values
-                                .iter()
-                                .filter_map(|cell| match cell {
-                                    Cell::Str(value) => Some(value.as_bytes()),
-                                    _ => None,
-                                })
-                                .collect();
-                            keys.sort_unstable();
-                            keys.dedup();
-                            BlockedBloom::build(&keys, spec.bits_per_key).encode(&mut bytes);
-                        }
-                        _ => unreachable!("validated filter type"),
                     }
+                }
+                keys.dedup();
+                let filter = keys.build(spec, None);
+                let mut bytes = vec![0; 4];
+                match filter {
+                    Some(PersistentFilter::Bloom(filter)) => filter.encode(&mut bytes),
+                    Some(PersistentFilter::Snarf(filter)) => filter.encode(&mut bytes),
+                    None => {}
                 }
                 let len = u32::try_from(bytes.len() - 4).map_err(|_| Error::Exhausted)?;
                 bytes[..4].copy_from_slice(&len.to_le_bytes());
@@ -334,6 +366,553 @@ impl FilterBuilder {
         file.write_all(&crc.finalize().to_le_bytes())?;
         file.sync_all()?;
         Ok(())
+    }
+}
+
+fn effective_bits(spec: &LeafFilterSpec) -> f64 {
+    match spec.kind {
+        PersistentFilterKind::Snarf if spec.bits_per_key < 4.0 => 0.0,
+        _ => spec.bits_per_key,
+    }
+}
+
+#[derive(Default)]
+struct FilterKeys(Vec<u64>);
+
+impl FilterKeys {
+    fn push_int(&mut self, kind: PersistentFilterKind, value: i64) {
+        let key = ordered(value);
+        self.0.push(match kind {
+            PersistentFilterKind::BlockedBloom => xxh3_64(&key.to_be_bytes()),
+            PersistentFilterKind::Snarf => key,
+        });
+    }
+
+    fn read(leaf: &Leaf, spec: &LeafFilterSpec) -> Result<Self> {
+        let mut keys = Self::default();
+        visit_values(leaf, &spec.path, spec.value_type, |value| match value {
+            CellRef::Int64(value) => keys.push_int(spec.kind, value),
+            CellRef::Str(value) => keys.0.push(xxh3_64(value.as_bytes())),
+            _ => {}
+        })?;
+        keys.dedup();
+        Ok(keys)
+    }
+
+    fn dedup(&mut self) {
+        self.0.sort_unstable();
+        self.0.dedup();
+    }
+
+    fn build(
+        &self,
+        spec: &LeafFilterSpec,
+        bloom_blocks: Option<usize>,
+    ) -> Option<PersistentFilter> {
+        let bits = effective_bits(spec);
+        if bits == 0.0 && bloom_blocks.is_none() || self.0.is_empty() {
+            return None;
+        }
+        match spec.kind {
+            PersistentFilterKind::BlockedBloom => {
+                let blocks = bloom_blocks.unwrap_or_else(|| Bloom::line_count(self.0.len(), bits));
+                let density = blocks as f64 * (LINE_BYTES * 8) as f64 / self.0.len() as f64;
+                (blocks != 0).then(|| {
+                    PersistentFilter::Bloom(BlockedBloom::with_blocks(
+                        self.0.iter().copied(),
+                        blocks,
+                        if bloom_blocks.is_some() {
+                            density.min(MAX_BPK)
+                        } else {
+                            bits
+                        },
+                    ))
+                })
+            }
+            PersistentFilterKind::Snarf => {
+                Some(PersistentFilter::Snarf(Snarf::build(&self.0, bits)))
+            }
+        }
+    }
+}
+
+/// Monkey's weighted budget with one filter probe per nonempty table.
+pub fn monkey_flt_bits_for_stack(
+    avg_bpk: f64,
+    table_entries: &[usize],
+    table_levels: &[u8],
+) -> Vec<f64> {
+    let probes: Vec<_> = table_entries
+        .iter()
+        .map(|&entries| usize::from(entries != 0))
+        .collect();
+    monkey_flt_bits_for_leaves(avg_bpk, table_entries, &probes, table_levels)
+}
+
+/// Allocate secondary-column Bloom bits per distinct key across physical tiers.
+/// Cardinalities sum the distinct keys in each leaf, since separate leaf filters
+/// store their own copies. The allocation is returned in table order.
+pub fn monkey_flt_bits_for_leaves(
+    avg_bpk: f64,
+    table_distinct_keys: &[usize],
+    table_leaves: &[usize],
+    table_levels: &[u8],
+) -> Vec<f64> {
+    assert_eq!(table_distinct_keys.len(), table_leaves.len());
+    assert_eq!(table_distinct_keys.len(), table_levels.len());
+    let mut tiers = BTreeMap::<u8, (f64, f64)>::new();
+    let mut total = 0.0;
+    for ((&keys, &leaves), &level) in table_distinct_keys
+        .iter()
+        .zip(table_leaves)
+        .zip(table_levels)
+    {
+        let (entries, probes) = tiers.entry(level).or_default();
+        *entries += keys as f64;
+        *probes += leaves as f64;
+        total += keys as f64;
+    }
+    let (weights, probes): (Vec<_>, Vec<_>) = tiers
+        .values()
+        .map(|&(keys, probes)| {
+            if keys == 0.0 {
+                (0.0, 0.0)
+            } else {
+                (keys / total, probes)
+            }
+        })
+        .unzip();
+    let bits = crate::monkey_bits_per_level(avg_bpk, &weights, &probes, MAX_BPK);
+    let allocation: BTreeMap<_, _> = tiers.into_keys().zip(bits).collect();
+    table_distinct_keys
+        .iter()
+        .zip(table_levels)
+        .map(|(&keys, level)| if keys == 0 { 0.0 } else { allocation[level] })
+        .collect()
+}
+
+/// Read immutable physical values once and reuse them for alternative budgets.
+/// The source identity prevents attaching a bundle to a different run.
+pub struct LeafFilterInputs {
+    source: std::sync::Weak<MutableBitmap>,
+    specs: Vec<LeafFilterSpec>,
+    columns: Vec<Vec<FilterKeys>>,
+}
+
+impl LeafFilterInputs {
+    pub fn read(table: &Table, specs: &[LeafFilterSpec]) -> Result<Self> {
+        let mut specs = specs.to_vec();
+        FilterBuilder::new(&mut specs)?;
+        let columns = specs
+            .iter()
+            .map(|spec| {
+                table
+                    .leaves()
+                    .iter()
+                    .map(|leaf| FilterKeys::read(leaf, spec))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            source: Arc::downgrade(&table.bitmap),
+            specs,
+            columns,
+        })
+    }
+
+    pub fn unique_values(
+        &self,
+        path: &[PathStep],
+        kind: VariantTag,
+    ) -> Option<impl Iterator<Item = usize> + '_> {
+        let index = self
+            .specs
+            .binary_search_by(|spec| spec.key().cmp(&(path, kind)))
+            .ok()?;
+        Some(self.columns[index].iter().map(|keys| keys.0.len()))
+    }
+
+    pub fn build(
+        &self,
+        bits: &[f64],
+        bloom_blocks: &[Option<Vec<usize>>],
+    ) -> Result<TableFilterBundle> {
+        if bits.len() != self.specs.len() || bloom_blocks.len() != self.specs.len() {
+            return Err(Error::InvalidConfig(
+                "incorrect leaf filter allocation shape",
+            ));
+        }
+        let columns = self
+            .specs
+            .iter()
+            .zip(&self.columns)
+            .zip(bits.iter().zip(bloom_blocks))
+            .map(|((spec, keys), (&bits, blocks))| {
+                let spec = LeafFilterSpec {
+                    bits_per_key: bits,
+                    ..spec.clone()
+                };
+                if !spec.valid()
+                    || blocks.as_ref().is_some_and(|blocks| {
+                        spec.kind != PersistentFilterKind::BlockedBloom
+                            || blocks.len() != keys.len()
+                    })
+                {
+                    return Err(Error::InvalidConfig("invalid leaf filter allocation"));
+                }
+                let leaves = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(leaf, keys)| {
+                        keys.build(&spec, blocks.as_ref().map(|blocks| blocks[leaf]))
+                    })
+                    .collect();
+                Ok(FilterColumn {
+                    spec,
+                    leaves,
+                    bypass_empty: true,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut bundle = TableFilterBundle::new(columns, 0);
+        bundle.source = Some(self.source.clone());
+        Ok(bundle)
+    }
+
+    pub fn specs(&self) -> &[LeafFilterSpec] {
+        &self.specs
+    }
+}
+
+pub fn build_filter_bundle_for_table(
+    table: &Table,
+    specs: &[LeafFilterSpec],
+) -> Result<TableFilterBundle> {
+    let inputs = LeafFilterInputs::read(table, specs)?;
+    let bits: Vec<_> = inputs.specs.iter().map(|spec| spec.bits_per_key).collect();
+    inputs.build(&bits, &vec![None; bits.len()])
+}
+
+const ELASTIC_SLICES: u8 = 8;
+
+/// Independently salted cache-line slices. Only active slices own bitmaps.
+pub struct SlicedLeafBloom {
+    slices: RwLock<Vec<Bloom>>,
+    active: AtomicU8,
+    probes: AtomicU64,
+    pruned: AtomicU64,
+    entries: usize,
+    lines: usize,
+}
+
+impl SlicedLeafBloom {
+    fn new(entries: usize, slice_bpk: f64) -> Self {
+        let lines = if entries == 0 {
+            0
+        } else {
+            Bloom::line_count(entries, slice_bpk)
+        };
+        Self {
+            slices: RwLock::new(Vec::new()),
+            active: AtomicU8::new(0),
+            probes: AtomicU64::new(0),
+            pruned: AtomicU64::new(0),
+            entries,
+            lines,
+        }
+    }
+
+    fn probe(&self, hash: u64) -> bool {
+        self.probes.fetch_add(1, Relaxed);
+        let passed = self.active_slices() == 0
+            || self
+                .slices
+                .read()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .all(|(index, slice)| slice.contains_hash(slice_hash(hash, index)));
+        if !passed {
+            self.pruned.fetch_add(1, Relaxed);
+        }
+        passed
+    }
+
+    pub fn active_slices(&self) -> u8 {
+        self.active.load(Relaxed)
+    }
+
+    fn slice_bytes(&self) -> usize {
+        self.lines * LINE_BYTES
+    }
+
+    fn slice_bits_per_key(&self) -> f64 {
+        self.slice_bytes() as f64 * 8.0 / self.entries as f64
+    }
+}
+
+struct ElasticColumn {
+    spec: LeafFilterSpec,
+    leaves: Vec<SlicedLeafBloom>,
+}
+
+/// A point-filter overlay for the physical leaves of one immutable table.
+pub struct ElasticFilterBundle {
+    source: std::sync::Weak<MutableBitmap>,
+    columns: Vec<ElasticColumn>,
+}
+
+impl ElasticFilterBundle {
+    pub fn build(table: &Table, specs: &[LeafFilterSpec], max_bits_per_key: f64) -> Result<Self> {
+        if !(0.0..=MAX_BPK).contains(&max_bits_per_key)
+            || specs
+                .iter()
+                .any(|spec| spec.kind != PersistentFilterKind::BlockedBloom)
+        {
+            return Err(Error::InvalidConfig("invalid elastic leaf filter options"));
+        }
+        let inputs = LeafFilterInputs::read(table, specs)?;
+        let slice_bpk = max_bits_per_key / f64::from(ELASTIC_SLICES);
+        let columns = inputs
+            .specs
+            .into_iter()
+            .zip(inputs.columns)
+            .map(|(spec, keys)| {
+                let leaves = keys
+                    .iter()
+                    .map(|keys| SlicedLeafBloom::new(keys.0.len(), slice_bpk))
+                    .collect();
+                ElasticColumn { spec, leaves }
+            })
+            .collect();
+        Ok(Self {
+            source: inputs.source,
+            columns,
+        })
+    }
+
+    pub(super) fn matches_table(&self, table: &Table) -> bool {
+        self.source.as_ptr() == Arc::as_ptr(&table.bitmap)
+    }
+
+    pub(super) fn probe(
+        &self,
+        leaf: usize,
+        path: &[PathStep],
+        kind: VariantTag,
+        key: &[u8],
+    ) -> Option<bool> {
+        self.columns
+            .binary_search_by(|column| column.spec.key().cmp(&(path, kind)))
+            .ok()
+            .map(|column| self.columns[column].leaves[leaf].probe(xxh3_64(key)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeafFilterProbeStats {
+    pub probes: u64,
+    pub pruned_leaves: u64,
+    pub passed_leaves: u64,
+}
+
+#[derive(Default)]
+pub struct ElasticLeafFilterController {
+    tables: Vec<(usize, Arc<Table>)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SliceCandidate {
+    benefit: f64,
+    fpr: f64,
+    table: usize,
+    column: usize,
+    leaf: usize,
+    count: u8,
+}
+
+impl Eq for SliceCandidate {}
+
+impl Ord for SliceCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.benefit.total_cmp(&other.benefit).then_with(|| {
+            (other.table, other.column, other.leaf, other.count).cmp(&(
+                self.table,
+                self.column,
+                self.leaf,
+                self.count,
+            ))
+        })
+    }
+}
+
+impl PartialOrd for SliceCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl ElasticLeafFilterController {
+    /// Reclaim cold slices before building new ones. The byte cap covers
+    /// allocated Bloom cache lines, including line rounding, across all tables.
+    pub fn rebalance(&mut self, tables: &[Arc<Table>], budget_bytes: usize) -> Result<()> {
+        let mut heap = BinaryHeap::new();
+        let mut allocation = BTreeMap::<(usize, usize, usize), u8>::new();
+        for (table, run) in tables.iter().enumerate() {
+            let Some(bundle) = run.elastic_filters() else {
+                continue;
+            };
+            if tables[..table].iter().any(|other| {
+                other
+                    .elastic_filters()
+                    .is_some_and(|other| std::ptr::eq(other, bundle))
+            }) {
+                return Err(Error::InvalidConfig("duplicate elastic table"));
+            }
+            for (column, filters) in bundle.columns.iter().enumerate() {
+                for (leaf, filter) in filters.leaves.iter().enumerate() {
+                    let bytes = filter.slice_bytes();
+                    let heat = filter.probes.load(Relaxed);
+                    if bytes != 0 && heat != 0 {
+                        let fpr = (-filter.slice_bits_per_key() * FPR_EXPONENT).exp();
+                        heap.push(SliceCandidate {
+                            benefit: heat as f64 * (1.0 - fpr) / bytes as f64,
+                            fpr,
+                            table,
+                            column,
+                            leaf,
+                            count: 1,
+                        });
+                    }
+                }
+            }
+        }
+        let mut remaining = budget_bytes;
+        while let Some(mut candidate) = heap.pop() {
+            let key = (candidate.table, candidate.column, candidate.leaf);
+            let filter = &tables[key.0].elastic_filters().unwrap().columns[key.1].leaves[key.2];
+            let bytes = filter.slice_bytes();
+            if bytes > remaining {
+                continue;
+            }
+            remaining -= bytes;
+            allocation.insert(key, candidate.count);
+            if candidate.count < ELASTIC_SLICES {
+                candidate.count += 1;
+                candidate.benefit *= candidate.fpr;
+                heap.push(candidate);
+            }
+        }
+        for (_, table) in &self.tables {
+            let bundle = table.elastic_filters().unwrap();
+            if !tables.iter().any(|table| {
+                table
+                    .elastic_filters()
+                    .is_some_and(|other| std::ptr::eq(other, bundle))
+            }) {
+                for filter in bundle.columns.iter().flat_map(|column| &column.leaves) {
+                    Self::shrink(filter, 0);
+                }
+            }
+        }
+        self.tables = tables
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| table.elastic_filters().is_some())
+            .map(|(index, table)| (index, Arc::clone(table)))
+            .collect();
+        for (table, run) in tables.iter().enumerate() {
+            let Some(bundle) = run.elastic_filters() else {
+                continue;
+            };
+            for (column, filters) in bundle.columns.iter().enumerate() {
+                for (leaf, filter) in filters.leaves.iter().enumerate() {
+                    Self::shrink(
+                        filter,
+                        allocation.get(&(table, column, leaf)).copied().unwrap_or(0),
+                    );
+                }
+            }
+        }
+        for ((table, column, leaf), target) in allocation {
+            let run = &tables[table];
+            let column = &run.elastic_filters().unwrap().columns[column];
+            let filter = &column.leaves[leaf];
+            if target <= filter.active_slices() {
+                continue;
+            }
+            let keys = FilterKeys::read(&run.leaves()[leaf], &column.spec)?;
+            let mut slices = filter.slices.write().unwrap();
+            while slices.len() < usize::from(target) {
+                let index = slices.len();
+                let mut slice = Bloom::with_lines(filter.lines, filter.slice_bits_per_key());
+                for &hash in &keys.0 {
+                    slice.insert_hash(slice_hash(hash, index));
+                }
+                slices.push(slice);
+            }
+            filter.active.store(target, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn shrink(filter: &SlicedLeafBloom, target: u8) {
+        if filter.active_slices() > target {
+            let mut slices = filter.slices.write().unwrap();
+            slices.truncate(usize::from(target));
+            filter.active.store(target, Relaxed);
+        }
+    }
+
+    pub fn active_filter_memory_bytes(&self) -> usize {
+        self.slice_stats()
+            .into_iter()
+            .map(|(_, _, _, bytes)| bytes)
+            .sum()
+    }
+
+    /// In input order: table index, mean active slices per leaf, probes, and active bytes.
+    pub fn slice_stats(&self) -> Vec<(usize, f64, u64, usize)> {
+        self.tables
+            .iter()
+            .map(|&(index, ref table)| {
+                let bundle = table.elastic_filters().unwrap();
+                let (leaves, slices, probes, bytes) = bundle
+                    .columns
+                    .iter()
+                    .flat_map(|column| &column.leaves)
+                    .fold(
+                        (0, 0, 0_u64, 0),
+                        |(leaves, slices, probes, bytes), filter| {
+                            let active = usize::from(filter.active_slices());
+                            (
+                                leaves + 1,
+                                slices + active,
+                                probes + filter.probes.load(Relaxed),
+                                bytes + active * filter.slice_bytes(),
+                            )
+                        },
+                    );
+                (index, slices as f64 / leaves.max(1) as f64, probes, bytes)
+            })
+            .collect()
+    }
+
+    pub fn filter_probe_stats(&self) -> LeafFilterProbeStats {
+        let mut stats = LeafFilterProbeStats::default();
+        for filter in self
+            .tables
+            .iter()
+            .filter_map(|(_, table)| table.elastic_filters())
+            .flat_map(|bundle| &bundle.columns)
+            .flat_map(|column| &column.leaves)
+        {
+            let pruned = filter.pruned.load(Relaxed);
+            stats.pruned_leaves += pruned;
+            stats.probes += filter.probes.load(Relaxed).max(pruned);
+        }
+        stats.passed_leaves = stats.probes - stats.pruned_leaves;
+        stats
     }
 }
 
@@ -381,7 +960,7 @@ pub struct TableLeafFilters {
     table: std::sync::Weak<MutableBitmap>,
 }
 
-fn ordered(value: i64) -> u64 {
+pub(super) fn ordered(value: i64) -> u64 {
     (value as u64) ^ (1 << 63)
 }
 

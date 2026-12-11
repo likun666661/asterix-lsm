@@ -284,7 +284,7 @@ impl SlicedBloom {
     }
 }
 
-fn slice_hash(hash: u64, index: usize) -> u64 {
+pub(crate) fn slice_hash(hash: u64, index: usize) -> u64 {
     let salt = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     xxh3_64(&(hash ^ salt).to_le_bytes())
 }

@@ -66,12 +66,16 @@ impl BlockedBloom {
             bpk.clamp(4.0, 32.0)
         };
         let blocks = ((count as f64 * bpk).ceil() as usize).div_ceil(512);
-        let probes = (bpk * std::f64::consts::LN_2).round() as usize;
+        Self::with_blocks(hashes, blocks, bpk)
+    }
+
+    pub(crate) fn with_blocks(hashes: impl Iterator<Item = u64>, blocks: usize, bpk: f64) -> Self {
+        let probes = (bpk * std::f64::consts::LN_2).round().clamp(1.0, 64.0) as usize;
         let mut filter = Self {
             blocks: vec![CacheLine::default(); blocks],
             probes,
         };
-        for hash in hashes {
+        for hash in hashes.take(if blocks == 0 { 0 } else { usize::MAX }) {
             let block = filter.block(hash);
             for bit in Self::positions(hash, probes) {
                 filter.blocks[block].0[bit / 64] |= 1 << (bit % 64);
