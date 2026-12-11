@@ -1,0 +1,223 @@
+% PVLDB-format Two-Column Research / Experiments, Analysis & Benchmarks Paper
+% Compile with: pdflatex asterix-lsm-vldb-en.tex && bibtex asterix-lsm-vldb-en && pdflatex asterix-lsm-vldb-en.tex && pdflatex asterix-lsm-vldb-en.tex
+\documentclass[sigconf, nonacm]{acmart}
+
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage{balance}
+
+\newcommand{\sys}{\textsc{Asterix-LSM}}
+\newcommand{\amax}{\texttt{ASTRSC05}}
+
+\title{\sys{}: Breaking the HTAP--Search--Cloud Trilemma with a Unified Schemaless Columnar LSM-Tree Engine}
+\subtitle{Architecture, Theoretical Refinements, and a 14-Stage Empirical Study}
+
+\author{Kun Li}
+\affiliation{%
+  \institution{Independent Systems Research}
+  \country{China}
+}
+\email{90952590+likun666661@users.noreply.github.com}
+
+\begin{document}
+
+\begin{abstract}
+Modern data infrastructure remains fragmented across four specialized engines: write-optimized LSM-trees for transactional updates, columnar OLAP engines for vectorized analytics, inverted-index engines for full-text search, and disaggregated object-store lakes for cloud elasticity. Maintaining cross-system pipelines incurs $3\times$--$6\times$ storage bloat, synchronization lag, and prohibitive operational complexity.
+
+Inspired by the twelve-year storage evolution of Apache AsterixDB and recent advances in LSM compaction and learned/adaptive filters, we design and implement \sys{}, a crash-safe, pure-Rust schemaless columnar LSM-tree storage engine whose core crate requires zero Arrow, DataFusion, HTTP, or Lucene/Tantivy dependencies. \sys{} unifies six primitives over a single immutable leaf coordinate space (\amax{}): (1)~64-bucket binary \texttt{SharedData} and zero-reparse frequency-ranked path promotion to eliminate JSON schema explosion; (2)~zero-boxing typed column vectors, lazy restart-point \texttt{KeySeqBlock}s, single-stream Array-Delimiter (\texttt{AD}) nested array encoding, and \texttt{Megapage} packing with shared \texttt{BlockCache} page confiscation; (3)~Apache DataFusion~56.0 \texttt{JsonPathPushdownRule} and dictionary-direct \texttt{GROUP BY}; (4)~lock-free Merge-on-Write (MOW) \texttt{MutableBitmap} invalidation with \texttt{SideFile} compaction concurrency; (5)~converged 2-bit-tagged 3-tier \texttt{.inv} full-text sidecars and persistent \texttt{ASTRFL01} \texttt{.flt} column filters (\texttt{BlockedBloom} + \texttt{SNARF}); and (6)~AWS SigV4 S3 disaggregation, scan-resistant 4-tier NVMe selective caching, multi-policy compaction (\texttt{Dostoevsky Lazy-Leveling} and \texttt{Binomial}), \texttt{Leaf-Probe Monkey}, and cloud multi-tenant \texttt{ElasticBF}.
+
+Across 14 empirical stages spanning \textbf{8,400,396 real documents} (Bluesky~1M, Elastic Rally \texttt{http\_logs}~2.71M, and LogHub \texttt{BGL}~4.75M) with 100\% exact oracle parity against \textbf{DuckDB~2.0.1} and \textbf{Tantivy~0.27.0}, \sys{} achieves the smallest unified disk footprint on all three corpora ($1.5\times$--$3.7\times$ smaller than Tantivy; $1.9\times$--$6.8\times$ smaller than DuckDB), zero query weaknesses across 15 multi-core queries, $2.07\times$--$15.1\times$ higher 8-client mixed SQL QPS than Tantivy ($19.6\times$--$810\times$ vs.\ DuckDB-Struct), $9.2\times$--$52.9\times$ lower physical write amplification during 80-commit endurance HTAP ($0.20\times$--$1.04\times$ vs.\ Tantivy's $9.46\times$--$12.90\times$), and $64.9\%$--$86.6\%$ cloud S3 point-miss GET reductions under tight multi-tenant RAM budgets. We further prove why naively applying primary-key Monkey to secondary-column leaf filters backfires ($+6.7\%$ to $+21.0\%$ S3 GETs) and derive an exact \texttt{Leaf-Probe Monkey} objective that strictly dominates all baselines.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+\label{sec:intro}
+
+Contemporary cloud applications---ranging from real-time social firehoses to microservice observability and semi-structured telemetry---exhibit a tightly coupled \emph{HTAP + Search + Cloud Multi-Tenancy} access pattern. Systems must ingest tens of thousands of schemaless JSON mutations per second at millisecond commit latency, serve sub-millisecond point, range, and full-text lookups, execute vectorized \texttt{GROUP BY}/\texttt{JOIN}/window analytics, and operate cost-effectively over disaggregated object storage (S3) where hundreds of tenants share tight memory budgets ($2$--$4$ bits/key).
+
+Historically, practitioners stitch together separate engines: LSM key-value stores~\cite{oneil1996lsm}, columnar OLAP engines~\cite{raasveldt2019duckdb}, Lucene-family search engines~\cite{tantivy}, and cloud data lakes. Apache AsterixDB pioneered an alternative twelve-year trajectory~\cite{alsubaiee2014storage,luo2019efficient,luo2019stability,luo2020memory,alkowaileet2022columnar,alhubail2025cloudy,alhubail2026evolution}: converging transactional ingestion, schemaless Dremel columnar storage, auxiliary indexes, and cloud NVMe caching inside one LSM architecture. Concurrently, theoretical breakthroughs in LSM compaction~\cite{dayan2018dostoevsky,mathieu2014binomial} and modern filters~\cite{dayan2017monkey,li2019elasticbf,zhang2018surf,knorr2022proteus,vaidya2022snarf,wang2024grf,zhang2026aeris} promised dramatic Pareto improvements, yet Luo and Carey's VLDBJ survey~\cite{luo2020survey} warned that many proposals were evaluated only against untuned Leveling ($T{=}10$) baselines while omitting space amplification, range scans, and real on-disk overheads.
+
+This paper bridges these threads by building \sys{}, a clean-room, crash-safe Rust storage engine (164 workspace tests, zero warnings under strict Clippy, 67 reproducible figures) and executing a 14-stage empirical study over 8.40M real documents against DuckDB~2.0.1 and Tantivy~0.27.0. Our contributions are:
+\begin{itemize}
+  \item \textbf{C1 (Unified Dependency-Free Core \& Schemaless \amax{}):} A 5-generation backward-compatible columnar LSM format combining all six PVLDB~2022 optimizations~\cite{alkowaileet2022columnar} with a ClickHouse-inspired 64-bucket binary \texttt{SharedData} engine that cures JSON schema explosion ($43.8\times$ smaller, $5,933\times$ faster warm spill queries).
+  \item \textbf{C2 (Vectorized SQL Pushdown \& MOW Live HTAP):} An Apache DataFusion~56.0 integration (\texttt{JsonPathPushdownRule}, dictionary-direct \texttt{GROUP BY}) paired with lock-free Merge-on-Write \texttt{MutableBitmap} snapshots that accelerates live HTAP reads $41.0\times$ (Native) and $7.51\times$ (SQL) over Merge-on-Read.
+  \item \textbf{C3 (Converged \texttt{.inv} + \texttt{.flt} Indexing \& 6-Family Filter Study):} Native 3-tier \texttt{.inv} full-text sidecars ($77\%$--$83.5\%$ inline terms at $df{\le}2$) and persistent \texttt{ASTRFL01} \texttt{.flt} leaf filters (\texttt{BlockedBloom} + \texttt{SNARF}) guided by a 718-run zero-false-negative study of six modern filter families.
+  \item \textbf{C4 (Cloud S3 Disaggregation \& Selective NVMe Cache):} Real AWS SigV4 HTTP evaluation (RustFS~v1.0.7) demonstrating $85\times$--$510\times$ cold-open speedup, $45.4\times$ \texttt{Megapage}/\texttt{CloudGap} coalescing speedup, and $64.5\times$ scan-storm immunity via \texttt{Selective} NVMe caching.
+  \item \textbf{C5 (On-Disk Compaction/Bloom Arena \& \texttt{Leaf-Probe Monkey}):} Full on-disk realization of six compaction policies and three Bloom allocators, uncovering why primary-key Monkey regresses on secondary-column leaf filters ($+21\%$ S3 GETs), deriving exact \texttt{Leaf-Probe Monkey}, and proving \texttt{ElasticBF}'s spontaneous Monkey emergence and $65\%$--$87\%$ cloud multi-tenant S3 GET savings.
+  \item \textbf{C6 (8.40M-Doc Cross-Engine Showdowns \& 10 Empirical Laws):} Complete 100\%-parity multi-core comparisons against DuckDB~2.0.1 and Tantivy~0.27.0, including 960-commit endurance write amplification ($9.2\times$--$52.9\times$ lower than Tantivy) and 48-vs-48 16-tenant tight-RAM evaluations.
+\end{itemize}
+
+\section{System Architecture}
+\label{sec:arch}
+
+\sys{} enforces strict crate layering: \texttt{crates/lsm-engine} depends solely on eight lightweight Rust crates (\texttt{crc32fast}, \texttt{xxhash-rust}, \texttt{lz4\_flex}, \texttt{fst}, \texttt{roaring}, \texttt{lru}, \texttt{parking\_lot}, \texttt{thiserror}), completely isolated from Apache Arrow, DataFusion, and HTTP/TLS stacks. \texttt{crates/lsm-cloud} adapts the \texttt{BlobStore} trait to AWS SigV4 via \texttt{object\_store 0.14.2} with exact request/byte metering, and \texttt{crates/lsm-table} provides DataFusion~56.0 logical optimization and zero-copy Arrow execution.
+
+All storage structures share a single immutable \textbf{Leaf coordinate space} $(l, r)$ where each leaf holds up to $15{,}000$ primary-key-ordered records (configurable $1$--$65{,}535$). A flushed or compacted run comprises: (i)~a \texttt{.amax} file (\amax{}) storing an LZ4-compressed \texttt{PageZero} metadata header, lazy 16-row restart-point \texttt{KeySeqBlock}s, megapage-packed typed columns, single-stream \texttt{AD} array delimiters, and 64-bucket binary \texttt{SharedData}; (ii)~an optional \texttt{ASTRSI01} \texttt{.inv} full-text sidecar; (iii)~an optional \texttt{ASTRFL01} \texttt{.flt} multi-column filter sidecar; and (iv)~lock-free Copy-on-Write MOW \texttt{TableBitmap}s checkpointed to CRC32 \texttt{.bmap} files. Multi-run compaction merges runs directly from binary columnar/bucket streams with \emph{zero JSON parsing or serialization}.
+
+\section{LSM Foundations: Stability, Bitmaps, and Memory Tuning}
+\label{sec:foundations}
+
+Stages~1--3 reproduce and calibrate Luo and Carey's Chapters~4--6~\cite{luo2019efficient,luo2019stability,luo2020memory} on our crash-safe Rust engine:
+\begin{itemize}
+  \item \textbf{Write Stability (Stage~1):} Default elastic L0 batching inflates closed-system $W_{\max}$ by $+62.9\%$ to $+192.2\%$ over strict $T_0$ batching. Under 32$\times$ cache-miss bursts, \texttt{NoLimitHardStall} (Theorem~5.1) holds write P99 at $9.10\text{ ms}$ while L0 depth ($16$) cuts scan throughput $-35\%$; \texttt{RateLimiterPacing} preserves $+34\%$ higher read troughs but spikes end-to-end write P99 to $3{,}818.9\text{ ms}$.
+  \item \textbf{Mutable Delete-Bitmap \& Concurrency (Stage~2):} Under 50\% historical updates across 35 components, \texttt{Validation} prunes $0\%$ ($50$--$84\text{ ms}$) and \texttt{Eager} prunes $5.7\%$ ($47$--$55\text{ ms}$), whereas \texttt{MutableBitmap} preserves \textbf{97.1\% Zone-Map pruning} ($2.77$--$2.86\text{ ms}$, $16\times$--$30\times$ faster). Lock-free \texttt{SideFile} compaction beats blocking \texttt{Lock} by $+35.4\%$.
+  \item \textbf{Adaptive Memory Governance (Stage~3):} Under 80--20 multi-LSM skew, \texttt{Optimal} flushing cuts write amplification $-31.5\%$ and lifts throughput $+56.9\%$ over \texttt{Static}. Our white-box \texttt{MemoryTuner} reduces weighted I/O by $-59\%$ to $-72\%$ within $3.8\%$--$6.6\%$ of the exhaustive grid optimum, exposes a coupled-cache effect (growing write memory $1{\to}4\text{ MiB}$ cuts query read I/O $-23.5\%$ by suppressing compaction cache churn), and confirms the $10\%$ shrinking-step guardrail prevents $4.8\times$ oscillation spikes.
+\end{itemize}
+
+\section{Schemaless Columnar \amax{} and DataFusion SQL}
+\label{sec:schemaless}
+
+\subsection{64-Bucket Binary \texttt{SharedData} vs.\ Schema Explosion}
+Stress-testing 50,000 documents containing 2,000 dynamic UUID keys exposes the classic JSON columnar cliff: capping dynamic paths at $256$ protects \texttt{PageZero} ($-83.2\%$) but causes row-major JSON \texttt{\_overflow} to balloon to $1{,}356.0\text{ MB}$ ($5{,}261.6\text{ ms}$ cold spill query). Replacing \texttt{\_overflow} with 64 independently cached hash-partitioned binary buckets (\texttt{xxh3\_64(path) \% 64}) plus \texttt{FrequencyRanked} Top-$K$ path admission/promotion collapses file size \textbf{43.8$\times$} to \textbf{30.93~MB} ($-97.7\%$), reduces cold spill I/O \textbf{4,022$\times$} ($1{,}348\text{ MB}\to 335.2\text{ KB}$), accelerates warm spill queries \textbf{5,933$\times$} ($0.873\text{ ms}$), and rescues $50/50$ hot business keys under poison-document injection with zero JSON reparsing during compaction.
+
+\subsection{PVLDB 2022 Six-Optimization Ablation}
+Table~\ref{tab:pvldb22} summarizes our incremental ablation of all six Alkowaileet and Carey~\cite{alkowaileet2022columnar} optimizations on Bluesky~1M (943,687 live documents, 100\% \texttt{semantic\_eq} verified). Notably, Stage~6.11 reveals an honest modern-hardware break-even: because \texttt{ASTRSC03--05} compresses all 943.7k primary keys into just $14.48\text{ MB}$ of cache-resident \texttt{KeySeqBlock}s ($<0.5\,\mu\text{s}$ probe), a separate \texttt{PKI} LSM-tree ($40.24\text{ MB}$) reduces end-to-end upsert throughput when primary keys fit in RAM.
+
+\begin{table}[t]
+\centering
+\caption{Ablation of PVLDB~2022 schemaless columnar optimizations on Bluesky~1M (943,687 live docs).}
+\label{tab:pvldb22}
+\scriptsize
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Stage} & \textbf{Mechanism} & \textbf{Measured Gain (Exact Parity)} \\
+\midrule
+6.6 & Zero-boxing Typed + Dict-Direct & \texttt{SQ1} $5.40\times$; beats DuckDB-Struct 5/7 warm \\
+6.7 & Lazy \texttt{KeySeqBlock} + 15K Leaf & RAM $-96.3\%$ ($6.1\text{ MB}$); open $18.0\times$ ($4.83\text{ ms}$) \\
+6.8 & Single-stream \texttt{AD} Arrays & Struct bytes $-30.4\%$ (Bluesky) / $-58.1\%$ (3D) \\
+6.9 & \texttt{LazyBatched} Column Skip & 0\%-overlap $38.9\times$; 16-run \texttt{SQ3} I/O $-91.8\%$ \\
+6.10 & \texttt{Megapage} + Page Confiscation & Splits $-63.9\%$ ($+0.63\%$ pad); cache hit $4.18\times$ \\
+6.11 & Sorted Secondary Batched Scan & $0.001\%$ sel.\ $23.1\times$ cold / $36\times$ warm vs.\ scan \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{DataFusion~56.0 Pushdown and MOW Live HTAP}
+Our logical \texttt{(\_pk, \_doc)} \texttt{SchemalessTableProvider} registers fallback JSONPath UDFs, rewritten by \texttt{JsonPathPushdownRule} to prune unused paths, disable \texttt{\_doc} assembly ($106\times$--$396\times$ speedup over raw UDFs), push Zone Maps and selection vectors into work-stealing \texttt{SchemalessScanExec}, and hoist casts above aggregates for zero-copy Arrow \texttt{Dictionary(UInt32, Utf8)} \texttt{GROUP BY} ($1.90\times$--$2.17\times$ faster). Fusing Chen Luo's \texttt{MutableBitmap} (MOW) into \amax{} eliminates MOR's million-key k-way merge wall: on 10\,s Bluesky~1M live HTAP (4R+1W, 50\% updates), native read throughput leaps \textbf{41.0$\times$} ($47.4\to 1{,}942.3\text{ QPS}$) and DataFusion SQL leaps \textbf{7.51$\times$} ($35.6\to 267.2\text{ QPS}$) at $44.7\text{k}$--$46.3\text{k}$ durable mutations/s.
+
+\section{Converged Indexing and Cloud Disaggregation}
+\label{sec:converged}
+
+\paragraph{Unified 3-Tier \texttt{.inv} Full-Text Sidecar (Stages~4 \& 8).}
+Because $77.1\%$--$83.5\%$ of real log/social vocabulary terms have $df{\le}2$, \texttt{ASTRSI01} encodes postings using a 2-bit tag inside \texttt{BlockFst}: 62-bit inline ($df{\le}2$, zero \texttt{.pst} reads), 128-doc FOR-Delta ($3{\le}df{\le}2048$), and \texttt{RoaringBitmap} ($df{>}2048$). Adding \texttt{.inv} costs only $+2.3\%$ on Bluesky ($3.80\text{ MB}$) while accelerating count-only SQL up to \textbf{16,863$\times$} (\texttt{BGL-FT1}) and hybrid text+\texttt{GROUP BY} SQL \textbf{226$\times$} (\texttt{BGL-FT4}, $1.84\times$ faster than Tantivy).
+
+\paragraph{Six-Family Filter Benchmark \& Persistent \texttt{ASTRFL01} \texttt{.flt} (Stages~9--10).}
+Across 718 zero-false-negative measurements of \texttt{BlockedBloom}, \texttt{SuRF}~\cite{zhang2018surf}, \texttt{Proteus}~\cite{knorr2022proteus}, \texttt{SNARF}~\cite{vaidya2022snarf}, \texttt{GRF}~\cite{wang2024grf}, \texttt{Memento}, and \texttt{Aeris}~\cite{zhang2026aeris}, we confirm no single filter dominates all distributions: \texttt{SNARF} achieves $0.008\%$ FPR on smooth Bluesky timestamps ($160\times$--$216\times$ below \texttt{SuRF-Real}); \texttt{Memento} holds $0.388\%$ on clustered adversarial keys where \texttt{SNARF} ($99.999\%$) and \texttt{SuRF} ($96.65\%$) collapse; \texttt{BlockedBloom} dominates long-prefix strings ($15.4\text{ ns}$, $22\times$ faster than \texttt{SuRF}); \texttt{Aeris} cuts Zipf(1.5) FPR $49.4\times$ below \texttt{Memento}; and \texttt{GRF} collapses 12-run probes to $1.00$/query ($12.7\times$ faster CPU, 0 MVCC false negatives). Productionizing \texttt{BlockedBloom} + \texttt{SNARF} into persistent \texttt{.flt} sidecars ($+1.2\%$--$7.6\%$ disk, $0\%$ build overhead) accelerates local SQL up to \textbf{158.7$\times$} ($99.45\%$ leaves pruned), Cloud S3 up to \textbf{65.5$\times$} ($67\to 1$ GETs), and live BGL MOW HTAP \textbf{4.80$\times$} ($2{,}350\text{ QPS}$).
+
+\paragraph{Cloud S3 Disaggregation \& Selective NVMe Cache (Stage~7).}
+Tested over real AWS SigV4 HTTP against RustFS~v1.0.7, single-GET \texttt{ASTRMT01} bundles cut cold open $85.3\times$ on Bluesky ($43.9\text{ ms}$) and $510\times$ on BGL ($36.6\text{ ms}$). Crucially, \texttt{Megapage}+\texttt{CloudGap} coalescing---neutral on local OS page caches---delivers \textbf{9.08$\times$} speedup on 15-column S3 queries and \textbf{45.4$\times$} speedup (\textbf{62.9$\times$} lower GET bills) on full-document assembly. Under a \texttt{SELECT *} scan storm at $27\%$ NVMe budget, scan-resistant \texttt{Selective} caching preserves $100.0\%$ hit rate ($18.5\text{ ms}$, \$0 S3 GETs) versus naive LRU's $0.0\%$ collapse ($1{,}195\text{ ms}$, \textbf{64.5$\times$} slower), while 1--4 stateless DataFusion readers scale $4.23\times$ (cold) and $3.97\times$ (live MOW commits).
+
+\section{Compaction Arena, Bloom Wars, and \texttt{Leaf-Probe Monkey}}
+\label{sec:arena}
+
+To directly evaluate Luo and Carey's §3.2.4 and §3.6.3 open questions~\cite{luo2020survey} without simulators, Stage~12 implements six real on-disk compaction policies and three Bloom allocators inside \texttt{lsm-engine} (98/98 oracle and reopen parity), and Stage~13 closes the loop inside \amax{}.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{../figures/fig63_stage12_bloom_memory_wars.png}
+  \caption{Stage~12 Bloom memory wars under byte-identical RAM ($2$--$10$ bpk): Monkey cuts uniform zero-result disk reads $2.0\times$--$2.32\times$; ElasticBF cuts skewed reads $3.9\times$--$4.64\times$ and spontaneously rediscovers Monkey under uniform queries.}
+  \label{fig:bloom}
+\end{figure}
+
+\paragraph{Compaction RUM Frontier \& PebblesDB Trap.}
+On \texttt{Uniform-Update}, \texttt{Tiering} ($T{=}10$) cuts WA $2.32\times$ ($5.53\times\to 2.38\times$) at the cost of $1.95\times$ SA and $2.4\times$--$3.5\times$ worse reads, whereas \texttt{Binomial} ($K{=}8$, WA $2.66\times$) and \texttt{Dostoevsky Lazy-Leveling} ($T{=}4$, WA $3.47\times$) anchor the Pareto frontier. On \texttt{Zipf-Skew}, \texttt{Dostoevsky Lazy-Leveling} sweeps \emph{every} metric simultaneously (WA $1.54\times$, SA $1.07\times$, lowest point and range reads). Conversely, \texttt{PebblesDB Guards} achieves the lowest \texttt{Append-Mostly} byte WA ($2.40\times$) but splits \texttt{Uniform-Update} into 457 tiny SSTables ($10\times$ fragmentation), making it the slowest policy in wall-clock write throughput ($17.6\text{k ops/s}$).
+
+\paragraph{Bloom Memory Wars \& Spontaneous Monkey Emergence (Fig.~\ref{fig:bloom}).}
+At byte-identical RAM ($2$--$10$ bpk), \texttt{Monkey}~\cite{dayan2017monkey} slashes uniform zero-result disk reads $2.0\times$--$2.32\times$ ($2.83\to 1.33$ at 2\,bpk Lazy-Leveling). Under Zipf skew at $2$--$4$ bpk, 8-slice \texttt{ElasticBF}~\cite{li2019elasticbf} shuts 69 cold SSTables to $0$ slices and cuts disk reads $3.90\times$--$4.64\times$ vs.\ \texttt{Uniform} ($1.75\times$--$2.56\times$ vs.\ \texttt{Monkey}), converging at 10\,bpk exactly as predicted by~\cite{luo2020survey}. Strikingly, even under \emph{uniform} queries (Fig.~\ref{fig:bloom}A), \texttt{ElasticBF} matches \texttt{Monkey} ($0.937$ vs.\ $0.927$ at 2\,bpk) because upper-level SSTables naturally incur $15\times$ higher probe density, causing heat-greedy allocation to spontaneously rediscover Monkey's level curve.
+
+\paragraph{Theoretical Refinement: \texttt{Leaf-Probe Monkey} for Secondary Columns.}
+Classic PK-Monkey~\cite{dayan2017monkey} assumes each level incurs $r_t$ probes (one SSTable per run). On secondary-column \amax{} \texttt{.flt} filters (\texttt{\$.did}, \texttt{\$.node}), however, a query probes \emph{all} $F_t$ leaves in tier $t$, and Bloom entropy scales with \emph{distinct} keys $U_t$ rather than physical rows. Naively applying PK-Monkey ($r_t{=}1$) starves the 22--56 leaf \texttt{Base} tier to $0.89$--$1.18$ bpk, \emph{increasing} cloud S3 miss GETs by $+6.7\%$ to $+21.0\%$ at $2$--$6$ bpk. Formulating the exact secondary-column objective:
+\begin{equation}
+\min_{\{b_t \ge 0\}} \sum_{t=0}^{L} F_t e^{-b_t (\ln 2)^2} \quad \text{s.t.} \quad \sum_{t=0}^{L} \frac{U_t}{\sum_j U_j} b_t \le \bar{b},
+\label{eq:leafmonkey}
+\end{equation}
+yields optimal inter-tier offsets $b_i^* - b_j^* = (\ln 2)^{-2} \ln\!\big((F_i/U_i)/(F_j/U_j)\big)$. In Stage~13 (Fig.~\ref{fig:closure}), \texttt{Leaf-Probe Monkey} strictly beats both \texttt{Uniform} and \texttt{Naive PK-Monkey} across all five budgets ($2$--$12$ bits/distinct-key), cutting Bluesky S3 miss GETs $-15.8\%$ to $-29.4\%$. Simultaneously, \texttt{Dostoevsky Lazy-Leveling} inside \amax{} achieves a live Bluesky Zipf triple win ($-43.3\%$ WA, $+13.8\%$ writes, $+10.6\%$ live DataFusion SQL QPS), while distinct-key \texttt{ElasticBF} slashes 16-tenant Cloud S3 miss GETs $-76.0\%$ to $-86.6\%$ and cuts mean cloud latency and S3 bills in half ($-48\%$ to $-62\%$).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{../figures/fig64_stage13_schemaless_compaction_and_monkey_flt.png}
+  \caption{Stage~13 full-stack closure in \amax{}: live MOW compaction WA/QPS and \texttt{Leaf-Probe Monkey} fixing \texttt{Naive PK-Monkey}'s secondary-column regression across all budgets.}
+  \label{fig:closure}
+\end{figure}
+
+\section{8.40M-Doc Cross-Engine Evaluation}
+\label{sec:eval}
+
+We evaluate all engines on an Apple M5 (10 cores, 32\,GiB RAM, APFS NVMe) across Bluesky~1M (943,687 docs), \texttt{http\_logs} (2,708,746 docs), and \texttt{BGL} (4,747,963 docs) using identical \texttt{AsciiAlnum [2..64]} tokenization and 100\% exact oracle verification.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\linewidth]{../figures/fig60_stage11_grand_6engine_8t_and_footprint.png}
+  \caption{Stage~11 grand 6-engine showdown across 8.40M real documents: unified disk footprint (A), 8-thread build throughput (B), and 15-query 8-thread warm latency heatmap (C). \amax{} is the sole zero-weakness engine.}
+  \label{fig:grand}
+\end{figure*}
+
+\subsection{Grand 6-Engine Unified Showdown (Stage~11)}
+As shown in Fig.~\ref{fig:grand} and Table~\ref{tab:grand}, \amax{}\texttt{-Unified} (including \texttt{.inv} + \texttt{.flt}) achieves the smallest disk footprint on every corpus ($182.4 / 58.1 / 69.8\text{ MB}$), sweeps \texttt{DuckDB-JSON} 15/15 ($17\times$--$7{,}219\times$), beats static \texttt{DuckDB-Struct} 12/15 in SQL (14/15 Native), and dominates 8-client unified mixed serving ($2.07\times$--$15.1\times$ Tantivy in SQL; $54.6\times$--$100.3\times$ Native; $19.6\times$--$810\times$ DuckDB-Struct). In live multi-core HTAP (4R+1W \& 8R+1W), \amax{}\texttt{-MOW} is the \emph{only} engine meeting 100\% of durable write SLAs across all four cases ($6.4\text{k}$--$8.0\text{k ops/s}$, commit P50 $5.9$--$12.7\text{ ms}$) while Tantivy misses every write SLA ($140$--$174\text{ ms}$ commits).
+
+\begin{table*}[t]
+\centering
+\caption{Stage~11 6-engine unified footprint, 8-client mixed QPS, and live HTAP summary across 8.40M real documents.}
+\label{tab:grand}
+\scriptsize
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Corpus} & \textbf{Metric} & \textbf{\amax{} SQL} & \textbf{\amax{} Native} & \textbf{Tantivy MultiSeg} & \textbf{Tantivy 1Seg} & \textbf{DuckDB Struct} & \textbf{DuckDB JSON} \\
+\midrule
+\multirow{3}{*}{Bluesky (944k)}
+  & Disk Footprint (MB) & \textbf{182.4} & \textbf{182.4} & 290.7 & 270.7 & 366.5 & 347.4 \\
+  & 8C Mixed Serving QPS & \textbf{1,954.4} & \textbf{15,622.6} & 155.8 & 51.8 & 99.8 & 8.0 \\
+  & Live 8R+1W QPS (Write SLA) & \textbf{1,765.9} (6.4k\checkmark) & \textbf{5,922.4} (6.4k\checkmark) & 177.9 (5.3k$\times$) & --- & 71.3 (6.4k\checkmark) & 7.4 (6.2k$\times$) \\
+\midrule
+\multirow{3}{*}{\texttt{http\_logs} (2.71M)}
+  & Disk Footprint (MB) & \textbf{58.1} & \textbf{58.1} & 203.2 & 189.5 & 259.5 & 236.7 \\
+  & 8C Mixed Serving QPS & \textbf{1,134.2} & 577.8 & 548.6 & 559.6 & 1.4 & 0.8 \\
+  & Live 4R+1W QPS (Write SLA) & \textbf{455.0} (8.0k\checkmark) & 361.9 (8.0k\checkmark) & 465.0 (6.6k$\times$) & --- & 2.2 (8.0k\checkmark) & 1.2 (8.0k\checkmark) \\
+\midrule
+\multirow{3}{*}{\texttt{BGL} (4.75M)}
+  & Disk Footprint (MB) & \textbf{69.8} & \textbf{69.8} & 256.8 & 233.1 & 477.1 & 423.9 \\
+  & 8C Mixed Serving QPS & \textbf{659.6} & \textbf{2,392.8} & 43.8 & 11.8 & 3.0 & 0.8 \\
+  & Live 4R+1W QPS (Write SLA) & \textbf{530.8} (8.0k\checkmark) & \textbf{1,219.8} (8.0k\checkmark) & 46.6 (6.6k$\times$) & --- & 1.6 (8.0k\checkmark) & 0.2 (8.0k\checkmark) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{80-Commit Endurance WA and 16-Tenant Showdown (Stage~14)}
+Pitting our Stage~13-armed \amax{}\texttt{-v13} against Tantivy~0.27.0 on three new production battlefields (960 durable commits, 123/123 exact parity, Fig.~\ref{fig:stage14}):
+\begin{itemize}
+  \item \textbf{Endurance Physical WA:} Under 80 unthrottled commits + 8 concurrent readers, Tantivy's \texttt{LogMergePolicy} writes $395.4 / 234.5 / 315.5\text{ MB}$ (\textbf{WA $9.58\times / 9.46\times / 12.90\times$}, commit P99 $769$--$1{,}634\text{ ms}$). \amax{}\texttt{-v13} (\texttt{Lazy-Leveling}/\texttt{Binomial}) writes only $40.6$--$43.0 / 4.86$--$5.13 / 5.97$--$6.30\text{ MB}$ (\textbf{WA $0.20\times$--$1.04\times$, $9.2\times$--$52.9\times$ less SSD wear}), runs $12.0\times$--$12.9\times$ faster writes ($18.5\text{k}$--$43.5\text{k ops/s}$), and delivers $22\times$--$113\times$ higher Bluesky/BGL live 8-reader QPS.
+  \item \textbf{16-Tenant Tight-RAM Showdown (48 vs.\ 48 Indexes):} Across all 8.40M docs split into 16 tenants/corpus, \amax{}\texttt{-v13} uses $1.52\times$--$3.32\times$ less disk and $264\times$--$313\times$ less active filter metadata ($0.28$--$0.42\text{ MB}$ vs.\ $72.6$--$132.2\text{ MB}$), sweeps all three corpora in 8C Zipf-skewed mixed SQL ($20.3\times$ Bluesky, $1.11\times$ \texttt{http\_logs}, $32.1\times$ BGL; $116\times$--$120\times$ Native), and cuts Cloud S3 point-miss GETs $-64.9\%$ to $-82.5\%$.
+  \item \textbf{Honest Rival Strongholds:} DuckDB-JSON leads raw unindexed string ingest; DuckDB-Struct leads pure numeric scan \texttt{H5} ($1.51\text{ ms}$ vs.\ SQL $4.01\text{ ms}$); Tantivy leads \texttt{http\_logs} post-churn mixed QPS ($776$ vs.\ $576\text{ QPS}$), lazy 16-tenant mmap cold open ($3.8$--$4.3$ vs.\ $9.2$--$11.1\text{ ms}$), and resident mmap FST pure point misses ($6.0\text{M QPS}$ at $264\times$--$313\times$ metadata cost).
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{../figures/fig66_stage14_htap_endurance_and_8c_qps.png}
+  \caption{Stage~14 80-commit live HTAP endurance (A--B: $9.2\times$--$52.9\times$ lower physical WA and $12\times$ faster writes vs.\ Tantivy) and post-churn multi-component 8C serving (C--D).}
+  \label{fig:stage14}
+\end{figure}
+
+\section{Empirical Laws and Limitations}
+\label{sec:laws}
+
+Our 14-stage study distills ten actionable laws: (1)~convergence is asymmetric---columnar LSM absorbs search cheaply ($+1.2\%$--$7.6\%$), not vice versa; (2)~MOW \texttt{MutableBitmap} is the make-or-break boundary for columnar HTAP ($41\times$ read leap); (3)~schemaless JSON requires \emph{both} frequency-ranked promotion and 64-bucket binary overflow; (4)~secondary-column filters require \texttt{Leaf-Probe Monkey}, never naive PK-Monkey; (5)~filter budgets must be denominated in \emph{distinct keys}, unlocking $65\%$--$87\%$ \texttt{ElasticBF} S3 savings; (6)~local-neutral \texttt{Megapage} coalescing becomes a $45\times$ cloud S3 weapon; (7)~small-file fragmentation invalidates naive WA formulas (\texttt{PebblesDB}); (8)~\texttt{Dostoevsky Lazy-Leveling} is the ideal default for wide columnar HTAP; (9)~zero-boxing and dictionary-direct execution govern warm analytics; and (10)~lock-free snapshots and sharded decoded caches govern multi-core scaling.
+
+\paragraph{Limitations.}
+Current boundaries include single-node transaction scope (distributed Raft/2PC left to future work), deterministic metered S3 latency modeling in Stages~13--14 (complementing live RustFS HTTP in Stage~7), absence of BM25/Block-Max WAND/phrase positions, and long-text/vector workloads (deferred to Stage~15).
+
+\section{Conclusion}
+\label{sec:conc}
+
+\sys{} demonstrates empirically over 8.40M real documents that a unified schemaless columnar LSM-tree---combining 64-bucket \texttt{SharedData}, MOW bitmaps, 3-tier \texttt{.inv}, persistent \texttt{.flt}, \texttt{Dostoevsky Lazy-Leveling}, \texttt{Leaf-Probe Monkey}, \texttt{ElasticBF}, and cloud-aware NVMe caching---breaks the long-standing HTAP--Search--Cloud trilemma on a single compact on-disk representation. All code, 67 figures, raw CSVs, and 164 tests are open-sourced at \url{https://github.com/likun666661/asterix-lsm}.
+
+\balance
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
