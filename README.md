@@ -495,10 +495,29 @@ Implementing **6 real on-disk compaction policies** (`Leveling` [`RoundRobin`/`M
 
 ---
 
+### Stage 13 — Closing the Loop: `Dostoevsky Lazy-Leveling`, `Binomial`, `Leaf-Probe Monkey` & Cloud Multi-Tenant `ElasticBF` Inside `ASTRSC05` + DataFusion 56.0 SQL + Cloud S3
+👉 Full architecture, theoretical discovery (`Leaf-Probe Monkey` vs `Naive PK-Monkey`), 2 publication figures (`fig64`–`fig65`), and end-to-end cloud benchmarks: **[docs/stage13-closure-deep-dive-report.md](docs/stage13-closure-deep-dive-report.md)**
+
+Closing the loop from Stage 12 directly into our flagship schemaless HTAP engine (**zero new deps in `lsm-engine`**, zero `ASTRSC01–05` `.amax` / `.inv` wire changes, **`159 passed, 0 failed`**, `100% exact_parity` & `reopen_parity`, `0 B` confiscated cache leaked):
+
+- **Exp 1 — Live MOW `ASTRSC05` Compaction (`4` Concurrent DataFusion 56.0 SQL Readers + `.inv` + `.flt`)**:
+  - **`Bluesky Zipf HTAP` (`60%` hot updates)**: **`Dostoevsky Lazy-Leveling`** achieves a **triple win** — slashes WA **`-43.3%`** (`2.47× -> 1.40×`, compacted bytes **`2.14×`** lower `42.1 -> 19.7 MB`), boosts durable writes **`+13.8%`** (`5,776 -> 6,571 ops/s`), AND lifts live DataFusion 56.0 SQL read QPS **`+10.6%`** (`2,035 -> 2,252 QPS`, `P50 1.53 -> 1.30 ms`)!
+  - **`Bluesky Uniform` & `http_logs Append`**: **`Dostoevsky Lazy-Leveling`** & **`Binomial (K=6)`** cut WA **`-51.1% to -56.5%`** (compacted bytes **`2.5×–2.9×` lower**), while MOW `MutableBitmap` keeps live SQL QPS flat or faster (`Binomial` **`+16.9%`** to `3,224 QPS` on Bluesky Uniform!).
+- **Exp 2 — Secondary-Column `Leaf-Probe Monkey` Discovery (`2–12` bits/distinct-key, Exact Byte-Matched `.flt` RAM)**:
+  - Proves empirically why blindly copying **`Naive PK-Monkey`** (`probes = runs`) to secondary-column `.flt` filters **backfires** (`+6.7%` to `+21.0%` WORSE S3 GETs on Bluesky & BGL at `2–6 bpk` by starving the 22–56 leaf `Base` tier!).
+  - Fixing the Lagrange objective to true leaf probes (**`Leaf-Probe Monkey`**: `probes = leaves`, `weights = distinct_keys`) **strictly beats BOTH `Uniform` AND `Naive PK-Monkey` across all 5 budgets on both corpora** — slashing Bluesky Cloud S3 point-miss GETs by **`-15.8% to -29.4%`** (`2 bpk`: `14.60 -> 12.06`, `P50 286.7 -> 228.2 ms`; `6 bpk`: `P50 40.4 -> 20.8 ms`; `8 bpk`: `P50 20.09 -> 0.022 ms`!).
+- **Exp 3 — Cloud Multi-Tenant 16-Partition `ElasticBF .flt` over DataFusion 56.0 SQL (`S3-Standard 20 ms`, `http_logs` & `BGL` `1.60M` Docs Each)**:
+  - Under Zipf tenant skew and byte-identical tight RAM (`2–4` bits/distinct-key), **`ElasticBF`** shuts cold tenants down to **`0.00` slices (`0 B` RAM)** and boosts hot tenants to `5.9–8.9 bpk` — slashing **point-miss S3 GETs by `-76.0% to -86.6%` (`4.16×–7.48×` fewer!!)** and cutting **end-to-end Total S3 GETs, API Cost (`$/1M`), and Mean Cloud Latency in HALF**: **`http_logs` `2 bpk`** `69.16 -> 26.15 ms` (`-62.2%`, `$1.363 -> $0.515 / 1M`), **`BGL` `2 bpk`** `47.41 -> 23.38 ms` (`-50.7%`, `$0.931 -> $0.459 / 1M`), while converging cleanly at `10 bpk`!
+
+![Stage 13 (Part 1): Schemaless MOW Compaction & Multi-Component Leaf-Probe Monkey](docs/figures/fig64_stage13_schemaless_compaction_and_monkey_flt.png)
+![Stage 13 (Part 2): Cloud Multi-Tenant ElasticBF Leaf Filters Under Shared RAM](docs/figures/fig65_stage13_cloud_multitenant_elastic_flt.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (151 offline tests + 1 live RustFS S3 SigV4 integration test)
+# Run full workspace tests (159 offline tests + 1 live RustFS S3 SigV4 integration test)
 cargo test --workspace
 
 # Strict lint check
@@ -588,11 +607,16 @@ target/release/lsm-schemaless-bench stage11 bench-data/jsonbench-run bench-data/
 uv run --offline --with 'duckdb==2.0.1' scripts/run_duckdb_stage11_grand.py
 uv run --offline --with matplotlib --with numpy scripts/plot_stage11_grand_figures.py
 
-# Run Stage 12: LSM Compaction RUM Pareto Arena & Bloom Memory Wars (63 figures total after plotting)
+# Run Stage 12: LSM Compaction RUM Pareto Arena & Bloom Memory Wars
 cargo run --release --offline --locked -p lsm-bench --bin stage12_arena -- --out-dir docs
 uv run --offline --with matplotlib --with numpy scripts/plot_stage12_arena_figures.py --in-dir docs --out-dir docs/figures
 
-# Regenerate all 63 publication figures (300 DPI)
+# Run Stage 13: Schemaless ASTRSC05 Compaction + Leaf-Probe Monkey & Cloud Multi-Tenant ElasticBF (65 figures total)
+cargo build --offline --locked --release -p lsm-schemaless-bench
+target/release/lsm-schemaless-bench stage13 bench-data/jsonbench-run bench-data/stage6-work
+uv run --offline --with matplotlib --with numpy scripts/plot_stage13_closure_figures.py --in-dir docs --out-dir docs/figures
+
+# Regenerate all 65 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -649,6 +673,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 10 (Persistent Per-Leaf Column Filters `ASTRFL01` `.flt`: `BlockedBloom` + `SNARF` Across `ASTRSC05`, DataFusion 56.0 SQL, Cloud S3 & MOW Live HTAP)**: [SPEC-STAGE10-PERSISTENT-LEAF-FILTERS.md](SPEC-STAGE10-PERSISTENT-LEAF-FILTERS.md) · [Deep-Dive Report (CN)](docs/stage10-leaf-filters-deep-dive-report.md) · [Raw Report & EXPLAIN](docs/stage10-leaf-filters-raw-report.md) · [Footprint CSV](docs/stage10-leaf-filter-footprint.csv) · [SQL E2E CSV](docs/stage10-leaf-filter-sql-e2e.csv) · [Live HTAP CSV](docs/stage10-leaf-filter-live-htap.csv)
 - **Stage 11 (Ultimate Grand 6-Engine Multi-Core Unified Showdown — `8.40M` Real Docs: `ASTRSC05-Unified` vs. `Tantivy 0.27.0` vs. `DuckDB 2.0.1`)**: [SPEC-STAGE11-GRAND-UNIFIED-SHOWDOWN.md](SPEC-STAGE11-GRAND-UNIFIED-SHOWDOWN.md) · [Deep-Dive Report (CN)](docs/stage11-grand-unified-showdown-report.md) · [Raw Report](docs/stage11-grand-showdown-raw-report.md) · [Footprint CSV](docs/stage11-grand-footprint.csv) · [8T Latency CSV](docs/stage11-grand-8t-latency.csv) · [8C QPS CSV](docs/stage11-grand-8c-qps.csv) · [Live HTAP CSV](docs/stage11-grand-live-htap.csv)
 - **Stage 12 (LSM-Tree Survey Arena — Compaction RUM Pareto Frontier & Bloom Memory Wars)**: [SPEC-STAGE12-LSM-ARENA.md](SPEC-STAGE12-LSM-ARENA.md) · [Deep-Dive Report (CN)](docs/stage12-lsm-arena-report.md) · [Raw Report](docs/stage12-arena-raw-report.md) · [Compaction RUM CSV](docs/stage12-compaction-rum.csv) · [Bloom Wars CSV](docs/stage12-bloom-wars.csv) · [Monkey Levels CSV](docs/stage12-monkey-levels.csv) · [ElasticBF Slices CSV](docs/stage12-elastic-slices.csv) · [Combo Synergy CSV](docs/stage12-combo-synergy.csv)
+- **Stage 13 (Closing the Loop — `Dostoevsky Lazy-Leveling`, `Binomial`, `Leaf-Probe Monkey` & Cloud Multi-Tenant `ElasticBF` Inside `ASTRSC05` + DataFusion 56.0 SQL + Cloud S3)**: [SPEC-STAGE13-SCHEMALESS-COMPACTION-FILTER-LOOP.md](SPEC-STAGE13-SCHEMALESS-COMPACTION-FILTER-LOOP.md) · [Deep-Dive Report (CN)](docs/stage13-closure-deep-dive-report.md) · [Raw Report](docs/stage13-closure-raw-report.md) · [Compaction CSV](docs/stage13-schemaless-compaction.csv) · [Monkey Cloud CSV](docs/stage13-monkey-flt-cloud.csv) · [Monkey Levels CSV](docs/stage13-monkey-flt-levels.csv) · [Cloud ElasticBF CSV](docs/stage13-cloud-elastic-multitenant.csv) · [ElasticBF Slices CSV](docs/stage13-cloud-elastic-slices.csv)
 
 ## Roadmap
 
@@ -667,4 +692,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 10**: **Persistent Per-Leaf Column Filters (`ASTRFL01` `.flt`: `BlockedBloom` + `SNARF`) Across `ASTRSC05`, DataFusion 56.0 SQL, Cloud S3 & MOW Live HTAP** — `+1.2%–7.6%` footprint (`0.54–3.49 MB`), `0%` 8T build overhead, up to **`158.7×`** local DataFusion SQL speedup (`99.45%` leaves pruned), **`65.5×`** Cloud `S3-Standard` speedup (`67 -> 1` S3 GETs!), Stage 8 `BGL-FT5` hybrid bypass (`2.65×` faster, 0% regression), and **`4.80×` BGL / `2.23×` Bluesky** MOW live HTAP QPS leap (`2,350 / 3,003 QPS` at `38.1k–38.5k` durable ops/s!)
 - [x] **Stage 11**: **Ultimate Grand 6-Engine Multi-Core Unified Showdown (`8.40M` Real Docs: `ASTRSC05-Unified` vs. `Tantivy 0.27.0` vs. `DuckDB 2.0.1`)** — #1 smallest footprint across all 3 corpora (`182.4` / `58.1` / `69.8 MB`, up to `6.83×` smaller than DuckDB & `3.68×` smaller than Tantivy), 15/15 zero-weakness 8T latency (sweeping `DuckDB-JSON` `15/15` & beating `DuckDB-Struct` `12/15` in SQL / `14/15` in Native!), **8-client unified mixed QPS sweep** (`1,954` SQL / `15,623` Native Bluesky = `12.5×–100×` Tantivy; `1,134` SQL `http_logs` = `2.07×` Tantivy / `810×` DuckDB; `660` SQL / `2,393` Native BGL = `15.1×–54.6×` Tantivy / `220×–798×` DuckDB!), and **ONLY engine meeting 100% durable write SLA across all 4 live HTAP cases while delivering `10×–33×` Tantivy & `25×–762×` DuckDB read QPS!**
 - [x] **Stage 12**: **LSM-Tree Survey Arena — Compaction RUM Pareto Frontier & Bloom Memory Wars (`crates/lsm-engine`, `crates/lsm-bench`)** — 6 real on-disk compaction policies (`Leveling`, `Tiering`, **Dostoevsky** `LazyLeveling` & `FluidLsm(K,Z)`, **PebblesDB** `PebblesGuards`, **Mathieu** `Binomial`) + 3 Bloom allocators (`Uniform`, **Monkey** exact Lagrange optimizer, **ElasticBF** 8-slice heat-adaptive controller) inside `lsm-engine` (`0` new deps, `98/98` exact-oracle & reopen parity): **`Dostoevsky Lazy-Leveling`** sweeps every metric on Zipf skew (`WA -20.3%`, `SA 1.07×`), **`Monkey`** slashes zero-result disk reads **`2.0×–2.32×`** at byte-identical RAM (`2–10 bpk`), **`ElasticBF`** slashes tight-memory skewed reads **`3.90×–4.64×`** (spontaneously rediscovering Monkey under uniform queries!), and **`Dostoevsky + Monkey`** cuts WA **`-34.3%`** & compactions **`-60.9%`** vs RocksDB defaults!
-- [ ] **Stage 13**: LSM Survey Arena Part 2 (`TRIAD` hot/cold MemTable + `Accordion` in-memory compaction + `WiscKey` vs `HashKV` vLog GC cliff, or `LSbM-tree` / `bLSM` compaction cache-thrashing & tail-latency timeline) & Multi-Tenant Cloud Governance
+- [x] **Stage 13**: **Closing the Loop — `Dostoevsky Lazy-Leveling`, `Binomial`, `Leaf-Probe Monkey` & Cloud Multi-Tenant `ElasticBF` Inside `ASTRSC05` + DataFusion 56.0 SQL + Cloud S3** — live MOW HTAP WA cut **`-43.3% to -56.5%`** (compacted bytes `2.1×–2.9×` lower; Bluesky Zipf triple win: `-43.3%` WA, `+13.8%` writes, `+10.6%` live DataFusion SQL QPS!), exact **`Leaf-Probe Monkey`** fixing naive PK-Monkey's secondary-column backfire (`-15.8% to -29.4%` Bluesky S3 miss GETs across all 5 budgets!), and **`ElasticBF`** slashing 16-tenant Cloud S3 point-miss GETs **`-76.0% to -86.6%` (`4.2×–7.5×`)** and cutting total S3 GETs, API costs & mean cloud latency **`-48% to -62%`** at identical tight RAM!
+- [ ] **Stage 14**: LSM Survey Arena Part 2 (`TRIAD` hot/cold MemTable + `Accordion` in-memory compaction + `WiscKey` vs `HashKV` vLog GC cliff, or `LSbM-tree` / `bLSM` compaction cache-thrashing & tail-latency timeline) & Time-Partitioned TWCS Log TTL
