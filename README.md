@@ -514,10 +514,32 @@ Closing the loop from Stage 12 directly into our flagship schemaless HTAP engine
 
 ---
 
+### Stage 14 — Revenge Rematch: Stage 13 Fully-Armed `ASTRSC05-v13` vs. `Tantivy 0.27.0` Across All `8.40M` Real Docs on 3 New Production Battlefields
+👉 Full endurance WA accounting, post-churn 8C serving matrix, 16-tenant tight-RAM showdown, and 2 publication figures (`fig66`–`fig67`): **[docs/stage14-v13-vs-tantivy-report.md](docs/stage14-v13-vs-tantivy-report.md)**
+
+Pitting our Stage 13 fully-armed **`ASTRSC05-v13`** (`Dostoevsky Lazy-Leveling` / `Binomial K=6` + `Leaf-Probe Monkey` + `ElasticBF` + `.inv` + `.flt` + MOW + DataFusion 56.0 SQL) against fair-tokenized **`Tantivy 0.27.0`** across all `8,400,396` real documents (`Bluesky 1M`, `http_logs 2.71M`, `BGL 4.75M`) on **three production dimensions Stage 11 never tested** (`123/123` exact parity, `12/12` reopen parity, `960` durable commits, `0 B` cache leaked, `164 passed, 0 failed`):
+
+- **Arena 1 — Sustained 80-Commit Live HTAP Endurance & Real Physical Write Amplification (`8` Concurrent Mixed Readers)**:
+  - **`Bluesky 1M` (`80k` Zipf mutations)**: `Tantivy` writes **`395.4 MB` (`WA = 9.58×`)** at `1,485 ops/s` (`commit P50 631 ms`, `P99 1,634 ms`) and `83.2 QPS`; **`ASTRSC05-v13` (`Lazy-Leveling` / `Binomial`)** writes only **`40.6–43.0 MB` (`WA = 0.98×–1.04×` — `9.2×–9.7×` LESS SSD wear!)** at **`17.7k–19.1k ops/s` (`12.5×–12.9×` faster, `commit P50 40–50 ms`)** and **`1,846–1,951 QPS` SQL / `9,385 QPS` Native (`22×–113×` Tantivy!)**.
+  - **`http_logs` 2.71M & `BGL` 4.75M (`160k` mutations each)**: `Tantivy` writes **`234.5–315.5 MB` (`WA = 9.46×–12.90×`)** at `3.4k ops/s`; **`ASTRSC05-v13`** writes only **`4.86–6.30 MB` (`WA = 0.20×–0.26×` — `46×–53×` LESS disk writes!!)** at **`41.2k–43.5k ops/s` (`12.2×–12.6×` faster)**, crushing Tantivy on `BGL` live reads **`23.8×–67.8×`** (`738` SQL / `2,104` Native vs `31.0 QPS`, `P95 13.6 vs 1,859 ms`!) while Tantivy edges live reads on `http_logs` (`756` vs `502–604 QPS`).
+- **Arena 2 — Post-Churn Multi-Component 8-Client Unified Mixed Serving (`Leaf-Probe Monkey .flt` vs Post-Churn `MultiSeg` & Force-Merged `1Seg`)**:
+  - **`Bluesky`**: **`2,007–2,057 QPS` SQL / `8,754 QPS` Native** vs `Tantivy 53.4` (`MultiSeg`) / `47.2` (`1Seg`) = **`38×–164×` faster**!
+  - **`BGL`**: **`700–726 QPS` SQL / `1,932 QPS` Native** vs `Tantivy 13.4` (`MultiSeg` & `1Seg`, `L5 3,309–3,911 ms`!) = **`54×–144×` faster**!
+  - **`http_logs`**: `Tantivy` edges `776` vs `509–576 QPS` on `H5` while `ASTRSC05-v13` still wins `H2` time range **`68×`** at **`2.31×` smaller disk**.
+- **Arena 3 — 16-Tenant Tight-Memory Showdown Across ALL `8.40M` Real Docs (`48` `ASTRSC05` vs `48` `Tantivy` Tenant Indexes)**:
+  - **Footprint & Metadata**: `ASTRSC05-v13` is **`1.52×–3.32×` smaller on disk** (`225 / 66 / 96 MB` vs `342 / 218 / 302 MB`) with **`0.28–0.42 MB` active `ElasticBF` `.flt` RAM** vs `72.6–132.2 MB` Tantivy index metadata (**`264×–313×` smaller**)!
+  - **8C Skewed Multi-Tenant Mixed QPS**: `ASTRSC05-v13` sweeps **all 3 corpora in DataFusion SQL** — **Bluesky `20,452` SQL / `120,915` Native (`20.3× / 120×` Tantivy `1,008`)**, **`http_logs` `13,174` SQL (`1.11×` Tantivy `11,828`, `1.84×` lower P95!)**, and **BGL `6,999` SQL / `25,435` Native (`32.1× / 116.5×` Tantivy `218`)** *(while Tantivy leads lazy 16-dir cold open `3.8–4.3 ms` vs `9.2–11.1 ms` and local mmap FST pure point misses `6.0M QPS`)*.
+  - **16-Tenant Cloud `S3-Standard (20 ms)` (`ElasticBF` vs `Uniform`, `2 & 4 bpk`)**: Cuts point-miss S3 GETs **`-64.9% to -82.5%` (`2.85×–5.72×`)** and mean cloud latency **`1.82×–3.14×`** across ALL 3 corpora!
+
+![Stage 14 (Part 1): Sustained 80-Commit Live HTAP Endurance & Post-Churn 8C Serving](docs/figures/fig66_stage14_htap_endurance_and_8c_qps.png)
+![Stage 14 (Part 2): 16-Tenant Tight-Memory Local & Cloud S3 Showdown](docs/figures/fig67_stage14_16tenant_tight_ram_showdown.png)
+
+---
+
 ## Quick Start
 
 ```bash
-# Run full workspace tests (159 offline tests + 1 live RustFS S3 SigV4 integration test)
+# Run full workspace tests (164 offline tests + 1 live RustFS S3 SigV4 integration test)
 cargo test --workspace
 
 # Strict lint check
@@ -611,12 +633,17 @@ uv run --offline --with matplotlib --with numpy scripts/plot_stage11_grand_figur
 cargo run --release --offline --locked -p lsm-bench --bin stage12_arena -- --out-dir docs
 uv run --offline --with matplotlib --with numpy scripts/plot_stage12_arena_figures.py --in-dir docs --out-dir docs/figures
 
-# Run Stage 13: Schemaless ASTRSC05 Compaction + Leaf-Probe Monkey & Cloud Multi-Tenant ElasticBF (65 figures total)
+# Run Stage 13: Schemaless ASTRSC05 Compaction + Leaf-Probe Monkey & Cloud Multi-Tenant ElasticBF
 cargo build --offline --locked --release -p lsm-schemaless-bench
 target/release/lsm-schemaless-bench stage13 bench-data/jsonbench-run bench-data/stage6-work
 uv run --offline --with matplotlib --with numpy scripts/plot_stage13_closure_figures.py --in-dir docs --out-dir docs/figures
 
-# Regenerate all 65 publication figures (300 DPI)
+# Run Stage 14: Stage 13 Fully-Armed ASTRSC05-v13 vs. Tantivy 0.27.0 Across 8.40M Docs (67 figures total)
+cargo build --offline --locked --release -p lsm-schemaless-bench
+target/release/lsm-schemaless-bench stage14 bench-data/jsonbench-run bench-data/stage6-work
+uv run --offline --with matplotlib --with numpy scripts/plot_stage14_v13_vs_tantivy_figures.py --in-dir docs --out-dir docs/figures
+
+# Regenerate all 67 publication figures (300 DPI)
 uv run --with matplotlib --with numpy scripts/plot_figures.py
 uv run --with matplotlib --with numpy scripts/plot_stage2_figures.py
 uv run --with matplotlib --with numpy scripts/plot_jsonbench_figures.py
@@ -674,6 +701,7 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - **Stage 11 (Ultimate Grand 6-Engine Multi-Core Unified Showdown — `8.40M` Real Docs: `ASTRSC05-Unified` vs. `Tantivy 0.27.0` vs. `DuckDB 2.0.1`)**: [SPEC-STAGE11-GRAND-UNIFIED-SHOWDOWN.md](SPEC-STAGE11-GRAND-UNIFIED-SHOWDOWN.md) · [Deep-Dive Report (CN)](docs/stage11-grand-unified-showdown-report.md) · [Raw Report](docs/stage11-grand-showdown-raw-report.md) · [Footprint CSV](docs/stage11-grand-footprint.csv) · [8T Latency CSV](docs/stage11-grand-8t-latency.csv) · [8C QPS CSV](docs/stage11-grand-8c-qps.csv) · [Live HTAP CSV](docs/stage11-grand-live-htap.csv)
 - **Stage 12 (LSM-Tree Survey Arena — Compaction RUM Pareto Frontier & Bloom Memory Wars)**: [SPEC-STAGE12-LSM-ARENA.md](SPEC-STAGE12-LSM-ARENA.md) · [Deep-Dive Report (CN)](docs/stage12-lsm-arena-report.md) · [Raw Report](docs/stage12-arena-raw-report.md) · [Compaction RUM CSV](docs/stage12-compaction-rum.csv) · [Bloom Wars CSV](docs/stage12-bloom-wars.csv) · [Monkey Levels CSV](docs/stage12-monkey-levels.csv) · [ElasticBF Slices CSV](docs/stage12-elastic-slices.csv) · [Combo Synergy CSV](docs/stage12-combo-synergy.csv)
 - **Stage 13 (Closing the Loop — `Dostoevsky Lazy-Leveling`, `Binomial`, `Leaf-Probe Monkey` & Cloud Multi-Tenant `ElasticBF` Inside `ASTRSC05` + DataFusion 56.0 SQL + Cloud S3)**: [SPEC-STAGE13-SCHEMALESS-COMPACTION-FILTER-LOOP.md](SPEC-STAGE13-SCHEMALESS-COMPACTION-FILTER-LOOP.md) · [Deep-Dive Report (CN)](docs/stage13-closure-deep-dive-report.md) · [Raw Report](docs/stage13-closure-raw-report.md) · [Compaction CSV](docs/stage13-schemaless-compaction.csv) · [Monkey Cloud CSV](docs/stage13-monkey-flt-cloud.csv) · [Monkey Levels CSV](docs/stage13-monkey-flt-levels.csv) · [Cloud ElasticBF CSV](docs/stage13-cloud-elastic-multitenant.csv) · [ElasticBF Slices CSV](docs/stage13-cloud-elastic-slices.csv)
+- **Stage 14 (Revenge Rematch — Stage 13 Fully-Armed `ASTRSC05-v13` vs. `Tantivy 0.27.0` Across `8.40M` Real Docs on Endurance WA, Post-Churn 8C Serving & 16-Tenant Tight RAM)**: [SPEC-STAGE14-V13-VS-TANTIVY-REVENGE.md](SPEC-STAGE14-V13-VS-TANTIVY-REVENGE.md) · [Deep-Dive Report (CN)](docs/stage14-v13-vs-tantivy-report.md) · [Raw Report](docs/stage14-v13-vs-tantivy-raw-report.md) · [HTAP Endurance CSV](docs/stage14-htap-endurance.csv) · [Post-Churn 8C CSV](docs/stage14-8c-mixed-qps.csv) · [16-Tenant Local CSV](docs/stage14-multitenant-tight-ram.csv) · [16-Tenant Cloud S3 CSV](docs/stage14-multitenant-cloud-s3.csv)
 
 ## Roadmap
 
@@ -693,4 +721,5 @@ Reproduce the v1 Row LSM and DuckDB baselines with the benchmark binary from com
 - [x] **Stage 11**: **Ultimate Grand 6-Engine Multi-Core Unified Showdown (`8.40M` Real Docs: `ASTRSC05-Unified` vs. `Tantivy 0.27.0` vs. `DuckDB 2.0.1`)** — #1 smallest footprint across all 3 corpora (`182.4` / `58.1` / `69.8 MB`, up to `6.83×` smaller than DuckDB & `3.68×` smaller than Tantivy), 15/15 zero-weakness 8T latency (sweeping `DuckDB-JSON` `15/15` & beating `DuckDB-Struct` `12/15` in SQL / `14/15` in Native!), **8-client unified mixed QPS sweep** (`1,954` SQL / `15,623` Native Bluesky = `12.5×–100×` Tantivy; `1,134` SQL `http_logs` = `2.07×` Tantivy / `810×` DuckDB; `660` SQL / `2,393` Native BGL = `15.1×–54.6×` Tantivy / `220×–798×` DuckDB!), and **ONLY engine meeting 100% durable write SLA across all 4 live HTAP cases while delivering `10×–33×` Tantivy & `25×–762×` DuckDB read QPS!**
 - [x] **Stage 12**: **LSM-Tree Survey Arena — Compaction RUM Pareto Frontier & Bloom Memory Wars (`crates/lsm-engine`, `crates/lsm-bench`)** — 6 real on-disk compaction policies (`Leveling`, `Tiering`, **Dostoevsky** `LazyLeveling` & `FluidLsm(K,Z)`, **PebblesDB** `PebblesGuards`, **Mathieu** `Binomial`) + 3 Bloom allocators (`Uniform`, **Monkey** exact Lagrange optimizer, **ElasticBF** 8-slice heat-adaptive controller) inside `lsm-engine` (`0` new deps, `98/98` exact-oracle & reopen parity): **`Dostoevsky Lazy-Leveling`** sweeps every metric on Zipf skew (`WA -20.3%`, `SA 1.07×`), **`Monkey`** slashes zero-result disk reads **`2.0×–2.32×`** at byte-identical RAM (`2–10 bpk`), **`ElasticBF`** slashes tight-memory skewed reads **`3.90×–4.64×`** (spontaneously rediscovering Monkey under uniform queries!), and **`Dostoevsky + Monkey`** cuts WA **`-34.3%`** & compactions **`-60.9%`** vs RocksDB defaults!
 - [x] **Stage 13**: **Closing the Loop — `Dostoevsky Lazy-Leveling`, `Binomial`, `Leaf-Probe Monkey` & Cloud Multi-Tenant `ElasticBF` Inside `ASTRSC05` + DataFusion 56.0 SQL + Cloud S3** — live MOW HTAP WA cut **`-43.3% to -56.5%`** (compacted bytes `2.1×–2.9×` lower; Bluesky Zipf triple win: `-43.3%` WA, `+13.8%` writes, `+10.6%` live DataFusion SQL QPS!), exact **`Leaf-Probe Monkey`** fixing naive PK-Monkey's secondary-column backfire (`-15.8% to -29.4%` Bluesky S3 miss GETs across all 5 budgets!), and **`ElasticBF`** slashing 16-tenant Cloud S3 point-miss GETs **`-76.0% to -86.6%` (`4.2×–7.5×`)** and cutting total S3 GETs, API costs & mean cloud latency **`-48% to -62%`** at identical tight RAM!
-- [ ] **Stage 14**: LSM Survey Arena Part 2 (`TRIAD` hot/cold MemTable + `Accordion` in-memory compaction + `WiscKey` vs `HashKV` vLog GC cliff, or `LSbM-tree` / `bLSM` compaction cache-thrashing & tail-latency timeline) & Time-Partitioned TWCS Log TTL
+- [x] **Stage 14**: **Revenge Rematch — Stage 13 Fully-Armed `ASTRSC05-v13` vs. `Tantivy 0.27.0` Across All `8.40M` Real Docs (`960` Durable Commits, `48` Tenant Tables vs. `48` Tantivy Indexes)** — **`9.2×–52.9×` lower real physical Write Amplification** (`0.20×–1.04×` vs Tantivy `9.46×–12.90×`!), **`12.0×–12.9×` faster durable writes** (`18.5k–43.5k` vs `1.5k–3.4k ops/s`), **`22×–164×` higher Bluesky & BGL live/post-churn 8C QPS**, **16-tenant `1.52×–3.32×` smaller disk & `264×–313×` smaller filter metadata** sweeping all 3 corpora in 8C DataFusion SQL (`20.3×` Bluesky, `1.11×` `http_logs`, `32.1×` BGL; `116×–120×` Native!), and **`-64.9% to -82.5%` Cloud S3 miss GET cuts** across all 3 corpora!
+- [ ] **Stage 15**: Cross-Domain Long-Text & Polymorphic Invasion (`GHArchive` + `Wikipedia/HN` long-text vs Tantivy's home turf) & LSM Survey Arena Part 2 (`TRIAD` + `Accordion` + `WiscKey` vs `HashKV` vLog GC cliff)
