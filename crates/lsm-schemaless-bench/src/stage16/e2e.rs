@@ -50,7 +50,11 @@ fn median(mut samples: Vec<f64>) -> f64 {
     (samples[(samples.len() - 1) / 2] + samples[samples.len() / 2]) / 2.
 }
 
-async fn plan(ctx: &SessionContext, sql: &str, threads: usize) -> Result<Arc<dyn ExecutionPlan>> {
+pub(crate) async fn plan(
+    ctx: &SessionContext,
+    sql: &str,
+    threads: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let scan = find_scan(&plan).ok_or("missing schemaless scan")?;
     if scan.output_partitioning().partition_count() != threads {

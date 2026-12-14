@@ -93,10 +93,20 @@ pub(crate) fn build_amax(
     rows: usize,
     leaf_rows: usize,
 ) -> Result<()> {
-    let mut builder = AmaxBuilder::new(path, options(corpus, leaf_rows))?;
+    build_amax_with_options(run, path, corpus, rows, options(corpus, leaf_rows))
+}
+
+pub(crate) fn build_amax_with_options(
+    run: &Path,
+    path: &Path,
+    corpus: Corpus,
+    rows: usize,
+    options: TableOptions,
+) -> Result<()> {
+    let mut builder = AmaxBuilder::new(path, options)?;
     let count = workload::visit(run, corpus, |_, row| builder.add(row))?;
     if rows != count {
-        return Err("wrong ASTRSC05 document count".into());
+        return Err("wrong AMAX document count".into());
     }
     builder.finish()
 }

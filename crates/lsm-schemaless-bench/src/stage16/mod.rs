@@ -1,5 +1,5 @@
 mod arena;
-mod e2e;
+pub(crate) mod e2e;
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -19,15 +19,15 @@ use serde_json::json;
 const ARENA: &str = "stage16-codec-arena.csv";
 const E2E: &str = "stage16-e2e-astrsc06.csv";
 
-struct Options {
-    source: PathBuf,
-    work: PathBuf,
-    out: PathBuf,
-    fixture: bool,
-    samples: usize,
+pub(crate) struct Options {
+    pub(crate) source: PathBuf,
+    pub(crate) work: PathBuf,
+    pub(crate) out: PathBuf,
+    pub(crate) fixture: bool,
+    pub(crate) samples: usize,
 }
 impl Options {
-    fn parse(args: &[OsString]) -> Result<Self> {
+    pub(crate) fn parse(args: &[OsString], stage: &str) -> Result<Self> {
         let mut args = args.iter();
         let (mut source, mut work, mut out, mut samples) = (None, None, None, None);
         let mut fixture = false;
@@ -45,22 +45,23 @@ impl Options {
                 Some("--samples") if samples.is_none() => {
                     samples = Some(value()?.to_string_lossy().parse::<usize>()?)
                 }
-                _ => return Err(format!("unknown or repeated stage16 option {arg:?}").into()),
+                _ => return Err(format!("unknown or repeated {stage} option {arg:?}").into()),
             }
         }
         if samples == Some(0) {
-            return Err("stage16 requires a positive sample count".into());
+            return Err(format!("{stage} requires a positive sample count").into());
         }
         let mut source = source.unwrap_or_else(|| "bench-data".into());
         if !source.join("live-model.csv").is_file() {
             source.push("jsonbench-run");
         }
-        let work = work.unwrap_or_else(|| std::env::temp_dir().join("asterix-stage16-work"));
+        let work =
+            work.unwrap_or_else(|| std::env::temp_dir().join(format!("asterix-{stage}-work")));
         let out = out.unwrap_or_else(|| {
             if fixture {
                 work.join("fixture/results")
             } else {
-                "docs/stage16".into()
+                Path::new("docs").join(stage)
             }
         });
         Ok(Self {
@@ -73,7 +74,11 @@ impl Options {
     }
 }
 
-fn fixture(work: &Path, corpus: Corpus) -> Result<usize> {
+pub(crate) fn fixture(
+    work: &Path,
+    corpus: Corpus,
+    adjust: impl Fn(usize, &mut serde_json::Value),
+) -> Result<usize> {
     let mut out = BufWriter::new(File::create(work.join(corpus.ndjson()))?);
     let rows = 162;
     for i in 0..rows {
@@ -98,6 +103,7 @@ fn fixture(work: &Path, corpus: Corpus) -> Result<usize> {
                 "message": format!("{} event {i}: machine error 0x0639e2e0", if i % 2 == 0 { "INFO" } else { "FATAL" })
             }),
         };
+        adjust(i, &mut doc);
         let time = Field::Time.path(corpus);
         if i % 17 == 0 {
             doc[time] = serde_json::Value::Null;
@@ -131,7 +137,7 @@ fn prepare(options: &Options, corpus: Corpus, scores: &mut Vec<arena::Score>) ->
         .join(corpus.name());
     fs::create_dir_all(&work)?;
     let rows = if options.fixture {
-        fixture(&work, corpus)?
+        fixture(&work, corpus, |_, _| {})?
     } else {
         let n = if corpus == Corpus::HttpLogs {
             181998
@@ -254,7 +260,7 @@ fn prepare(options: &Options, corpus: Corpus, scores: &mut Vec<arena::Score>) ->
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<()> {
-    let options = Options::parse(args)?;
+    let options = Options::parse(args, "stage16")?;
     let mut scores = vec![];
     let mut measurements = vec![];
     for corpus in Corpus::ALL {

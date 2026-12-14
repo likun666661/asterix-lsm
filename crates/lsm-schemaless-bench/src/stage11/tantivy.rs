@@ -32,6 +32,14 @@ pub(crate) struct TextIndex {
 
 impl TextIndex {
     pub(crate) fn create(path: &Path, corpus: Corpus) -> Result<Self> {
+        Self::create_with_raw_text(path, corpus, false)
+    }
+
+    pub(crate) fn create_with_raw_text(
+        path: &Path,
+        corpus: Corpus,
+        raw_text: bool,
+    ) -> Result<Self> {
         fs::create_dir(path)?;
         let mut builder = Schema::builder();
         builder.add_text_field("pk", STRING | STORED);
@@ -45,6 +53,10 @@ impl TextIndex {
                     .set_fieldnorms(false),
             ),
         );
+        // A case-sensitive message prefix needs the original string, not a token.
+        if raw_text {
+            builder.add_text_field("raw_text", STRING);
+        }
         for &field in Field::for_corpus(corpus) {
             if field == Field::Text {
                 continue;
@@ -89,6 +101,12 @@ impl TextIndex {
                 .copied()
                 .filter(|&field| field != Field::Text)
                 .map(|field| Ok((field, schema.get_field(field.name())?)))
+                .chain(
+                    schema
+                        .get_field("raw_text")
+                        .ok()
+                        .map(|f| Ok((Field::Text, f))),
+                )
                 .collect::<tantivy::Result<_>>()?,
         })
     }
@@ -160,6 +178,20 @@ impl TextIndex {
         Ok(())
     }
 
+    pub(crate) fn prefix(&self, field: Field, prefix: &str) -> Box<dyn Search> {
+        // For a printable ASCII prefix, [prefix, successor) is exactly
+        // the contiguous range of matching FST keys, including prefix itself.
+        let mut upper = prefix.to_owned();
+        let last = upper.pop().unwrap();
+        assert!(last.is_ascii_graphic() || last == ' ');
+        upper.push(char::from(last as u8 + 1));
+        let term = |s| Term::from_field_text(self.columns[&field], s);
+        Box::new(tantivy::query::InvertedIndexRangeQuery::new(
+            Bound::Included(term(prefix)),
+            Bound::Excluded(term(&upper)),
+        ))
+    }
+
     pub fn prepare(&self, stmt: &Statement) -> Box<dyn Search> {
         let mut filters: Vec<Box<dyn Search>> = stmt
             .terms
@@ -203,7 +235,16 @@ pub(crate) fn build(
     rows: usize,
     single: bool,
 ) -> Result<usize> {
-    let index = TextIndex::create(path, corpus)?;
+    build_index(run, TextIndex::create(path, corpus)?, rows, single)
+}
+
+pub(crate) fn build_index(
+    run: &Path,
+    index: TextIndex,
+    rows: usize,
+    single: bool,
+) -> Result<usize> {
+    let corpus = index.corpus;
     let mut writer = index.writer(super::THREADS, false)?;
     let count = workload::visit(run, corpus, |_, row| index.add(&writer, &row.pk, row.doc))?;
     writer.commit()?;

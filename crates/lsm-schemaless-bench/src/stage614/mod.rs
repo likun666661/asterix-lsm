@@ -327,6 +327,7 @@ pub(super) fn answer_batches(
                         Ok(match value {
                             ScalarValue::Int64(value) => json!(value),
                             ScalarValue::UInt64(value) => json!(value),
+                            ScalarValue::Float64(Some(value)) if value.is_finite() => json!(value),
                             ScalarValue::Utf8(value)
                             | ScalarValue::Utf8View(value)
                             | ScalarValue::LargeUtf8(value) => json!(value),

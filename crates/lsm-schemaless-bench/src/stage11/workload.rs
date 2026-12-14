@@ -282,7 +282,7 @@ pub(crate) struct Statement {
     pub limit: Option<usize>,
 }
 
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
@@ -551,7 +551,7 @@ pub(crate) fn line(mut out: impl Write, row: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn tokens(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|ch: char| !ch.is_ascii_alphanumeric())
         .filter(|word| (2..=64).contains(&word.len()))
 }
