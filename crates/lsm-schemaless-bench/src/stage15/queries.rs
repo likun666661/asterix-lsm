@@ -1,13 +1,13 @@
 use crate::stage11::workload::Corpus;
 
-pub(super) struct Query {
+pub(crate) struct Query {
     pub name: &'static str,
     pub sql: &'static str,
     pub group_keys: usize,
     pub expects_jit: bool,
 }
 
-pub(super) fn queries(corpus: Corpus) -> &'static [Query; 4] {
+pub(crate) fn queries(corpus: Corpus) -> &'static [Query; 4] {
     match corpus {
         Corpus::Bluesky => &BLUESKY,
         Corpus::HttpLogs => &HTTP_LOGS,

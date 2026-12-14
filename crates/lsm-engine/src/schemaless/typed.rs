@@ -215,6 +215,17 @@ pub struct FlatBytes {
 }
 
 impl FlatBytes {
+    pub(crate) fn from_strings(data: Vec<u8>, offsets: Vec<u32>) -> Result<Self> {
+        let text = std::str::from_utf8(&data).map_err(|_| corrupt("AMAX FSST UTF-8"))?;
+        if offsets
+            .iter()
+            .any(|&at| !text.is_char_boundary(at as usize))
+        {
+            return Err(corrupt("AMAX FSST string boundary"));
+        }
+        Ok(Self { data, offsets })
+    }
+
     pub fn data(&self) -> &[u8] {
         &self.data
     }
@@ -260,7 +271,7 @@ pub struct DictBytes {
     // Same contiguous data/offsets layout as a flat page, indexed by code.
     bytes: FlatBytes,
     pub(crate) codes: Vec<u32>,
-    lookup: Vec<u16>,
+    lookup: Vec<u32>,
 }
 
 impl DictBytes {
@@ -279,13 +290,13 @@ impl DictBytes {
             codes: Vec::new(),
             lookup: vec![0; (len * 2).next_power_of_two()],
         };
-        let mut canonical = [0; 256];
-        for (code, first) in canonical[..len].iter_mut().enumerate() {
+        let mut canonical = vec![0; len];
+        for (code, first) in canonical.iter_mut().enumerate() {
             let slot = dict.slot(dict.bytes.get(code));
             if dict.lookup[slot] == 0 {
-                dict.lookup[slot] = code as u16 + 1;
+                dict.lookup[slot] = code as u32 + 1;
             }
-            *first = u32::from(dict.lookup[slot] - 1);
+            *first = dict.lookup[slot] - 1;
         }
         // The writer emits unique entries. Also accept older/noncanonical
         // dictionaries with equivalent entries and use their first code.
@@ -306,7 +317,7 @@ impl DictBytes {
     }
 
     pub fn find(&self, needle: &[u8]) -> Option<u32> {
-        self.lookup[self.slot(needle)].checked_sub(1).map(u32::from)
+        self.lookup[self.slot(needle)].checked_sub(1)
     }
 
     pub fn len(&self) -> usize {

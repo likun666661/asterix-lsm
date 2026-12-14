@@ -538,6 +538,8 @@ Pitting our Stage 13 fully-armed **`ASTRSC05-v13`** (`Dostoevsky Lazy-Leveling` 
 
 ## Quick Start
 
+See the [Stage 16 codec and benchmark guide](crates/lsm-fastlanes/README.md) for opt-in ASTRSC06 tables, wire layouts and fixture commands.
+
 ```bash
 # Run full workspace tests (164 offline tests + 1 live RustFS S3 SigV4 integration test)
 cargo test --workspace

@@ -1683,6 +1683,7 @@ fn ad_nested_arrays_empty_rows_sparse_unions_and_all_depths() {
             depth + 1,
             Some(VariantTag::Null),
             LevelEncoding::ArrayDelimiter,
+            ValueEncoding::Legacy,
         )
         .unwrap();
         let decoded = codec::decode(
@@ -4119,4 +4120,114 @@ fn cloud_gap_coalescing_reduces_blob_get_range_calls() {
         counts.push(ranges);
     }
     assert_eq!(counts, [3, 2, 1]);
+}
+
+#[test]
+fn stage16_corpus_pages_and_repeated_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    for (time, point, text) in [
+        ("time_us", "did", "collection"),
+        ("timestamp", "clientip", "request"),
+        ("timestamp", "node", "message"),
+    ] {
+        let docs: Vec<_> = (0..2051)
+            .map(|i| {
+                let id = i % 701;
+                let doc = format!(
+                    r#"{{
+                "{time}":{i},
+                "{point}":"addr-{id:04}-long-suffix",
+                "{text}":"body-{i:04}-unique-suffix",
+                "items":["aa","body-{i:04}-unique-suffix"],
+                "big":123456789012345678901234567890
+            }}"#
+                );
+                match i % 31 {
+                    0 => document(i, 1, None),
+                    1 => document(i, 1, Some("{}")),
+                    _ => document(i, 1, Some(&doc)),
+                }
+            })
+            .collect();
+        let build = |mode| {
+            let file = dir.path().join(format!("{point}-{mode:?}.amax"));
+            let mut writer = TableWriter::create_with_options(
+                &file,
+                TableOptions {
+                    value_encoding: mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            writer.append(&docs).unwrap();
+            writer.finish().unwrap();
+            assert_eq!(
+                &std::fs::read(&file).unwrap()[..8],
+                if mode == ValueEncoding::Legacy {
+                    b"ASTRSC05"
+                } else {
+                    b"ASTRSC06"
+                }
+            );
+            Table::open(file, Some(Arc::new(BlockCache::new(4 << 20, 1)))).unwrap()
+        };
+        let old = build(ValueEncoding::Legacy);
+        let new = build(ValueEncoding::FastLanes);
+        let a = &old.leaves()[0];
+        let b = &new.leaves()[0];
+        for (name, kind, encoding) in [
+            (time, VariantTag::Int64, Encoding::FastLanesInt),
+            (point, VariantTag::Str, Encoding::DictFsst12),
+            (text, VariantTag::Str, Encoding::Fsst12Strings),
+        ] {
+            let id = b.zero.typed_variant(&[field(name)], kind).unwrap();
+            let meta = &b.zero.columns[id];
+            assert_eq!(meta.encoding, encoding);
+            // Skip the definition levels. A single length-prefixed stream
+            // must exhaust the CRC-protected body, with no pack() marker.
+            let data = std::fs::read(dir.path().join(format!("{point}-FastLanes.amax"))).unwrap();
+            let at = meta.offset as usize;
+            let mut input = wire::Input(wire::check_crc(&data[at..at + meta.wire_size]).unwrap());
+            let (raw, wire) = b.column_structure_bytes(id).unwrap();
+            input.len().unwrap();
+            input.take(wire).unwrap();
+            assert_eq!(input.bytes().unwrap().len(), meta.raw_size - raw);
+            input.finish().unwrap();
+        }
+        for (path, needle) in [
+            (vec![field(point)], "addr-0002-long-suffix"),
+            (vec![field(text)], "body-0002-unique-suffix"),
+            (
+                vec![field("items"), PathStep::Each],
+                "body-0002-unique-suffix",
+            ),
+        ] {
+            for selected in [None, Some([705, 2, 0, 1, 2, 3, 704].as_slice())] {
+                assert_eq!(
+                    a.filter_str_eq_selected(&path, needle, selected).unwrap(),
+                    b.filter_str_eq_selected(&path, needle, selected).unwrap()
+                );
+                for n in [0, 3, 4, 7, needle.len()] {
+                    assert_eq!(
+                        a.filter_str_prefix_selected(&path, &needle[..n], selected)
+                            .unwrap(),
+                        b.filter_str_prefix_selected(&path, &needle[..n], selected)
+                            .unwrap()
+                    );
+                }
+            }
+        }
+        // The predicate reads compressed bytes. Projection must still fault
+        // the decoded column into the cache on its first access.
+        let id = b
+            .zero
+            .typed_variant(&[field(point)], VariantTag::Str)
+            .unwrap();
+        assert!(b.column_bytes_read(id) > 0);
+        b.reset_read_stats();
+        b.read_column(id).unwrap();
+        assert_eq!(b.column_bytes_read(id), b.zero.columns[id].wire_size as u64);
+        let rows: Vec<_> = (0..docs.len()).collect();
+        assert_eq!(a.assemble(&rows).unwrap(), b.assemble(&rows).unwrap());
+    }
 }

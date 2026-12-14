@@ -37,7 +37,7 @@ pub use typed::{CellRef, DictBytes, FlatBytes, TypedColumn, TypedValues};
 
 pub use assemble::{Projection, ScalarProjection};
 pub use blob::{BlobStore, LocalFsBlobStore, NvmeCachePolicy, NvmeCacheStats, NvmeColumnCache};
-pub use codec::{Encoding, LevelEncoding};
+pub use codec::{Encoding, LevelEncoding, ValueEncoding};
 pub use distinct::ExactStringSet;
 pub use format::{
     CloudReadOptions, CoalesceMode, ColumnMeta, DEFAULT_MAX_LEAF_ROWS, Leaf, LookupHit,

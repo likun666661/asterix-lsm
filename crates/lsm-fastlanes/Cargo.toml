@@ -1,0 +1,16 @@
+[package]
+name = "lsm-fastlanes"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["arrow"]
+arrow = ["dep:arrow-array", "dep:arrow-buffer"]
+
+[dependencies]
+arrow-array = { version = "60.2.0", optional = true }
+arrow-buffer = { version = "60.2.0", optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

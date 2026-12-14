@@ -47,6 +47,10 @@ pub(super) enum PushedPredicate {
         path: Vec<PathStep>,
         value: String,
     },
+    StrPrefix {
+        path: Vec<PathStep>,
+        value: String,
+    },
     StrNonEmpty {
         path: Vec<PathStep>,
     },
@@ -85,6 +89,22 @@ impl PushedPredicate {
         match expr {
             Expr::Column(_) => boolean(virtual_path(expr)?),
             Expr::IsTrue(expr) => boolean(virtual_path(expr)?),
+            Expr::Like(like)
+                if !like.negated && !like.case_insensitive && like.escape_char.is_none() =>
+            {
+                let json = virtual_path(&like.expr)?;
+                let value = string_literal(&like.pattern)?.strip_suffix('%')?;
+                if json.kind != JsonExtractKind::Str
+                    || json.path.contains(&PathStep::Each)
+                    || value.contains(['%', '_', '\\'])
+                {
+                    return None;
+                }
+                Some(Self::StrPrefix {
+                    path: json.path.clone(),
+                    value: value.to_owned(),
+                })
+            }
             Expr::Between(expr) if !expr.negated => {
                 let json = virtual_path(&expr.expr)?;
                 (json.kind == JsonExtractKind::Int && !json.path.contains(&PathStep::Each))
@@ -178,6 +198,7 @@ impl PushedPredicate {
         let path = match self {
             Self::Int64Range { path, .. }
             | Self::StrEq { path, .. }
+            | Self::StrPrefix { path, .. }
             | Self::StrNonEmpty { path }
             | Self::StrContains { path, .. } => path,
             Self::TextMatch { path, query } => {
@@ -194,6 +215,7 @@ impl PushedPredicate {
                     Self::StrEq { value, .. } | Self::StrContains { value, .. },
                     JsonValue::Str(item),
                 ) => item == value,
+                (Self::StrPrefix { value, .. }, JsonValue::Str(item)) => item.starts_with(value),
                 (Self::StrNonEmpty { .. }, JsonValue::Str(item)) => !item.is_empty(),
                 _ => false,
             };
@@ -209,7 +231,7 @@ impl PushedPredicate {
             Self::StrEq { path, value } | Self::StrContains { path, value } => {
                 leaf.zero.may_contain_str(path, value)
             }
-            Self::StrNonEmpty { .. } | Self::TextMatch { .. } => true,
+            Self::StrPrefix { .. } | Self::StrNonEmpty { .. } | Self::TextMatch { .. } => true,
         }
     }
 
@@ -221,7 +243,7 @@ impl PushedPredicate {
             Self::StrEq { path, value } | Self::StrContains { path, value } => {
                 table.may_contain_str_leaf(leaf, path, value)
             }
-            Self::StrNonEmpty { .. } | Self::TextMatch { .. } => true,
+            Self::StrPrefix { .. } | Self::StrNonEmpty { .. } | Self::TextMatch { .. } => true,
         }
     }
 
@@ -239,6 +261,9 @@ impl PushedPredicate {
             }
             Self::StrEq { path, value } | Self::StrContains { path, value } => {
                 leaf.filter_str_eq_selected(path, value, selected)
+            }
+            Self::StrPrefix { path, value } => {
+                leaf.filter_str_prefix_selected(path, value, selected)
             }
             Self::StrNonEmpty { path } => leaf.filter_str_nonempty_selected(path, selected),
             Self::TextMatch { path, query } => leaf.filter_text_selected(path, query, selected),

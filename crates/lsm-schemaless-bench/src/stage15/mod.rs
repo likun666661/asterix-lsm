@@ -1,4 +1,4 @@
-mod queries;
+pub(crate) mod queries;
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -282,7 +282,7 @@ async fn measure(
     })
 }
 
-fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
+pub(crate) fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
     if plan.is::<SchemalessScanExec>() {
         return Some(plan);
     }
@@ -318,7 +318,7 @@ fn sorted_rows(batches: &[RecordBatch], keys: usize) -> Result<Vec<Vec<ScalarVal
     Ok(rows)
 }
 
-fn verify(native: &[RecordBatch], jit: &[RecordBatch], keys: usize) -> Result<()> {
+pub(crate) fn verify(native: &[RecordBatch], jit: &[RecordBatch], keys: usize) -> Result<()> {
     let native = sorted_rows(native, keys)?;
     let jit = sorted_rows(jit, keys)?;
     if native.len() != jit.len() {

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+lsm-fastlanes = { path = "../lsm-fastlanes", default-features = false }
 crc32fast = "1.4"
 fst = "0.4"
 roaring = "0.11"

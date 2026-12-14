@@ -17,6 +17,7 @@ use crate::{
 
 const LEAF_ROWS: usize = 4096;
 const OPTIONS: TableOptions = TableOptions {
+    value_encoding: lsm_engine::schemaless::ValueEncoding::Legacy,
     max_leaf_rows: LEAF_ROWS,
     max_dynamic_paths: lsm_engine::schemaless::DEFAULT_MAX_DYNAMIC_PATHS,
     path_policy: lsm_engine::schemaless::PathPolicy::FrequencyRanked,

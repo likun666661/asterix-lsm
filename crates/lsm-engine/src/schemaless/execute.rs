@@ -298,21 +298,65 @@ impl Leaf {
         needle: &str,
         selected: Option<&[u16]>,
     ) -> Result<Vec<u16>> {
+        self.filter_strings(path, needle, selected, false)
+    }
+
+    pub fn filter_str_prefix_selected(
+        &self,
+        path: &[PathStep],
+        prefix: &str,
+        selected: Option<&[u16]>,
+    ) -> Result<Vec<u16>> {
+        self.filter_strings(path, prefix, selected, true)
+    }
+
+    fn filter_strings(
+        &self,
+        path: &[PathStep],
+        needle: &str,
+        selected: Option<&[u16]>,
+        prefix: bool,
+    ) -> Result<Vec<u16>> {
         let selected = self.checked_selection(selected)?;
         let mut rows = self
             .live_ordinals(selected.as_deref())
             .filter(|&row| self.is_live(row))
             .peekable();
-        if !self.zero.may_contain_str(path, needle) || rows.peek().is_none() {
+        if (!prefix && !self.zero.may_contain_str(path, needle)) || rows.peek().is_none() {
             return Ok(Vec::new());
+        }
+        if let Some(id) = self.zero.typed_variant(path, VariantTag::Str)
+            && matches!(
+                self.zero.columns[id].encoding,
+                super::Encoding::Fsst12Strings | super::Encoding::DictFsst12
+            )
+        {
+            let matches = self.compressed_matches(id, needle.as_bytes(), prefix)?;
+            let TypedValues::Bool(bits) = matches.values() else {
+                unreachable!()
+            };
+            return Ok(rows
+                .filter(|&row| {
+                    matches
+                        .range(row)
+                        .any(|i| bits[i / 8] & (1 << (i % 8)) != 0)
+                })
+                .map(|row| row as u16)
+                .collect());
         }
         let columns = self.variant_columns(path, VariantTag::Str)?;
         let mut matches_rows = Vec::new();
-        if columns.legacy.is_some() {
+        if prefix || columns.legacy.is_some() {
             for row in rows {
                 let mut found = false;
                 columns.visit_row(row, |_, cell| {
-                    found |= matches!(cell, CellRef::Str(text) if text == needle);
+                    if let CellRef::Str(text) = cell {
+                        found |= if prefix {
+                            text.starts_with(needle)
+                        } else {
+                            text == needle
+                        };
+                    }
                 })?;
                 if found {
                     matches_rows.push(row as u16);
@@ -386,6 +430,13 @@ impl Leaf {
         needle: &str,
         selected: Option<&[u16]>,
     ) -> Result<usize> {
+        if self
+            .zero
+            .typed_variant(path, VariantTag::Str)
+            .is_some_and(|id| self.zero.columns[id].encoding.unwrapped())
+        {
+            return Ok(self.filter_str_eq_selected(path, needle, selected)?.len());
+        }
         self.count_matching_str(path, Some(needle), selected)
     }
 

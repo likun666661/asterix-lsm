@@ -12,7 +12,7 @@ use std::sync::{
 };
 
 use super::blob::BlobStore;
-use super::codec::{self, DecodePage, Encoding, LevelEncoding};
+use super::codec::{self, DecodePage, Encoding, LevelEncoding, ValueEncoding};
 use super::inverted::{self, Builders, SchemalessInvertedIndex, inverted_sidecar_path};
 use super::key_seq::KeySeqBlock;
 use super::leaf_filters::{
@@ -54,6 +54,7 @@ enum Version {
     V3,
     V4,
     V5,
+    V6,
 }
 
 impl Version {
@@ -64,17 +65,22 @@ impl Version {
             3 => Ok(Self::V3),
             4 => Ok(Self::V4),
             5 => Ok(Self::V5),
+            6 => Ok(Self::V6),
             _ => Err(corrupt("AMAX version")),
         }
     }
 
+    fn packed(self) -> bool {
+        matches!(self, Self::V5 | Self::V6)
+    }
+
     fn has_key_block(self) -> bool {
-        matches!(self, Self::V3 | Self::V4 | Self::V5)
+        matches!(self, Self::V3 | Self::V4 | Self::V5 | Self::V6)
     }
 
     fn level_encoding(self) -> LevelEncoding {
         match self {
-            Self::V4 | Self::V5 => LevelEncoding::ArrayDelimiter,
+            Self::V4 | Self::V5 | Self::V6 => LevelEncoding::ArrayDelimiter,
             _ => LevelEncoding::RepCoords,
         }
     }
@@ -124,6 +130,7 @@ pub struct TableOptions {
     pub max_dynamic_paths: usize,
     pub max_leaf_rows: usize,
     pub path_policy: PathPolicy,
+    pub value_encoding: ValueEncoding,
     pub level_encoding: LevelEncoding,
     pub packing: PackingOptions,
     /// Optionally reserve encoded-leaf staging buffers against a shared cache.
@@ -146,6 +153,7 @@ impl Default for TableOptions {
             max_dynamic_paths: DEFAULT_MAX_DYNAMIC_PATHS,
             max_leaf_rows: DEFAULT_MAX_LEAF_ROWS,
             path_policy: PathPolicy::default(),
+            value_encoding: ValueEncoding::default(),
             level_encoding: LevelEncoding::default(),
             packing: PackingOptions::default(),
             write_cache: None,
@@ -326,9 +334,12 @@ impl PageZero {
     pub fn has_string_dictionary(&self, path: &[PathStep]) -> bool {
         !path.contains(&PathStep::Each)
             && !self.overflow_may_affect_value(path)
-            && self
-                .typed_variant(path, VariantTag::Str)
-                .is_some_and(|id| self.columns[id].encoding == Encoding::Dictionary)
+            && self.typed_variant(path, VariantTag::Str).is_some_and(|id| {
+                matches!(
+                    self.columns[id].encoding,
+                    Encoding::Dictionary | Encoding::DictFsst12
+                )
+            })
     }
 
     pub fn may_contain_int(&self, path: &[PathStep], lo: Option<i64>, hi: Option<i64>) -> bool {
@@ -866,6 +877,32 @@ impl Leaf {
         }
     }
 
+    fn decode_page(&self, meta: &ColumnMeta) -> DecodePage {
+        DecodePage {
+            rows: self.zero.row_count,
+            max_def: meta.max_def,
+            max_rep: meta.max_rep,
+            kind: meta.kind,
+            encoding: meta.encoding,
+            count: meta.present_count,
+            raw_size: meta.raw_size,
+            levels: self.file.levels,
+        }
+    }
+
+    /// Predicate-only reads must not populate the decoded column cache.
+    pub(super) fn compressed_matches(
+        &self,
+        id: ColumnId,
+        needle: &[u8],
+        prefix: bool,
+    ) -> Result<TypedColumn> {
+        let meta = &self.zero.columns[id];
+        let bytes = self.file.read_span(meta.wire_size, meta.offset)?;
+        self.bytes_read[id].fetch_add(meta.wire_size as u64, Relaxed);
+        codec::string_matches(&bytes, self.decode_page(meta), needle, prefix)
+    }
+
     fn decode_column(
         &self,
         col: ColumnId,
@@ -874,19 +911,7 @@ impl Leaf {
     ) -> Result<Arc<TypedColumn>> {
         let meta = &self.zero.columns[col];
         self.bytes_read[col].fetch_add(meta.wire_size as u64, Relaxed);
-        let decoded = Arc::new(codec::decode(
-            bytes,
-            DecodePage {
-                rows: self.zero.row_count,
-                max_def: meta.max_def,
-                max_rep: meta.max_rep,
-                kind: meta.kind,
-                encoding: meta.encoding,
-                count: meta.present_count,
-                raw_size: meta.raw_size,
-                levels: self.file.levels,
-            },
-        )?);
+        let decoded = Arc::new(codec::decode(bytes, self.decode_page(meta))?);
         if let Some(cache) = &self.file.cache.shared {
             let key = (self.file.cache.id, 0, meta.offset);
             cache.record_read(Some(key), origin, meta.wire_size as u64);
@@ -1482,6 +1507,16 @@ impl TableWriter {
         let inverted = inverted::new_builders(&options.inverted_paths);
         let leaf_filters = FilterBuilder::new(&mut options.leaf_filters)?;
         let (version, magic) = match options.level_encoding {
+            _ if options.value_encoding == ValueEncoding::FastLanes => {
+                if options.legacy_array_delimiter
+                    || options.level_encoding != LevelEncoding::ArrayDelimiter
+                {
+                    return Err(Error::InvalidConfig(
+                        "FastLanes requires ASTRSC06 array delimiters",
+                    ));
+                }
+                (Version::V6, b"ASTRSC06")
+            }
             LevelEncoding::RepCoords => (Version::V3, b"ASTRSC03"),
             LevelEncoding::ArrayDelimiter if options.legacy_array_delimiter => {
                 (Version::V4, b"ASTRSC04")
@@ -1669,7 +1704,7 @@ impl TableWriter {
         version: Version,
         mut lease: Option<&mut ConfiscatedLease<'_>>,
     ) -> Result<EncodedLeaf> {
-        let mut zero = if version == Version::V5 {
+        let mut zero = if version.packed() {
             vec![0; PACKING_HEADER]
         } else {
             Vec::new()
@@ -1707,8 +1742,14 @@ impl TableWriter {
             let (wire, raw, tag) = if column.values.is_empty() {
                 (0, 0, 255)
             } else {
-                let encoded =
-                    codec::encode(column, rows.len(), max_def, kind, options.level_encoding)?;
+                let encoded = codec::encode(
+                    column,
+                    rows.len(),
+                    max_def,
+                    kind,
+                    options.level_encoding,
+                    options.value_encoding,
+                )?;
                 let wire_size = encoded.bytes.len();
                 if wire_size > MAX_WIRE_PAGE {
                     return Err(Error::RecordTooLarge(MAX_WIRE_PAGE));
@@ -1798,11 +1839,11 @@ impl TableWriter {
             wire_bytes,
             key_page,
         } = leaf;
-        let v5 = self.version == Version::V5;
-        let position = if v5 { PACKING_HEADER } else { 0 };
+        let packed = self.version.packed();
+        let position = if packed { PACKING_HEADER } else { 0 };
         zero[position..position + 8].copy_from_slice(&self.rows.to_le_bytes());
         let zero_raw_size = zero.len();
-        let (zero, payload_bytes, leading_key) = if v5 {
+        let (zero, payload_bytes, leading_key) = if packed {
             // The fixed-length CRC frame makes absolute file alignment
             // independent of the directory offsets we are about to fill in.
             let data = self.bytes + 8 + (zero_raw_size + FRAME_OVERHEAD) as u64;
@@ -2149,7 +2190,7 @@ fn decode_zero(
     header_bytes: usize,
 ) -> Result<(PageZero, u64)> {
     let legacy = version == Version::V1;
-    let packed_format = version == Version::V5;
+    let packed_format = version.packed();
     let mut layout = Input(body);
     let (physical_page_size, payload_end, padding_bytes) = if packed_format {
         let page = layout.u32()?;
@@ -2272,7 +2313,10 @@ fn decode_zero(
             }
         } else {
             let encoding = Encoding::decode(tag)?;
-            if !(4..=MAX_WIRE_PAGE).contains(&wire_size) || !encoding.valid(kind) {
+            if !(4..=MAX_WIRE_PAGE).contains(&wire_size)
+                || !encoding.valid(kind)
+                || (encoding.unwrapped() && version != Version::V6)
+            {
                 return Err(corrupt("AMAX column encoding or size"));
             }
             encoding

@@ -1,3 +1,4 @@
+use lsm_fastlanes::{DictFsst12Column, FastLanesI64, Fsst12PrefixColumn, InvalidData};
 use std::collections::HashMap;
 
 use super::json::MAX_DEPTH;
@@ -24,6 +25,15 @@ impl LevelEncoding {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ValueEncoding {
+    /// ASTRSC05 varints, small dictionaries and optional LZ4.
+    #[default]
+    Legacy,
+    /// ASTRSC06 transposed integers and unwrapped FSST12 strings.
+    FastLanes,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Encoding {
@@ -35,9 +45,18 @@ pub enum Encoding {
     Dictionary,
     ArrayLengths,
     Overflow,
+    FastLanesInt = 8,
+    Fsst12Strings = 9,
+    DictFsst12 = 10,
 }
 
 impl Encoding {
+    pub(crate) fn unwrapped(self) -> bool {
+        matches!(
+            self,
+            Self::FastLanesInt | Self::Fsst12Strings | Self::DictFsst12
+        )
+    }
     pub(crate) fn decode(tag: u8) -> Result<Self> {
         [
             Self::LevelsOnly,
@@ -48,6 +67,9 @@ impl Encoding {
             Self::Dictionary,
             Self::ArrayLengths,
             Self::Overflow,
+            Self::FastLanesInt,
+            Self::Fsst12Strings,
+            Self::DictFsst12,
         ]
         .get(tag as usize)
         .copied()
@@ -61,10 +83,10 @@ impl Encoding {
                 Self::LevelsOnly,
                 Some(VariantTag::Null | VariantTag::Object)
             ) | (Self::Bits, Some(VariantTag::Bool))
-                | (Self::Delta, Some(VariantTag::Int64))
+                | (Self::Delta | Self::FastLanesInt, Some(VariantTag::Int64))
                 | (Self::Float, Some(VariantTag::Float64))
                 | (
-                    Self::Strings | Self::Dictionary,
+                    Self::Strings | Self::Dictionary | Self::Fsst12Strings | Self::DictFsst12,
                     Some(VariantTag::Str | VariantTag::Number)
                 )
                 | (Self::ArrayLengths, Some(VariantTag::Array))
@@ -113,6 +135,7 @@ pub(crate) fn encode(
     max_def: u8,
     kind: Option<VariantTag>,
     levels: LevelEncoding,
+    mode: ValueEncoding,
 ) -> Result<Encoded> {
     let mut bytes = Vec::new();
     let mut raw_size = if levels.uses_ad(column.depth) {
@@ -121,8 +144,47 @@ pub(crate) fn encode(
         encode_legacy_levels(&mut bytes, column, rows, max_def)?
     };
     let mut values = Vec::new();
-    let encoding = encode_values(&mut values, &column.values, kind);
-    raw_size += pack(&mut bytes, &values)?;
+    let encoding = match (mode, kind) {
+        (ValueEncoding::FastLanes, Some(VariantTag::Int64)) => {
+            let ints: Vec<_> = column
+                .values
+                .iter()
+                .map(|cell| match cell {
+                    Cell::Int64(i) => *i,
+                    _ => unreachable!(),
+                })
+                .collect();
+            FastLanesI64::encode_i64_slice(&ints, &mut values);
+            Encoding::FastLanesInt
+        }
+        (ValueEncoding::FastLanes, Some(VariantTag::Str | VariantTag::Number)) => {
+            let strings: Vec<_> = column
+                .values
+                .iter()
+                .map(|cell| match cell {
+                    Cell::Str(s) | Cell::Number(s) => s.as_bytes(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            if let Some(dict) = DictFsst12Column::try_encode(&strings, strings.len() * 55 / 100) {
+                values = dict;
+                Encoding::DictFsst12
+            } else {
+                values = Fsst12PrefixColumn::encode(&strings);
+                Encoding::Fsst12Strings
+            }
+        }
+        _ => encode_values(&mut values, &column.values, kind),
+    };
+    if encoding.unwrapped() {
+        if values.len() > MAX_STREAM_BYTES {
+            return Err(Error::RecordTooLarge(MAX_STREAM_BYTES));
+        }
+        put_bytes(&mut bytes, &values);
+        raw_size += values.len();
+    } else {
+        raw_size += pack(&mut bytes, &values)?;
+    }
     bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
     Ok(Encoded {
         bytes,
@@ -478,10 +540,79 @@ pub(crate) struct DecodePage {
     pub levels: LevelEncoding,
 }
 
+fn value_stream<'a>(
+    input: &mut Input<'a>,
+    remaining: &mut usize,
+    encoding: Encoding,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    if !encoding.unwrapped() {
+        return unpack(input, remaining);
+    }
+    let bytes = input.bytes()?;
+    if bytes.len() != *remaining || bytes.len() > MAX_STREAM_BYTES {
+        return Err(corrupt("AMAX unwrapped length"));
+    }
+    *remaining = 0;
+    Ok(std::borrow::Cow::Borrowed(bytes))
+}
+
+fn invalid(_: InvalidData) -> Error {
+    corrupt("AMAX FastLanes payload")
+}
+
+pub(crate) fn string_matches(
+    bytes: &[u8],
+    page: DecodePage,
+    needle: &[u8],
+    prefix: bool,
+) -> Result<TypedColumn> {
+    decode_with(bytes, page, |src, encoding, _, count| {
+        let (matches, _) = match encoding {
+            Encoding::DictFsst12 => {
+                let col = DictFsst12Column::open(src).map_err(invalid)?;
+                if col.row_count() != count {
+                    return Err(corrupt("AMAX dictionary count"));
+                }
+                if prefix {
+                    col.filter_prefix(needle)
+                } else {
+                    col.filter_eq(needle)
+                }
+            }
+            Encoding::Fsst12Strings => {
+                let col = Fsst12PrefixColumn::open(src).map_err(invalid)?;
+                if col.row_count() != count {
+                    return Err(corrupt("AMAX FSST count"));
+                }
+                if prefix {
+                    col.filter_prefix(needle)
+                } else {
+                    col.filter_eq(needle)
+                }
+            }
+            _ => return Err(corrupt("AMAX filter encoding")),
+        }
+        .map_err(invalid)?;
+        let mut bits = vec![0; count.div_ceil(8)];
+        for i in matches {
+            bits[i as usize / 8] |= 1 << (i % 8);
+        }
+        Ok(TypedValues::Bool(bits))
+    })
+}
+
 pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<TypedColumn> {
+    decode_with(bytes, page, decode_values)
+}
+
+fn decode_with(
+    bytes: &[u8],
+    page: DecodePage,
+    decode_values: impl FnOnce(&[u8], Encoding, Option<VariantTag>, usize) -> Result<TypedValues>,
+) -> Result<TypedColumn> {
     let mut input = Input(check_crc(bytes)?);
     if page.levels.uses_ad(usize::from(page.max_rep)) {
-        return decode_ad(&mut input, page);
+        return decode_ad(&mut input, page, decode_values);
     }
     let entries = input.len()?;
     if entries < page.rows || entries > MAX_ENTRIES || page.count > entries {
@@ -497,7 +628,7 @@ pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<TypedColumn> {
             Some(unpack(&mut input, &mut remaining)?),
         )
     };
-    let values = unpack(&mut input, &mut remaining)?;
+    let values = value_stream(&mut input, &mut remaining, page.encoding)?;
     if remaining != 0 {
         return Err(corrupt("AMAX raw page length"));
     }
@@ -573,14 +704,18 @@ pub(crate) fn decode(bytes: &[u8], page: DecodePage) -> Result<TypedColumn> {
     )?))
 }
 
-fn decode_ad(input: &mut Input<'_>, page: DecodePage) -> Result<TypedColumn> {
+fn decode_ad(
+    input: &mut Input<'_>,
+    page: DecodePage,
+    decode_values: impl FnOnce(&[u8], Encoding, Option<VariantTag>, usize) -> Result<TypedValues>,
+) -> Result<TypedColumn> {
     let depth = usize::from(page.max_rep);
     if depth > MAX_DEPTH || page.count > MAX_ENTRIES {
         return Err(corrupt("AMAX AD depth or value count"));
     }
     let mut remaining = page.raw_size;
     let levels = unpack(input, &mut remaining)?;
-    let values = unpack(input, &mut remaining)?;
+    let values = value_stream(input, &mut remaining, page.encoding)?;
     if remaining != 0 || !input.0.is_empty() {
         return Err(corrupt("AMAX AD page length"));
     }
@@ -659,7 +794,10 @@ pub(crate) fn decode_values(
 ) -> Result<TypedValues> {
     let mut input = Input(bytes);
     let min_bytes = match encoding {
-        Encoding::LevelsOnly => 0,
+        Encoding::LevelsOnly
+        | Encoding::FastLanesInt
+        | Encoding::DictFsst12
+        | Encoding::Fsst12Strings => 0,
         Encoding::Bits => count.div_ceil(8),
         Encoding::Float => count * size_of::<f64>(),
         _ => count,
@@ -670,6 +808,37 @@ pub(crate) fn decode_values(
     let values = match encoding {
         Encoding::LevelsOnly => TypedValues::LevelsOnly(kind.unwrap()),
         Encoding::Bits => TypedValues::Bool(input.take(min_bytes)?.to_vec()),
+        Encoding::FastLanesInt => {
+            let mut values = Vec::with_capacity(count);
+            FastLanesI64::decode_i64_slice(bytes, count, &mut values).map_err(invalid)?;
+            return Ok(TypedValues::Int64(values));
+        }
+        Encoding::Fsst12Strings => {
+            let col = Fsst12PrefixColumn::open(bytes).map_err(invalid)?;
+            if col.row_count() != count {
+                return Err(corrupt("AMAX FSST count"));
+            }
+            let (data, offsets) = col.to_flat_bytes().map_err(invalid)?;
+            let flat = FlatBytes::from_strings(data, offsets)?;
+            return Ok(if kind == Some(VariantTag::Number) {
+                TypedValues::FlatNumbers(flat)
+            } else {
+                TypedValues::FlatStrings(flat)
+            });
+        }
+        Encoding::DictFsst12 => {
+            let col = DictFsst12Column::open(bytes).map_err(invalid)?;
+            if col.row_count() != count {
+                return Err(corrupt("AMAX dictionary count"));
+            }
+            let (data, offsets, codes) = col.decode_to_dict().map_err(invalid)?;
+            let dict = DictBytes::new(FlatBytes::from_strings(data, offsets)?, codes);
+            return Ok(if kind == Some(VariantTag::Number) {
+                TypedValues::DictNumbers(dict)
+            } else {
+                TypedValues::DictStrings(dict)
+            });
+        }
         Encoding::Delta => {
             let mut values = Vec::with_capacity(count);
             let mut last = 0i64;

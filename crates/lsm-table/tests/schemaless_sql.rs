@@ -886,3 +886,81 @@ async fn stage15_fuses_nullable_schemaless_scan_and_preserves_dictionary_fallbac
         assert_eq!(expected, results(&jit, dictionary).await);
     }
 }
+
+#[tokio::test]
+async fn stage16_sql_corpus_parity_and_pushdown() {
+    use lsm_engine::schemaless::ValueEncoding;
+    let dir = tempfile::tempdir().unwrap();
+    for (time, point, text) in [
+        ("time_us", "did", "collection"),
+        ("timestamp", "clientip", "request"),
+        ("timestamp", "node", "message"),
+    ] {
+        let docs: Vec<_> = (0..100u32)
+            .map(|i| {
+                let id = i % 7;
+                let doc = format!(
+                    r#"{{
+                "{time}":{i},
+                "{point}":"199.0.2.{id}",
+                "{text}":"body-{i:04}-unique-suffix"
+            }}"#
+                );
+                Document {
+                    key: i.to_be_bytes().to_vec(),
+                    seq: 1,
+                    value: match i % 19 {
+                        0 => None,
+                        1 => Some(JsonValue::parse("{}").unwrap()),
+                        _ => Some(JsonValue::parse(&doc).unwrap()),
+                    },
+                }
+            })
+            .collect();
+        let build = |mode| {
+            let file = dir.path().join(format!("{point}-{mode:?}.amax"));
+            let mut writer = TableWriter::create_with_options(
+                &file,
+                TableOptions {
+                    max_leaf_rows: 50,
+                    value_encoding: mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            writer.append(&docs).unwrap();
+            writer.finish().unwrap();
+            Arc::new(Table::open(file, None).unwrap())
+        };
+        let old = build(ValueEncoding::Legacy);
+        let new = build(ValueEncoding::FastLanes);
+        let reference = session(1, false, &old);
+        let fast = session(2, true, &new);
+        for (field, expr, operator) in [
+            (point, "= '199.0.2.2'", "StrEq"),
+            (point, "LIKE '199.%'", "StrPrefix"),
+            (text, "LIKE 'body-000%'", "StrPrefix"),
+            (text, "= 'body-0002-unique-suffix'", "StrEq"),
+            (text, "LIKE 'body-00_2%'", ""),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*), SUM(json_get_i64(_doc, '$.{time}')) FROM events WHERE json_get_str(_doc, '$.{field}') {expr}"
+            );
+            let plan = explain(&fast, &sql).await;
+            if !operator.is_empty() {
+                assert!(plan.contains(operator), "{plan}");
+            } else {
+                assert!(!plan.contains("StrPrefix"), "{plan}");
+            }
+            assert_eq!(
+                results(&reference, &sql).await,
+                results(&fast, &sql).await,
+                "{sql}"
+            );
+        }
+        let sql = format!(
+            "SELECT json_get_str(_doc,'$.{point}') AS addr, count(*) FROM events GROUP BY 1 ORDER BY 1"
+        );
+        assert_eq!(results(&reference, &sql).await, results(&fast, &sql).await);
+    }
+}
